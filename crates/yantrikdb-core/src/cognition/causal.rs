@@ -1452,6 +1452,7 @@ fn event_kind_of(data: &SystemEventData) -> EventKind {
         SystemEventData::AppOpened { .. } => EventKind::AppOpened,
         SystemEventData::AppClosed { .. } => EventKind::AppClosed,
         SystemEventData::AppSequence { .. } => EventKind::AppSequence,
+        SystemEventData::ToolSequence { .. } => EventKind::AppSequence,
         SystemEventData::NotificationReceived { .. } => EventKind::NotificationReceived,
         SystemEventData::NotificationDismissed { .. } => EventKind::NotificationDismissed,
         SystemEventData::NotificationActedOn { .. } => EventKind::NotificationActedOn,

@@ -47,6 +47,14 @@ pub struct MaintenanceCycleConfig {
     pub backfill_entities: bool,
     /// Auto-relate co-occurring entities to raise edge density (task 44).
     pub auto_relate: bool,
+    /// Turn stored patterns into beliefs and revise them (pattern flywheel).
+    pub form_beliefs: bool,
+    /// Turn captured lessons into beliefs (independent contexts only).
+    pub form_lesson_beliefs: bool,
+    /// Run the observer detectors (tool reliability, sequences, rhythm).
+    /// Without this phase the observer path has no trigger in the cycle at
+    /// all: events are ingested and never read.
+    pub form_observer_beliefs: bool,
     /// Cap on edges upserted per auto-relate pass.
     pub max_auto_relate_edges: usize,
     /// Split oversized episodic dumps into atomic facts (heavier; opt-in).
@@ -75,6 +83,9 @@ impl Default for MaintenanceCycleConfig {
             recalibrate_importance: true,
             backfill_entities: true,
             auto_relate: true,
+            form_beliefs: true,
+            form_lesson_beliefs: true,
+            form_observer_beliefs: true,
             max_auto_relate_edges: 500,
             split_oversized: false,
             split_min_chars: 1500,
@@ -123,6 +134,18 @@ pub struct MaintenanceCycleReport {
     pub entities_linked: Option<usize>,
     /// co-occurrence edges upserted by auto-relate (task 44).
     pub relations_upserted: Option<usize>,
+    /// Pattern-backed beliefs formed / confirmed / contradicted in this cycle.
+    pub beliefs_new: Option<usize>,
+    pub beliefs_confirmed: Option<usize>,
+    pub beliefs_contradicted: Option<usize>,
+    /// Lesson-backed beliefs formed / confirmed / contradicted in this cycle.
+    pub lessons_new: Option<usize>,
+    pub lessons_confirmed: Option<usize>,
+    pub lessons_contradicted: Option<usize>,
+    /// Observer-detector beliefs formed / confirmed / contradicted.
+    pub observer_new: Option<usize>,
+    pub observer_confirmed: Option<usize>,
+    pub observer_contradicted: Option<usize>,
     pub conflicts: Option<ConflictBurndownReport>,
     pub triggers: Option<TriggerPruneReport>,
     pub importance: Option<ImportanceRecalibrationReport>,
@@ -239,6 +262,48 @@ impl YantrikDB {
                     report.think_triggers_expired = Some(tr.expired_triggers);
                 }
                 Err(e) => report.errors.push(format!("think: {e}")),
+            }
+        }
+
+        // Patterns → beliefs. Runs right after think (which may have mined
+        // patterns) and before anything that could age them out: the belief
+        // layer is the consumer that turns stored evidence into a revisable
+        // statement. No dry form — it writes the belief blob — so preview skips
+        // it like think.
+        if config.form_beliefs && !config.dry_run {
+            match self.form_beliefs_from_patterns() {
+                Ok(fr) => {
+                    report.beliefs_new = Some(fr.new_beliefs.len());
+                    report.beliefs_confirmed = Some(fr.confirmed as usize);
+                    report.beliefs_contradicted = Some(fr.contradicted as usize);
+                }
+                Err(e) => report.errors.push(format!("beliefs: {e}")),
+            }
+        }
+
+        // Observer detectors → beliefs. Runs before the other belief phases so
+        // a cycle that ingests events also reads them.
+        if config.form_observer_beliefs && !config.dry_run {
+            match self.form_autonomous_beliefs() {
+                Ok(fr) => {
+                    report.observer_new = Some(fr.new_beliefs.len());
+                    report.observer_confirmed = Some(fr.confirmed as usize);
+                    report.observer_contradicted = Some(fr.contradicted as usize);
+                }
+                Err(e) => report.errors.push(format!("observer beliefs: {e}")),
+            }
+        }
+
+        // Captured lessons → beliefs. Runs next to the pattern phase and obeys
+        // the stricter rule: independence, not sample size.
+        if config.form_lesson_beliefs && !config.dry_run {
+            match self.form_beliefs_from_lessons() {
+                Ok(fr) => {
+                    report.lessons_new = Some(fr.new_beliefs.len());
+                    report.lessons_confirmed = Some(fr.confirmed as usize);
+                    report.lessons_contradicted = Some(fr.contradicted as usize);
+                }
+                Err(e) => report.errors.push(format!("lessons: {e}")),
             }
         }
 

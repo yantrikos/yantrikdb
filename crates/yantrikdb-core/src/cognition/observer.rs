@@ -212,6 +212,16 @@ pub enum SystemEventData {
         success: bool,
         duration_ms: u64,
     },
+    /// A tool called right after another one, **by name**.
+    ///
+    /// `AppSequence` carries u16 ids, which is fine for a desktop observer and
+    /// useless for a belief a reader has to understand ("app 3 after app 7").
+    /// This variant keeps the names.
+    ToolSequence {
+        from_tool: String,
+        to_tool: String,
+        gap_ms: u64,
+    },
     LlmCalled {
         reason: String,
         tokens_used: u32,
@@ -247,6 +257,7 @@ impl SystemEvent {
             SystemEventData::UserTyping { .. } => EventKind::UserTyping,
             SystemEventData::UserIdle { .. } => EventKind::UserIdle,
             SystemEventData::ToolCallCompleted { .. } => EventKind::ToolCallCompleted,
+            SystemEventData::ToolSequence { .. } => EventKind::AppSequence,
             SystemEventData::LlmCalled { .. } => EventKind::LlmCalled,
             SystemEventData::ErrorOccurred { .. } => EventKind::ErrorOccurred,
         }
@@ -649,6 +660,20 @@ pub struct ObserverState {
     pub pending_batch_count: usize,
     /// Timestamp of last persistence flush.
     pub last_flush_at: f64,
+    /// Cumulative per-tool outcomes: `tool -> (success, total)`.
+    ///
+    /// The event buffer is a RING (10k events). A belief whose sample size is
+    /// read from the buffer therefore shrinks whenever new events evict old
+    /// ones — and a "contradiction" becomes an artefact of the window, not a
+    /// change in evidence. These counters only ever grow.
+    #[serde(default)]
+    pub tool_outcomes: HashMap<String, (u64, u64)>,
+    /// Cumulative tool→tool transitions: `"from→to" -> (count, total_gap_ms)`.
+    ///
+    /// Same reason as `tool_outcomes`: the buffer is a window, and a detector
+    /// that reads it mistakes eviction for lost evidence.
+    #[serde(default)]
+    pub tool_transitions: HashMap<String, (u64, u64)>,
 }
 
 impl ObserverState {
@@ -660,6 +685,8 @@ impl ObserverState {
             session_start: 0.0,
             pending_batch_count: 0,
             last_flush_at: 0.0,
+            tool_outcomes: HashMap::new(),
+            tool_transitions: HashMap::new(),
         }
     }
 
@@ -672,6 +699,8 @@ impl ObserverState {
             session_start: 0.0,
             pending_batch_count: 0,
             last_flush_at: 0.0,
+            tool_outcomes: HashMap::new(),
+            tool_transitions: HashMap::new(),
         }
     }
 }
@@ -706,6 +735,33 @@ pub fn observe_event(
     if current_rate > state.config.max_events_per_sec {
         buffer.record_drop();
         return false;
+    }
+
+    // Cumulative per-tool tally, independent of the ring buffer.
+    if let SystemEventData::ToolSequence {
+        from_tool,
+        to_tool,
+        gap_ms,
+    } = &event.data
+    {
+        let key = format!("{from_tool}->{to_tool}");
+        let entry = state.tool_transitions.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += *gap_ms;
+    }
+
+    if let SystemEventData::ToolCallCompleted {
+        tool_name, success, ..
+    } = &event.data
+    {
+        let entry = state
+            .tool_outcomes
+            .entry(tool_name.clone())
+            .or_insert((0, 0));
+        if *success {
+            entry.0 += 1;
+        }
+        entry.1 += 1;
     }
 
     // Accept: update all tracking structures
