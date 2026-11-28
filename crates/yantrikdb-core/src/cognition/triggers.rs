@@ -360,11 +360,8 @@ fn check_redundancy_in_namespace(
 
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
-    let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
     let t_ns = std::time::Instant::now();
-    if timing {
-        tracing::debug!(target: "yantrikdb::think", namespace, rows = rows.len(), "redundancy start");
-    }
+    tracing::debug!(target: "yantrikdb::think", namespace, rows = rows.len(), "redundancy start");
 
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
@@ -573,16 +570,14 @@ fn check_redundancy_in_namespace(
     }
 
     triggers.truncate(5);
-    if timing {
-        tracing::debug!(
-            target: "yantrikdb::think",
-            namespace,
-            rows = rows.len(),
-            ms = t_ns.elapsed().as_millis() as u64,
-            triggers = triggers.len(),
-            "redundancy done"
-        );
-    }
+    tracing::debug!(
+        target: "yantrikdb::think",
+        namespace,
+        rows = rows.len(),
+        ms = t_ns.elapsed().as_millis() as u64,
+        triggers = triggers.len(),
+        "redundancy done"
+    );
     Ok(triggers)
 }
 

@@ -137,17 +137,14 @@ impl YantrikDB {
         // The count is public: it reaches the Python result dict, the CLI's
         // "Expired triggers:", the MCP tool and maintenance.think_triggers_expired.
         // It is timed separately here instead of inside the run_check! block.
-        let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
         let phase_t0 = crate::time::Instant::now();
         let expired = crate::triggers::expire_triggers(self, ts)?;
-        if timing {
-            tracing::debug!(
-                target: "yantrikdb::think",
-                phase = "expire_triggers",
-                ms = phase_t0.elapsed().as_millis() as u64,
-                "think phase"
-            );
-        }
+        tracing::debug!(
+            target: "yantrikdb::think",
+            phase = "expire_triggers",
+            ms = phase_t0.elapsed().as_millis() as u64,
+            "think phase"
+        );
 
         // Phase 1: Run all trigger checks
         //
@@ -159,14 +156,12 @@ impl YantrikDB {
             ($label:expr, $call:expr) => {{
                 let t0 = crate::time::Instant::now();
                 let out = $call;
-                if timing {
-                    tracing::debug!(
-                        target: "yantrikdb::think",
-                        phase = $label,
-                        ms = t0.elapsed().as_millis() as u64,
-                        "think phase"
-                    );
-                }
+                tracing::debug!(
+                    target: "yantrikdb::think",
+                    phase = $label,
+                    ms = t0.elapsed().as_millis() as u64,
+                    "think phase"
+                );
                 all_triggers.extend(out);
             }};
         }
