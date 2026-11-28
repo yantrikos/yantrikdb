@@ -29,6 +29,7 @@ Call the binding bare. Wrapping it in anything that sleeps or blocks (a retry
 with backoff, a lock) releases the GIL on the wrapper's behalf and fakes a pass.
 """
 
+import json
 import os
 import random
 import sys
@@ -742,7 +743,28 @@ RELEASES = {
     "recall_from_packs_for": lambda db, c: db.recall_from_packs_for(
         [c["mounted_pack_id"]], query="topic 3"
     ),
+    # Cognitive-loop surface (belief chain). All detached in the binding; the
+    # calls differ in how much work they find on the 60-record witness store,
+    # which is why each gets its own callable.
+    "observe_batch": lambda db, c: db.observe_batch(_witness_events(2000)),
+    "observer_summary": lambda db, c: db.observer_summary(),
+    "form_autonomous_beliefs": lambda db, c: db.form_autonomous_beliefs(),
+    "get_established_beliefs": lambda db, c: db.get_established_beliefs(),
+    "belief_store_stats": lambda db, c: db.belief_store_stats(),
+    "form_lesson_beliefs": lambda db, c: db.form_lesson_beliefs(),
 }
+
+
+def _witness_events(n):
+    """A batch big enough that the observer has something to do."""
+    return json.dumps([
+        {
+            "timestamp": 1_795_000_000.0 + i,
+            "data": {"ToolCallCompleted": {
+                "tool_name": "witness", "success": True, "duration_ms": 1}},
+        }
+        for i in range(n)
+    ])
 
 # Detached, but not witnessable offline: see the module docstring's limit.
 UNWITNESSED = {
@@ -767,6 +789,13 @@ UNWITNESSED = {
     "convert_pack": (
         "static, detached for the re-embed; a real conversion needs the target "
         "model, which offline means a download that can only fail at once"
+    ),
+    "record_lesson": (
+        "detached, but it needs an embedding for the lesson text; with only a "
+        "Python embedder attached the core instance has none, so the call fails "
+        "inside the detach before it reaches SQLite — the same limit as "
+        "adopt_embedder_identity, which is witnessed on the engine-embedder "
+        "store instead"
     ),
 }
 
