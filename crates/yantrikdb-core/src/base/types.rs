@@ -1473,6 +1473,13 @@ pub struct PatternConfig {
     pub cross_domain_max_per_pair: usize,
     pub entity_bridge_min_domains: usize,
     pub entity_bridge_min_mentions_per_domain: usize,
+    /// Brücken unterhalb dieser Konfidenz werden nicht persistiert. Ohne
+    /// Schwelle schreibt die Regel jede der ~4.800 Kandidatenentitäten.
+    pub entity_bridge_min_confidence: f64,
+    /// Wie viele Brücken ein Lauf höchstens NEU aufnimmt. Bereits bekannte
+    /// Kandidaten werden übersprungen, damit aufeinanderfolgende Läufe durch
+    /// den Kandidatenpool fortschreiten statt ihn zu wiederholen.
+    pub entity_bridge_max: usize,
     pub run_cross_domain: bool,
 }
 
@@ -1896,6 +1903,8 @@ impl Default for PatternConfig {
             cross_domain_max_per_pair: 3,
             entity_bridge_min_domains: 2,
             entity_bridge_min_mentions_per_domain: 3,
+            entity_bridge_min_confidence: 0.45,
+            entity_bridge_max: 25,
             run_cross_domain: true,
         }
     }

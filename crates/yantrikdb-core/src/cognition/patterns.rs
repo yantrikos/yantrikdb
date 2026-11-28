@@ -16,6 +16,7 @@ fn now() -> f64 {
 }
 
 /// Internal raw pattern before persistence.
+#[derive(Clone)]
 struct RawPattern {
     pattern_type: String,
     confidence: f64,
@@ -27,6 +28,55 @@ struct RawPattern {
 }
 
 // ── Mining algorithms ──
+
+/// Upper bound of Belegstellen attached to one `entity_bridge` pattern.
+const ENTITY_BRIDGE_EVIDENCE_CAP: i64 = 64;
+
+/// Up to `cap` memory rids that mention `entity`, ordered deterministically.
+///
+/// Shared by the entity-based miners: the mention table already holds the link
+/// between an entity and the memories behind it, so a pattern that cannot name
+/// at least some of them is a statistic without a source.
+fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT m.rid FROM memory_entities me \
+         JOIN memories m ON m.rid = me.memory_rid \
+         WHERE me.entity_name = ?1 AND m.consolidation_status = 'active' \
+         ORDER BY m.rid LIMIT ?2",
+    )?;
+    let out = stmt
+        .query_map(params![entity, cap], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(out)
+}
+
+/// Up to `cap` rids that mention BOTH entities.
+///
+/// Empty is a legitimate answer: a co-occurrence derived from `edges` is a
+/// statement about the relation graph, and not every edge target is a memory.
+/// The caller keeps the pattern but carries no evidence for it — which is
+/// exactly what keeps it out of the belief layer.
+fn evidence_for_pair(
+    conn: &rusqlite::Connection,
+    a: &str,
+    b: &str,
+    cap: i64,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT m.rid FROM memory_entities x \
+         JOIN memory_entities y \
+           ON y.memory_rid = x.memory_rid AND y.entity_name = ?2 \
+         JOIN memories m ON m.rid = x.memory_rid \
+         WHERE x.entity_name = ?1 AND m.consolidation_status = 'active' \
+         ORDER BY m.rid LIMIT ?3",
+    )?;
+    let out = stmt
+        .query_map(params![a, b, cap], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(out)
+}
 
 /// Find entity pairs that co-occur in memories via shared edge targets.
 fn mine_co_occurrence(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPattern>> {
@@ -54,7 +104,11 @@ fn mine_co_occurrence(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawP
 
     for row in rows {
         let (entity_a, entity_b, shared_count) = row?;
-        let confidence = (shared_count as f64 / 10.0).min(1.0);
+        // Support saturates in the number of shared connections: `shared/10.0`
+        // hit 1.0 at ten and said nothing above it.
+        let confidence = 1.0 - (-(shared_count as f64) / 5.0).exp();
+        let evidence_rids =
+            evidence_for_pair(&conn, &entity_a, &entity_b, ENTITY_BRIDGE_EVIDENCE_CAP)?;
         let mut key_parts = vec![entity_a.clone(), entity_b.clone()];
         key_parts.sort();
 
@@ -66,7 +120,7 @@ fn mine_co_occurrence(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawP
                 entity_label(db, &conn, &entity_a),
                 entity_label(db, &conn, &entity_b),
             ),
-            evidence_rids: vec![],
+            evidence_rids,
             entity_names: vec![entity_a, entity_b],
             context: serde_json::json!({"shared_count": shared_count}),
             dedup_key: format!("co_occurrence:{}", key_parts.join(",")),
@@ -228,9 +282,9 @@ fn mine_valence_trends(db: &YantrikDB, _config: &PatternConfig) -> Result<Vec<Ra
     let conn = db.conn();
 
     // Weekly buckets over the last 5 weeks
-    let mut weeks: Vec<Vec<f64>> = vec![Vec::new(); 5];
+    let mut weeks: Vec<Vec<(String, f64)>> = vec![Vec::new(); 5];
     let mut stmt = conn.prepare(
-        "SELECT valence, created_at FROM memories \
+        "SELECT rid, valence, created_at FROM memories \
          WHERE consolidation_status = 'active' \
          AND created_at > ?1 \
          ORDER BY created_at",
@@ -238,51 +292,66 @@ fn mine_valence_trends(db: &YantrikDB, _config: &PatternConfig) -> Result<Vec<Ra
 
     let cutoff = ts - 86400.0 * 35.0; // 5 weeks
     let rows = stmt.query_map(params![cutoff], |row| {
-        Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, f64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
     })?;
 
     for row in rows {
-        let (valence, created_at) = row?;
+        let (rid, valence, created_at) = row?;
         let age_days = (ts - created_at) / 86400.0;
         let week_idx = (age_days / 7.0) as usize;
         if week_idx < 5 {
-            weeks[week_idx].push(valence);
+            weeks[week_idx].push((rid, valence));
         }
     }
 
     let mut patterns = Vec::new();
 
     // Need at least 3 data points in recent and baseline
-    let recent: Vec<f64> = weeks[0].iter().chain(weeks[1].iter()).copied().collect();
-    let baseline: Vec<f64> = weeks[2]
+    let recent: Vec<(String, f64)> = weeks[0].iter().chain(weeks[1].iter()).cloned().collect();
+    let baseline: Vec<(String, f64)> = weeks[2]
         .iter()
         .chain(weeks[3].iter())
         .chain(weeks[4].iter())
-        .copied()
+        .cloned()
         .collect();
 
     if recent.len() >= 3 && baseline.len() >= 3 {
-        let recent_avg = recent.iter().sum::<f64>() / recent.len() as f64;
-        let baseline_avg = baseline.iter().sum::<f64>() / baseline.len() as f64;
+        let recent_avg = recent.iter().map(|(_, v)| v).sum::<f64>() / recent.len() as f64;
+        let baseline_avg = baseline.iter().map(|(_, v)| v).sum::<f64>() / baseline.len() as f64;
         let delta = recent_avg - baseline_avg;
 
         if delta.abs() > 0.3 {
             let direction = if delta > 0.0 { "positive" } else { "negative" };
+            // Effect size and sample size are two different supports: a large
+            // shift on four memories is not the same finding as on four hundred.
+            let effect = 1.0 - (-delta.abs() / 0.5).exp();
+            let support = 1.0 - (-(recent.len().min(baseline.len()) as f64) / 20.0).exp();
+            let evidence_rids: Vec<String> = recent
+                .iter()
+                .take(ENTITY_BRIDGE_EVIDENCE_CAP as usize)
+                .map(|(r, _)| r.clone())
+                .collect();
 
             patterns.push(RawPattern {
                 pattern_type: "valence_trend".to_string(),
-                confidence: delta.abs().min(1.0),
+                confidence: (effect * support).clamp(0.0, 0.99),
                 description: format!(
                     "Emotional tone has shifted {direction} by {:.2} over recent weeks",
                     delta.abs()
                 ),
-                evidence_rids: vec![],
+                evidence_rids,
                 entity_names: vec![],
                 context: serde_json::json!({
                     "recent_avg": recent_avg,
                     "baseline_avg": baseline_avg,
                     "delta": delta,
                     "direction": direction,
+                    "recent_n": recent.len(),
+                    "baseline_n": baseline.len(),
                 }),
                 dedup_key: format!("valence_trend:{direction}"),
             });
@@ -465,7 +534,6 @@ fn mine_entity_hubs(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPat
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let max_degree = rows.first().map(|(_, d)| *d).unwrap_or(1);
     let mut patterns = Vec::new();
 
     for (entity, degree) in rows {
@@ -475,13 +543,16 @@ fn mine_entity_hubs(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPat
         if crate::knowledge::graph::is_uuid_shaped(&entity) {
             continue;
         }
-        let confidence = degree as f64 / max_degree as f64;
+        // Absolute, saturating: `degree / max_degree` made the top hub exactly
+        // 1.0 whatever its degree, and every other hub a fraction of it.
+        let confidence = 1.0 - (-(degree as f64) / 10.0).exp();
+        let evidence_rids = evidence_for_entity(&conn, &entity, ENTITY_BRIDGE_EVIDENCE_CAP)?;
 
         patterns.push(RawPattern {
             pattern_type: "entity_hub".to_string(),
             confidence,
             description: format!("'{entity}' is a central entity with {degree} connections"),
-            evidence_rids: vec![],
+            evidence_rids,
             entity_names: vec![entity.clone()],
             context: serde_json::json!({"entity": entity, "degree": degree}),
             dedup_key: format!("entity_hub:{entity}"),
@@ -719,10 +790,25 @@ fn mine_cross_domain_patterns(db: &YantrikDB, config: &PatternConfig) -> Result<
 }
 
 /// Detect entities that bridge multiple domains.
+///
+/// Three properties, each measured on the full corpus (28.11.2026):
+///
+/// * **Evidence** — the candidate query already joins the memories behind the
+///   mentions, so their rids are collected instead of discarded
+///   (`evidence_rids: vec![]` left 20 of 20 patterns evidence-free).
+/// * **Confidence** — `balance × support`, both bounded to [0, 1], instead of
+///   `bridge_score / 5.0` clipped at 1.0. The clipped form saturated: every one
+///   of the twenty patterns read exactly 1.000000, so the number ranked nothing.
+/// * **Selection** — deterministic order (confidence, then entity), known
+///   candidates skipped, limit `entity_bridge_max`. The old form sorted on a
+///   saturated score and truncated while iterating a `HashMap`, so each run drew
+///   a different ten of 4,816 candidates and `occurrence_count` stayed at 1.
 fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPattern>> {
+    /// Mention count at which the support term reaches ~63 %.
+    const SUPPORT_SCALE: f64 = 20.0;
+
     let conn = db.conn();
 
-    // Get entity-domain counts
     let mut stmt = conn.prepare(
         "SELECT me.entity_name, m.domain, COUNT(*) as cnt \
          FROM memory_entities me \
@@ -739,7 +825,6 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    // Group by entity
     let mut entity_domains: std::collections::HashMap<String, Vec<(String, i64)>> =
         std::collections::HashMap::new();
     for (entity, domain, count) in rows {
@@ -749,14 +834,31 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
             .push((domain, count));
     }
 
-    // Filter: must span min_domains
     let min_domains = config.entity_bridge_min_domains;
-    let mut patterns = Vec::new();
 
-    // Total entity count for IDF
-    let total_entities: f64 = conn.query_row("SELECT COUNT(*) FROM entities", [], |row| {
-        row.get::<_, i64>(0)
-    })? as f64;
+    // Candidates already stored, as dedup keys: a run must advance through the
+    // pool instead of resampling it.
+    let known: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(context, '$.dedup_key') FROM patterns \
+             WHERE pattern_type = 'entity_bridge' AND status = 'active'",
+        )?;
+        let collected: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))?
+            .filter_map(|r| r.ok().flatten())
+            .collect();
+        collected
+    };
+
+    let mut evidence_stmt = conn.prepare(
+        "SELECT DISTINCT m.rid FROM memory_entities me \
+         JOIN memories m ON m.rid = me.memory_rid \
+         WHERE me.entity_name = ?1 AND m.consolidation_status = 'active' \
+           AND m.domain != 'general' \
+         ORDER BY m.rid LIMIT ?2",
+    )?;
+
+    let mut patterns = Vec::new();
 
     for (entity, domain_counts) in &entity_domains {
         if crate::knowledge::graph::is_uuid_shaped(entity) {
@@ -766,11 +868,13 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
             continue;
         }
 
-        let domain_count = domain_counts.len() as f64;
+        let k = domain_counts.len() as f64;
         let total_mentions: i64 = domain_counts.iter().map(|(_, c)| c).sum();
-
-        // Entropy of domain distribution
         let total = total_mentions as f64;
+
+        // Balance: how evenly the mentions spread over the domains they touch,
+        // normalised by the maximum entropy ln(k). 1.0 = even; near 0 = one
+        // domain dominates and the "bridge" is an artefact of the threshold.
         let entropy: f64 = domain_counts
             .iter()
             .map(|(_, c)| {
@@ -782,20 +886,27 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
                 }
             })
             .sum();
+        let balance = if k > 1.0 {
+            (entropy / k.ln()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
-        // IDF: penalize very common entities
-        let mention_count: i64 = conn
-            .query_row(
-                "SELECT mention_count FROM entities WHERE name = ?1",
-                params![entity],
-                |row| row.get(0),
-            )
-            .unwrap_or(1);
-        let idf = (total_entities / (1.0 + mention_count as f64))
-            .ln()
-            .max(0.1);
+        // Breadth: a bridge over four domains is a stronger claim than one over
+        // two, and the old form could not express that. k=2 → 0.63, k=4 → 0.95.
+        let breadth = 1.0 - (-(k - 1.0)).exp();
 
-        let bridge_score = domain_count.ln() * entropy * idf;
+        // Support: saturating in the number of mentions, so 3+3 mentions are
+        // not worth as much as 100+100. SUPPORT_SCALE = 20 → 6 mentions ≈ 0.26.
+        let support = 1.0 - (-total / SUPPORT_SCALE).exp();
+
+        // A pattern is an observation, not a certainty: the product is capped
+        // below 1.0. The old `min(1.0)` clip turned 20 of 20 patterns into
+        // exactly 1.000000 and destroyed every ranking decision downstream.
+        let confidence = (balance * support * breadth).clamp(0.0, 0.99);
+        if confidence < config.entity_bridge_min_confidence {
+            continue;
+        }
 
         let domains_detail: Vec<serde_json::Value> = domain_counts
             .iter()
@@ -804,29 +915,106 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
 
         patterns.push(RawPattern {
             pattern_type: "entity_bridge".to_string(),
-            confidence: (bridge_score / 5.0).min(1.0), // normalize
+            confidence,
             description: format!(
-                "'{entity}' bridges {} domains ({} total mentions)",
-                domain_counts.len(),
-                total_mentions
+                "'{entity}' bridges {} domains ({total_mentions} mentions, balance {balance:.2})",
+                domain_counts.len()
             ),
-            evidence_rids: vec![],
+            evidence_rids: Vec::new(),
             entity_names: vec![entity.clone()],
             context: serde_json::json!({
                 "domains": domains_detail,
-                "bridge_score": bridge_score,
-                "entropy": entropy,
-                "idf": idf,
+                "balance": balance,
+                "support": support,
+                "breadth": breadth,
             }),
             dedup_key: format!("entity_bridge:{entity}"),
         });
     }
 
-    // Sort by score descending, keep top 10
-    patterns.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    patterns.truncate(10);
+    // Deterministic: the saturated score made every comparison a tie, and the
+    // tie-break used to be HashMap iteration order.
+    patterns.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.entity_names[0].cmp(&b.entity_names[0]))
+    });
 
-    Ok(patterns)
+    // Evidence is read only for the patterns that survive selection. Doing it
+    // inside the scoring loop cost one query per candidate — on the full corpus
+    // that is 4,816 queries against `memory_entities` and the run never finished.
+    //
+    // The budget is split on purpose: most slots walk the pool (new candidates),
+    // a fifth re-emits known ones. Without the second part a pattern is never
+    // seen twice while 933 candidates are above the threshold, so
+    // `occurrence_count` stays 1 and nothing is ever confirmed.
+    let limit = config.entity_bridge_max.max(1);
+    let confirm_slots = (limit / 5).max(1).min(limit);
+    let new_slots = limit.saturating_sub(confirm_slots).max(1);
+
+    let mut out: Vec<RawPattern> = Vec::with_capacity(limit);
+    let mut skipped_for_no_evidence = 0usize;
+
+    for mut pattern in patterns
+        .iter()
+        .filter(|p| !known.contains(&p.dedup_key))
+        .cloned()
+    {
+        if out.len() >= new_slots {
+            break;
+        }
+        if fill_entity_evidence(&mut pattern, &mut evidence_stmt)? {
+            out.push(pattern);
+        } else {
+            skipped_for_no_evidence += 1;
+        }
+    }
+
+    for mut pattern in patterns
+        .iter()
+        .filter(|p| known.contains(&p.dedup_key))
+        .cloned()
+    {
+        if out.len() >= new_slots + confirm_slots {
+            break;
+        }
+        if fill_entity_evidence(&mut pattern, &mut evidence_stmt)? {
+            out.push(pattern);
+        }
+    }
+
+    if skipped_for_no_evidence > 0 {
+        tracing::debug!(
+            skipped = skipped_for_no_evidence,
+            "entity_bridge: candidates skipped, no readable evidence"
+        );
+    }
+
+    Ok(out)
+}
+
+/// Attach up to `ENTITY_BRIDGE_EVIDENCE_CAP` belegstellen to one pattern.
+///
+/// Returns false when no rid is readable: a bridge whose evidence cannot be
+/// named is not a finding, and the caller skips it instead of persisting an
+/// unbacked claim.
+fn fill_entity_evidence(
+    pattern: &mut RawPattern,
+    stmt: &mut rusqlite::Statement<'_>,
+) -> Result<bool> {
+    let entity = pattern.entity_names[0].clone();
+    let rids: Vec<String> = stmt
+        .query_map(params![entity, ENTITY_BRIDGE_EVIDENCE_CAP], |row| {
+            row.get::<_, String>(0)
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    if rids.is_empty() {
+        return Ok(false);
+    }
+    pattern.context["evidence_count"] = serde_json::json!(rids.len());
+    pattern.evidence_rids = rids;
+    Ok(true)
 }
 
 // ── Pattern persistence ──
@@ -835,31 +1023,86 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
 fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
     let conn = db.conn();
 
-    // Check for existing pattern with same dedup key (stored in context)
-    let existing: Option<(String, i64)> = conn
+    // Existing pattern? Read the evidence it already carries. A re-run over the
+    // SAME evidence is not a confirmation — the previous form treated it as one
+    // (`MAX(confidence)` plus `occurrence_count + 1` on every run) and thereby
+    // manufactured conviction without a single new observation.
+    let existing: Option<(String, i64, f64, String)> = conn
         .query_row(
-            "SELECT pattern_id, occurrence_count FROM patterns \
+            "SELECT pattern_id, occurrence_count, confidence, evidence_rids FROM patterns \
              WHERE pattern_type = ?1 \
              AND json_extract(context, '$.dedup_key') = ?2 \
              AND status = 'active'",
             params![raw.pattern_type, raw.dedup_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .ok();
 
-    if let Some((pattern_id, count)) = existing {
-        // Update existing
-        conn.execute(
-            // v0.25: the description is refreshed too. Without this, a row
-            // mined before a rendering fix (the weekday label in #326, the
-            // snippet here) keeps the old text forever, because dedup matches
-            // the existing row and only the counters moved.
-            "UPDATE patterns SET confidence = MAX(confidence, ?1), \
-             last_confirmed = ?2, occurrence_count = ?3, description = ?5 \
-             WHERE pattern_id = ?4",
-            params![raw.confidence, ts, count + 1, pattern_id, raw.description],
-        )?;
-        Ok(false) // not new
+    if let Some((pattern_id, count, prev_conf, prev_evidence_json)) = existing {
+        let prev: std::collections::BTreeSet<String> =
+            serde_json::from_str(&prev_evidence_json).unwrap_or_default();
+        let now_set: std::collections::BTreeSet<String> =
+            raw.evidence_rids.iter().cloned().collect();
+        let added = now_set.difference(&prev).count();
+        let lost = prev.difference(&now_set).count();
+
+        if added > 0 {
+            // NEW evidence — the only thing allowed to raise epistemic
+            // confidence. The gain is damped and scaled by the share of new
+            // material, so one addition does not turn a hypothesis into a fact.
+            let new_share = added as f64 / now_set.len().max(1) as f64;
+            let gain = 0.05 * new_share.clamp(0.1, 1.0);
+            let next_conf = (prev_conf + (1.0 - prev_conf) * gain).min(0.99);
+            let merged: Vec<String> = prev.union(&now_set).cloned().collect();
+            conn.execute(
+                "UPDATE patterns SET confidence = ?1, last_confirmed = ?2, \
+                 occurrence_count = ?3, evidence_rids = ?4, \
+                 context = json_set(context, '$.last_seen', ?2, \
+                   '$.confirmation_count', \
+                   COALESCE(json_extract(context, '$.confirmation_count'), 0) + 1) \
+                 WHERE pattern_id = ?5",
+                params![
+                    next_conf,
+                    ts,
+                    count + 1,
+                    serde_json::to_string(&merged)?,
+                    pattern_id
+                ],
+            )?;
+            for rid in &raw.evidence_rids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO pattern_evidence (pattern_id, rid) VALUES (?1, ?2)",
+                    params![pattern_id, rid],
+                )?;
+            }
+        } else if lost > 0 {
+            // Evidence disappeared: a contradiction, not a confirmation. The
+            // confidence decays and `last_confirmed` deliberately stays put.
+            let next_conf = (prev_conf * 0.9).max(0.0);
+            let remaining: Vec<String> = now_set.iter().cloned().collect();
+            conn.execute(
+                "UPDATE patterns SET confidence = ?1, evidence_rids = ?2, \
+                 context = json_set(context, '$.last_seen', ?3, \
+                   '$.contradiction_count', \
+                   COALESCE(json_extract(context, '$.contradiction_count'), 0) + 1) \
+                 WHERE pattern_id = ?4",
+                params![
+                    next_conf,
+                    serde_json::to_string(&remaining)?,
+                    ts,
+                    pattern_id
+                ],
+            )?;
+        } else {
+            // Re-observation of unchanged evidence: recorded as SEEN, never as
+            // confirmed. No confidence change, no occurrence, no last_confirmed.
+            conn.execute(
+                "UPDATE patterns SET context = json_set(context, '$.last_seen', ?1) \
+                 WHERE pattern_id = ?2",
+                params![ts, pattern_id],
+            )?;
+        }
+        Ok(false)
     } else {
         let pattern_id = crate::id::new_id();
         let hlc = db.tick_hlc();
@@ -870,6 +1113,14 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
         let mut context = raw.context.clone();
         if let serde_json::Value::Object(ref mut map) = context {
             map.insert("dedup_key".to_string(), serde_json::json!(raw.dedup_key));
+            // `strength` is the statistical score of THIS observation; the
+            // `confidence` column is the epistemic value that may only move when
+            // independent evidence arrives. Keeping both makes the difference
+            // inspectable instead of collapsing it into one number.
+            map.insert("strength".to_string(), serde_json::json!(raw.confidence));
+            map.insert("confirmation_count".to_string(), serde_json::json!(0));
+            map.insert("contradiction_count".to_string(), serde_json::json!(0));
+            map.insert("last_seen".to_string(), serde_json::json!(ts));
         }
         let context_json = serde_json::to_string(&context)?;
 
@@ -937,9 +1188,14 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
 /// Mark patterns not confirmed in `max_age_secs` as stale.
 pub fn expire_stale_patterns(db: &YantrikDB, ts: f64, max_age_secs: f64) -> Result<usize> {
     let conn = db.conn();
+    // Staleness is "not even observed for max_age_secs", not "no new evidence
+    // for max_age_secs". Confirmation and observation are different events and
+    // the expiry has to name the one it means — otherwise a stable corpus ages
+    // out every pattern it can still see.
     let changes = conn.execute(
         "UPDATE patterns SET status = 'stale' \
-         WHERE status = 'active' AND last_confirmed < ?1",
+         WHERE status = 'active' \
+           AND COALESCE(json_extract(context, '$.last_seen'), last_confirmed) < ?1",
         params![ts - max_age_secs],
     )?;
     Ok(changes)
@@ -1601,10 +1857,24 @@ mod tests {
         let is_new2 = upsert_pattern(&db, &raw, ts + 1.0).unwrap();
         assert!(!is_new2);
 
-        // Verify occurrence_count incremented
+        // …but with the SAME (here: empty) evidence it is a re-observation, not
+        // a confirmation. The old contract incremented the count on every run,
+        // which manufactured conviction from nothing. A miner that carries no
+        // evidence has no independent observation to confirm on.
         let patterns = get_patterns(&db, Some("entity_hub"), None, 10).unwrap();
         assert_eq!(patterns.len(), 1);
-        assert_eq!(patterns[0].occurrence_count, 2);
+        assert_eq!(patterns[0].occurrence_count, 1);
+        // JSON round-trips the float with fewer digits, so compare within a
+        // hundredth of a second instead of bit-exactly.
+        let last_seen = patterns[0]
+            .context
+            .get("last_seen")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        assert!(
+            (last_seen - (ts + 1.0)).abs() < 0.01,
+            "re-observation is recorded as seen, not as confirmed (last_seen={last_seen})"
+        );
     }
 
     #[test]
@@ -1782,5 +2052,193 @@ mod tests {
             clusters.is_empty(),
             "an invalid created_at must not be labelled as a weekday"
         );
+    }
+}
+
+#[cfg(test)]
+mod evidence_history_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    fn bridge(rids: &[&str], strength: f64) -> RawPattern {
+        RawPattern {
+            pattern_type: "entity_bridge".to_string(),
+            confidence: strength,
+            description: "'X' bridges 2 domains".to_string(),
+            evidence_rids: rids.iter().map(|s| s.to_string()).collect(),
+            entity_names: vec!["X".to_string()],
+            context: serde_json::json!({}),
+            dedup_key: "entity_bridge:X".to_string(),
+        }
+    }
+
+    fn row(db: &YantrikDB) -> (f64, i64, f64, String) {
+        db.conn()
+            .query_row(
+                "SELECT confidence, occurrence_count, last_confirmed, context \
+                 FROM patterns WHERE pattern_type = 'entity_bridge'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    fn ctx_u64(context: &str, key: &str) -> u64 {
+        let v: serde_json::Value = serde_json::from_str(context).unwrap();
+        v.get(key).and_then(|x| x.as_u64()).unwrap_or(0)
+    }
+
+    /// The distinction this test pins: re-observing the SAME evidence is not a
+    /// confirmation. Only a new belegstelle raises epistemic confidence; a lost
+    /// one lowers it. Without this, every mining run manufactured conviction.
+    #[test]
+    fn reobservation_is_not_confirmation_new_evidence_is() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &bridge(&["a", "b"], 0.80), 1000.0).unwrap());
+
+        let (c0, occ0, lc0, ctx0) = row(&db);
+        assert!(
+            (c0 - 0.80).abs() < 1e-9,
+            "first observation = measured strength"
+        );
+        assert_eq!(occ0, 1);
+        assert_eq!(ctx_u64(&ctx0, "confirmation_count"), 0);
+
+        // Same two belegstellen again: nothing may move except `last_seen`.
+        assert!(!upsert_pattern(&db, &bridge(&["a", "b"], 0.80), 2000.0).unwrap());
+        let (c1, occ1, lc1, ctx1) = row(&db);
+        assert!(
+            (c1 - c0).abs() < 1e-9,
+            "re-observation must not raise confidence"
+        );
+        assert_eq!(occ1, occ0, "re-observation must not count as an occurrence");
+        assert!((lc1 - lc0).abs() < 1e-9, "last_confirmed must not move");
+        let v1: serde_json::Value = serde_json::from_str(&ctx1).unwrap();
+        assert_eq!(v1.get("last_seen").and_then(|x| x.as_f64()), Some(2000.0));
+
+        // One genuinely new rid: this IS a confirmation.
+        assert!(!upsert_pattern(&db, &bridge(&["a", "b", "c"], 0.80), 3000.0).unwrap());
+        let (c2, occ2, lc2, ctx2) = row(&db);
+        assert!(c2 > c1, "new evidence must raise confidence: {c2} > {c1}");
+        assert!(c2 < 0.99);
+        assert_eq!(occ2, 2, "one independent confirmation");
+        assert!((lc2 - 3000.0).abs() < 1e-9);
+        assert_eq!(ctx_u64(&ctx2, "confirmation_count"), 1);
+
+        // Evidence disappears: that is a contradiction, not a confirmation.
+        assert!(!upsert_pattern(&db, &bridge(&["a"], 0.80), 4000.0).unwrap());
+        let (c3, occ3, lc3, ctx3) = row(&db);
+        assert!(c3 < c2, "lost evidence must lower confidence: {c3} < {c2}");
+        assert_eq!(occ3, occ2, "a contradiction is not an occurrence");
+        assert!((lc3 - lc2).abs() < 1e-9, "a contradiction does not confirm");
+        assert_eq!(ctx_u64(&ctx3, "contradiction_count"), 1);
+    }
+
+    /// The two representations of one fact must agree: the JSON column and the
+    /// join table. A divergence would let one reader see evidence the other
+    /// does not.
+    #[test]
+    fn evidence_column_and_join_table_agree() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        upsert_pattern(&db, &bridge(&["a", "b"], 0.80), 1000.0).unwrap();
+        upsert_pattern(&db, &bridge(&["a", "b", "c"], 0.80), 2000.0).unwrap();
+
+        let (json_len, rows): (i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT json_array_length(p.evidence_rids), \
+                        (SELECT COUNT(*) FROM pattern_evidence e WHERE e.pattern_id = p.pattern_id) \
+                 FROM patterns p WHERE p.pattern_type = 'entity_bridge'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(json_len, 3, "merged JSON column");
+        assert_eq!(rows, 3, "and the join table must have the same three rids");
+    }
+}
+
+#[cfg(test)]
+mod miner_evidence_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    fn rec(db: &YantrikDB, text: &str, domain: &str, seed: f32) -> String {
+        db.record(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &[seed, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "default",
+            0.8,
+            domain,
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    fn attach(db: &YantrikDB, rid: &str, entity: &str) {
+        db.conn()
+            .execute(
+                "INSERT OR IGNORE INTO memory_entities (memory_rid, entity_name, entity_name_norm) \
+                 VALUES (?1, ?2, ?3)",
+                params![rid, entity, entity.to_lowercase()],
+            )
+            .unwrap();
+    }
+
+    /// The corpus gives these miners nothing (no fresh edges, no recent
+    /// valence), so a zero there proves nothing about the evidence path. This
+    /// builds the data they need and checks that a hub names its memories.
+    #[test]
+    fn entity_hub_carries_the_memories_that_mention_it() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..6 {
+            let rid = rec(
+                &db,
+                &format!("note {i} about Alice"),
+                "work",
+                i as f32 + 1.0,
+            );
+            attach(&db, &rid, "Alice");
+            db.relate("Alice", &format!("target_{i}"), "rel", 1.0)
+                .unwrap();
+        }
+        let config = PatternConfig::default();
+        let hubs = mine_entity_hubs(&db, &config).unwrap();
+        let alice = hubs
+            .iter()
+            .find(|h| h.entity_names[0] == "Alice")
+            .expect("hub");
+        assert!(
+            !alice.evidence_rids.is_empty(),
+            "a hub must name the memories behind it"
+        );
+        assert_eq!(alice.evidence_rids.len(), 6);
+        // absolute, saturating: 6 links -> 1 - e^-0.6
+        assert!((alice.confidence - (1.0 - (-0.6f64).exp())).abs() < 1e-9);
+        assert!(alice.confidence < 1.0, "no hub is a certainty");
+    }
+
+    #[test]
+    fn co_occurrence_carries_the_memories_that_mention_both() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..4 {
+            let rid = rec(&db, &format!("shared {i}"), "work", i as f32 + 1.0);
+            attach(&db, &rid, "Alice");
+            attach(&db, &rid, "Bob");
+            db.relate("Alice", &format!("mem_{i}"), "about", 1.0)
+                .unwrap();
+            db.relate("Bob", &format!("mem_{i}"), "about", 1.0).unwrap();
+        }
+        let co = mine_co_occurrence(&db, &PatternConfig::default()).unwrap();
+        assert!(!co.is_empty());
+        let pair = &co[0];
+        assert_eq!(pair.evidence_rids.len(), 4);
+        assert!(pair.confidence > 0.0 && pair.confidence < 1.0);
     }
 }
