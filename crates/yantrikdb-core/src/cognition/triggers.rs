@@ -339,8 +339,9 @@ fn check_redundancy_in_namespace(
         for (rid, _, _) in &rows {
             let names: std::collections::HashSet<String> = stmt
                 .query_map(rusqlite::params![rid], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                // Propagate: a swallowed read error would look like "no shared
+                // entities" and turn a potential conflict into a duplicate.
+                .collect::<std::result::Result<std::collections::HashSet<String>, _>>()?;
             out.push(names);
         }
         out
@@ -362,7 +363,7 @@ fn check_redundancy_in_namespace(
     let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
     let t_ns = std::time::Instant::now();
     if timing {
-        eprintln!("REDUNDANCY ns={namespace} rows={} start", rows.len());
+        tracing::debug!(target: "yantrikdb::think", namespace, rows = rows.len(), "redundancy start");
     }
 
     for i in 0..rows.len() {
@@ -406,7 +407,14 @@ fn check_redundancy_in_namespace(
                     } else {
                         (&entities[j], &entities[i])
                     };
-                    small.iter().filter(|e| large.contains(*e)).collect()
+                    {
+                        // Stable output: a HashSet has no order, and this lands
+                        // in the trigger's reason and context.shared_entities.
+                        let mut v: Vec<&String> =
+                            small.iter().filter(|e| large.contains(*e)).collect();
+                        v.sort();
+                        v
+                    }
                 };
                 let is_potential_conflict = !shared.is_empty() && sim < 0.98;
 
@@ -566,11 +574,13 @@ fn check_redundancy_in_namespace(
 
     triggers.truncate(5);
     if timing {
-        eprintln!(
-            "REDUNDANCY ns={namespace} rows={} done {:.2}s triggers={}",
-            rows.len(),
-            t_ns.elapsed().as_secs_f64(),
-            triggers.len()
+        tracing::debug!(
+            target: "yantrikdb::think",
+            namespace,
+            rows = rows.len(),
+            ms = t_ns.elapsed().as_millis() as u64,
+            triggers = triggers.len(),
+            "redundancy done"
         );
     }
     Ok(triggers)
@@ -1202,8 +1212,6 @@ fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persiste
     })
 }
 
-/// Check if two memory texts differ by tokens in the same substitution category.
-/// Returns (category_name, token_a, token_b) if a match is found.
 /// Words of a text, normalised the way the substitution tables store tokens.
 fn tokenize_words(text: &str) -> std::collections::HashSet<String> {
     text.split_whitespace()
@@ -1244,6 +1252,8 @@ fn load_substitution_pairs(
     Ok(out)
 }
 
+/// Check if two memory texts differ by tokens in the same substitution category.
+/// Returns (category_name, token_a, token_b) if a match is found.
 fn check_substitution_category_pair(
     pairs: &std::collections::HashMap<(String, String), String>,
     words_a: &std::collections::HashSet<String>,
@@ -1261,7 +1271,9 @@ fn check_substitution_category_pair(
     // The reported token pair may differ from the old form's first hit (that
     // order came from HashSet iteration and was never deterministic); the
     // decision — "these two texts hit substitution category X" — is unchanged.
-    let mut hits: Vec<(&String, &String)> = pairs
+    // The category travels with the hit: no second lookup, no clone per
+    // candidate. Sorting keeps the reported pair deterministic.
+    let mut hits: Vec<(&String, &String, &String)> = pairs
         .iter()
         // Exactly the old `diff_a x diff_b` set: `ta` only in A, `tb` only in B.
         // Probing all shared tokens would change the decision, not just its cost.
@@ -1271,13 +1283,11 @@ fn check_substitution_category_pair(
                 && words_b.contains(tb)
                 && !words_a.contains(tb)
         })
-        .map(|((ta, tb), _)| (ta, tb))
+        .map(|((ta, tb), cat)| (ta, tb, cat))
         .collect();
     hits.sort();
-    for (ta, tb) in hits {
-        if let Some(cat_name) = pairs.get(&(ta.clone(), tb.clone())) {
-            return Some((cat_name.clone(), ta.clone(), tb.clone()));
-        }
+    if let Some((ta, tb, cat_name)) = hits.into_iter().next() {
+        return Some((cat_name.clone(), ta.clone(), tb.clone()));
     }
     None
 }

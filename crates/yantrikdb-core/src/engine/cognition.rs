@@ -132,30 +132,44 @@ impl YantrikDB {
             0
         };
 
-        // Phase 0 is timed inside the run_check block below.
-        let expired = 0usize;
+        // Phase 0: expire old triggers.
+        //
+        // The count is public: it reaches the Python result dict, the CLI's
+        // "Expired triggers:", the MCP tool and maintenance.think_triggers_expired.
+        // It is timed separately here instead of inside the run_check! block.
+        let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
+        let phase_t0 = crate::time::Instant::now();
+        let expired = crate::triggers::expire_triggers(self, ts)?;
+        if timing {
+            tracing::debug!(
+                target: "yantrikdb::think",
+                phase = "expire_triggers",
+                ms = phase_t0.elapsed().as_millis() as u64,
+                "think phase"
+            );
+        }
 
         // Phase 1: Run all trigger checks
         //
         // These run UNCONDITIONALLY — they are not behind the run_* switches —
         // so a "think with everything off" still executes them. The timing
         // below exists to name the one that dominates on a large store.
-        let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
         let mut all_triggers = Vec::new();
         macro_rules! run_check {
             ($label:expr, $call:expr) => {{
                 let t0 = crate::time::Instant::now();
                 let out = $call;
                 if timing {
-                    eprintln!("THINK {:>26} {:>8.2}s", $label, t0.elapsed().as_secs_f64());
+                    tracing::debug!(
+                        target: "yantrikdb::think",
+                        phase = $label,
+                        ms = t0.elapsed().as_millis() as u64,
+                        "think phase"
+                    );
                 }
                 all_triggers.extend(out);
             }};
         }
-        run_check!("expire_triggers", {
-            let _ = crate::triggers::expire_triggers(self, ts)?;
-            Vec::new()
-        });
         run_check!(
             "decay",
             crate::triggers::check_decay_triggers(
@@ -704,5 +718,53 @@ impl YantrikDB {
         limit: usize,
     ) -> Result<Vec<Pattern>> {
         crate::patterns::get_patterns(self, pattern_type, status, limit)
+    }
+}
+
+#[cfg(test)]
+mod think_expiry_tests {
+    use super::*;
+
+    /// `think()` must report how many triggers it expired.
+    ///
+    /// The count is public: it reaches the Python result dict, the CLI's
+    /// "Expired triggers:", the MCP tool and `maintenance.think_triggers_expired`.
+    /// When Phase 0 moved into the timing macro the count was dropped and
+    /// nothing in the suite noticed.
+    #[test]
+    fn think_reports_the_expired_trigger_count() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let past = crate::time::now_secs() - 3600.0;
+        {
+            let conn = db.conn();
+            for i in 0..3 {
+                conn.execute(
+                    "INSERT INTO trigger_log
+                     (trigger_id, trigger_type, urgency, status, reason, suggested_action,
+                      source_rids, context, created_at, expires_at, hlc, origin_actor)
+                     VALUES (?1, 'decay', 0.5, 'pending', 'test', 'review',
+                             '[]', '{}', ?2, ?3, x'00', 'test')",
+                    rusqlite::params![format!("trig_{i}"), past - 60.0, past],
+                )
+                .unwrap();
+            }
+        }
+
+        let config = ThinkConfig {
+            run_consolidation: false,
+            run_conflict_scan: false,
+            run_pattern_mining: false,
+            run_personality: false,
+            ..Default::default()
+        };
+        let result = db.think(&config).unwrap();
+        assert_eq!(
+            result.expired_triggers, 3,
+            "the expiry count must reach the caller"
+        );
+
+        // And it is a real count: a second run has nothing left to expire.
+        let again = db.think(&config).unwrap();
+        assert_eq!(again.expired_triggers, 0);
     }
 }
