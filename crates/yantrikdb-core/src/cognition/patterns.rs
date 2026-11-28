@@ -38,10 +38,20 @@ const ENTITY_BRIDGE_EVIDENCE_CAP: i64 = 64;
 /// between an entity and the memories behind it, so a pattern that cannot name
 /// at least some of them is a statistic without a source.
 fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> Result<Vec<String>> {
+    // One namespace only. Pattern triggers carry `evidence_rids` as
+    // `source_rids`, and `drop_cross_namespace_triggers` discards any trigger
+    // whose rids resolve to different namespaces — so evidence spanning two
+    // stores would silently delete the pattern's trigger. The dominant
+    // namespace is the one the entity is mentioned in most.
     let mut stmt = conn.prepare(
         "SELECT DISTINCT m.rid FROM memory_entities me \
          JOIN memories m ON m.rid = me.memory_rid \
          WHERE me.entity_name = ?1 AND m.consolidation_status = 'active' \
+           AND m.namespace = ( \
+             SELECT m2.namespace FROM memory_entities me2 \
+             JOIN memories m2 ON m2.rid = me2.memory_rid \
+             WHERE me2.entity_name = ?1 AND m2.consolidation_status = 'active' \
+             GROUP BY m2.namespace ORDER BY COUNT(*) DESC LIMIT 1) \
          ORDER BY m.rid DESC LIMIT ?2",
     )?;
     let out = stmt
@@ -69,6 +79,11 @@ fn evidence_for_pair(
            ON y.memory_rid = x.memory_rid AND y.entity_name = ?2 \
          JOIN memories m ON m.rid = x.memory_rid \
          WHERE x.entity_name = ?1 AND m.consolidation_status = 'active' \
+           AND m.namespace = ( \
+             SELECT m2.namespace FROM memory_entities me2 \
+             JOIN memories m2 ON m2.rid = me2.memory_rid \
+             WHERE me2.entity_name = ?1 AND m2.consolidation_status = 'active' \
+             GROUP BY m2.namespace ORDER BY COUNT(*) DESC LIMIT 1) \
          ORDER BY m.rid DESC LIMIT ?3",
     )?;
     let out = stmt
@@ -818,6 +833,14 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
          HAVING cnt >= ?1",
     )?;
 
+    let total_active: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE consolidation_status = 'active'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
     let min_mentions = config.entity_bridge_min_mentions_per_domain as i64;
     let rows: Vec<(String, String, i64)> = stmt
         .query_map(params![min_mentions], |row| {
@@ -903,7 +926,20 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
         // A pattern is an observation, not a certainty: the product is capped
         // below 1.0. The old `min(1.0)` clip turned 20 of 20 patterns into
         // exactly 1.000000 and destroyed every ranking decision downstream.
-        let confidence = (balance * support * breadth).clamp(0.0, 0.99);
+        // Commonness: the term the old formula had and the first version of
+        // this one dropped. `balance` rewards spread across domains, which a
+        // ubiquitous token reaches easily; without a frequency term the top of
+        // the list fills with generic words ("Url", "BUILD"). The ratio is
+        // bounded to [0,1]: ~1 for a rare entity, ~0.4 for one mentioned in
+        // 1.4 % of the corpus, so it damps without flipping the ranking.
+        let idf = if total_active > 0 {
+            ((1.0 + total_active as f64 / (1.0 + total_mentions as f64)).ln()
+                / (1.0 + total_active as f64).ln())
+            .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let confidence = (balance * support * breadth * idf).clamp(0.0, 0.99);
         if confidence < config.entity_bridge_min_confidence {
             continue;
         }
@@ -932,6 +968,7 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
                 // rids beyond the cap never enter the list, and losing one of
                 // the sampled 64 would otherwise look like new evidence.
                 "mentions": total_mentions,
+                "idf": idf,
             }),
             dedup_key: format!("entity_bridge:{entity}"),
         });
@@ -1114,6 +1151,32 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
         let now_mentions = raw.context.get("mentions").and_then(|v| v.as_u64());
         let added = now_set.difference(&prev).count();
 
+        // A pattern written before `mentions` existed has no comparable
+        // count. Rather than damping it, take the measurement this run just
+        // made: that is the migration, and it happens the first time a miner
+        // finds the pattern again.
+        if prev_mentions.is_none() && now_mentions.is_some() {
+            conn.execute(
+                "UPDATE patterns SET confidence = ?1, last_confirmed = ?2, \
+                 context = json_set(context, '$.last_seen', ?2, '$.mentions', ?3, \
+                   '$.rescore_count', \
+                   COALESCE(json_extract(context, '$.rescore_count'), 0) + 1) \
+                 WHERE pattern_id = ?4",
+                params![
+                    raw.confidence.min(0.99),
+                    ts,
+                    now_mentions.unwrap_or(0) as i64,
+                    pattern_id
+                ],
+            )?;
+            sync_evidence(
+                &conn,
+                &pattern_id,
+                &now_set.iter().cloned().collect::<Vec<_>>(),
+            )?;
+            return Ok(false);
+        }
+
         let grew = match (prev_mentions, now_mentions) {
             (Some(prev_n), Some(now_n)) => now_n > prev_n,
             // No count recorded yet (a pattern written by an older version):
@@ -1288,6 +1351,19 @@ pub fn expire_stale_patterns(db: &YantrikDB, ts: f64, max_age_secs: f64) -> Resu
 /// Run all pattern mining algorithms.
 pub fn mine_patterns(db: &YantrikDB, config: &PatternConfig) -> Result<PatternMiningResult> {
     let ts = now();
+
+    // Rows written by the old formula sit at exactly 1.0 and outrank every
+    // measured pattern. They carry no `mentions`, so their score cannot be
+    // recomputed without the observation behind it — the honest first step is
+    // to put them under the same ceiling as everything else. A row that is
+    // still found by a miner is re-scored properly in `upsert_pattern`.
+    db.conn().execute(
+        "UPDATE patterns SET confidence = MIN(confidence, 0.99) \
+         WHERE status = 'active' AND json_extract(context, '$.mentions') IS NULL \
+           AND confidence > 0.99",
+        [],
+    )?;
+
     let mut new_count = 0;
     let mut updated_count = 0;
 
@@ -2428,5 +2504,86 @@ mod evidence_lifecycle_tests {
             .collect();
         assert_eq!(json, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(rows, json, "the dropped rid must leave the join table too");
+    }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    fn seed_legacy(db: &YantrikDB, confidence: f64) {
+        // A production row is recent: `expire_stale_patterns` would otherwise
+        // retire it before any miner can see it again, which is correct
+        // behaviour but not what this test is about.
+        let now = crate::time::now_secs();
+        db.conn()
+            .execute(
+                "INSERT INTO patterns
+                 (pattern_id, pattern_type, status, confidence, description, evidence_rids,
+                  entity_names, context, first_seen, last_confirmed, occurrence_count, hlc,
+                  origin_actor)
+                 VALUES ('legacy1', 'entity_bridge', 'active', ?1, 'old formula', '[]',
+                         '[\"X\"]',
+                         json_object('dedup_key', 'entity_bridge:X', 'last_seen', ?2),
+                         ?2, ?2, 1, x'00', 'test')",
+                rusqlite::params![confidence, now],
+            )
+            .unwrap();
+    }
+
+    /// Point 4: a row from the old formula is re-scored, not damped, the first
+    /// time a miner finds it again — and loses its 1.0 ceiling immediately.
+    #[test]
+    fn legacy_rows_are_capped_then_rescored() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        seed_legacy(&db, 1.0);
+
+        // The cap runs with every mining pass, even if nothing is found.
+        let config = PatternConfig {
+            run_cross_domain: false,
+            ..Default::default()
+        };
+        mine_patterns(&db, &config).unwrap();
+        let capped: f64 = db
+            .conn()
+            .query_row(
+                "SELECT confidence FROM patterns WHERE pattern_id='legacy1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            capped <= 0.99,
+            "a legacy row must not outrank measured ones"
+        );
+
+        // Now the miner finds it again: the measured strength replaces the old value.
+        let measured = RawPattern {
+            pattern_type: "entity_bridge".to_string(),
+            confidence: 0.70,
+            description: "'X' bridges 2 domains".to_string(),
+            evidence_rids: vec!["r1".to_string(), "r2".to_string()],
+            entity_names: vec!["X".to_string()],
+            context: serde_json::json!({"mentions": 120}),
+            dedup_key: "entity_bridge:X".to_string(),
+        };
+        upsert_pattern(&db, &measured, 50.0).unwrap();
+
+        let (conf, ctx): (f64, String) = db
+            .conn()
+            .query_row(
+                "SELECT confidence, context FROM patterns WHERE pattern_id='legacy1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            (conf - 0.70).abs() < 1e-9,
+            "re-scored to the measurement, got {conf}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&ctx).unwrap();
+        assert_eq!(v.get("mentions").and_then(|x| x.as_u64()), Some(120));
+        assert_eq!(v.get("rescore_count").and_then(|x| x.as_u64()), Some(1));
     }
 }
