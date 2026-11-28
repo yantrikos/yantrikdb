@@ -37,32 +37,59 @@ const ENTITY_BRIDGE_EVIDENCE_CAP: i64 = 64;
 /// Shared by the entity-based miners: the mention table already holds the link
 /// between an entity and the memories behind it, so a pattern that cannot name
 /// at least some of them is a statistic without a source.
+/// Cap rids drawn from the namespace that mentions the entity most often.
+///
+/// Deterministic on purpose: ties break on the namespace name, so two runs
+/// over the same store return the same evidence and the same `dedup_key`
+/// rather than alternating between equally represented namespaces.
+fn sample_from_dominant_namespace(rows: Vec<(String, String)>, cap: i64) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut per_ns: HashMap<&str, usize> = HashMap::new();
+    for (_, ns) in &rows {
+        *per_ns.entry(ns.as_str()).or_default() += 1;
+    }
+    // Owned so the borrow ends before `rows` is consumed below.
+    let dominant = per_ns
+        .iter()
+        .max_by(|(ns_a, count_a), (ns_b, count_b)| {
+            count_a.cmp(count_b).then_with(|| ns_b.cmp(ns_a))
+        })
+        .map(|(ns, _)| ns.to_string());
+    let Some(dominant) = dominant else {
+        return Vec::new();
+    };
+    let mut rids: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, ns)| *ns == dominant)
+        .map(|(rid, _)| rid)
+        .collect();
+    rids.sort();
+    rids.reverse();
+    rids.truncate(cap.max(0) as usize);
+    rids
+}
+
 fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> Result<Vec<String>> {
-    // NOTE (open review point): evidence should come from ONE namespace,
-    // because `drop_cross_namespace_triggers` discards a trigger whose rids
-    // resolve to different stores. The SQL form of that (a correlated
-    // `GROUP BY namespace ORDER BY COUNT(*) DESC` subquery) cost the query
-    // planner minutes on the 48k corpus — measured with py-spy
-    // (`whereLoopAddBtreeIndex` / `whereScanNext`). The cheap form is to fetch
-    // `(rid, namespace)` here and keep the dominant namespace in Rust; not
-    // done yet.
+    // Evidence must come from ONE namespace. Pattern triggers carry
+    // `evidence_rids` as `source_rids`, and `drop_cross_namespace_triggers`
+    // discards any trigger whose rids resolve to different namespaces - so
+    // evidence spanning two stores would silently delete the pattern's
+    // trigger.
     //
-    // One namespace only. Pattern triggers carry `evidence_rids` as
-    // `source_rids`, and `drop_cross_namespace_triggers` discards any trigger
-    // whose rids resolve to different namespaces — so evidence spanning two
-    // stores would silently delete the pattern's trigger. The dominant
-    // namespace is the one the entity is mentioned in most.
+    // The namespace is chosen in Rust, not in SQL. Asking the planner for a
+    // correlated `GROUP BY namespace ORDER BY COUNT(*) DESC` here cost
+    // minutes on the 48k corpus (py-spy: `whereLoopAddBtreeIndex` /
+    // `whereScanNext`). This form is one flat join and a counter.
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT m.rid FROM memory_entities me \
+        "SELECT DISTINCT m.rid, m.namespace FROM memory_entities me \
          JOIN memories m ON m.rid = me.memory_rid \
-         WHERE me.entity_name = ?1 AND m.consolidation_status = 'active' \
-         ORDER BY m.rid DESC LIMIT ?2",
+         WHERE me.entity_name = ?1 AND m.consolidation_status = 'active'",
     )?;
-    let out = stmt
-        .query_map(params![entity, cap], |r| r.get::<_, String>(0))?
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![entity], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .filter_map(|r| r.ok())
         .collect();
-    Ok(out)
+    Ok(sample_from_dominant_namespace(rows, cap))
 }
 
 /// Up to `cap` rids that mention BOTH entities.
@@ -78,18 +105,17 @@ fn evidence_for_pair(
     cap: i64,
 ) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT m.rid FROM memory_entities x \
+        "SELECT DISTINCT m.rid, m.namespace FROM memory_entities x \
          JOIN memory_entities y \
            ON y.memory_rid = x.memory_rid AND y.entity_name = ?2 \
          JOIN memories m ON m.rid = x.memory_rid \
-         WHERE x.entity_name = ?1 AND m.consolidation_status = 'active' \
-         ORDER BY m.rid DESC LIMIT ?3",
+         WHERE x.entity_name = ?1 AND m.consolidation_status = 'active'",
     )?;
-    let out = stmt
-        .query_map(params![a, b, cap], |r| r.get::<_, String>(0))?
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![a, b], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .filter_map(|r| r.ok())
         .collect();
-    Ok(out)
+    Ok(sample_from_dominant_namespace(rows, cap))
 }
 
 /// Find entity pairs that co-occur in memories via shared edge targets.
@@ -1778,6 +1804,20 @@ mod tests {
         assert!(
             conf >= raw.confidence,
             "confidence is raised, never lowered"
+
+    #[test]
+    fn evidence_stays_inside_the_dominant_namespace() {
+        // Review point 6: a trigger whose rids span two namespaces is dropped
+        // by `drop_cross_namespace_triggers`, so evidence has to come from one.
+        let rows = vec![
+            ("r1".to_string(), "narrow".to_string()),
+            ("r2".to_string(), "wide".to_string()),
+            ("r3".to_string(), "wide".to_string()),
+            ("r4".to_string(), "wide".to_string()),
+        ];
+        assert_eq!(
+            sample_from_dominant_namespace(rows, 10),
+            vec!["r4".to_string(), "r3".to_string(), "r2".to_string()]
         );
     }
 
@@ -1939,6 +1979,21 @@ mod tests {
             "the corrected label falls back to the rid, got {:?}",
             same[0].description
         );
+
+    #[test]
+    fn evidence_cap_and_ties_are_deterministic() {
+        // Equal mention counts must not alternate between runs: the tie breaks
+        // on the namespace name, and the cap truncates the newest-first list.
+        let rows = vec![
+            ("b1".to_string(), "beta".to_string()),
+            ("a1".to_string(), "alpha".to_string()),
+            ("a2".to_string(), "alpha".to_string()),
+            ("b2".to_string(), "beta".to_string()),
+        ];
+        let first = sample_from_dominant_namespace(rows.clone(), 1);
+        let second = sample_from_dominant_namespace(rows, 1);
+        assert_eq!(first, second, "same store must give the same sample");
+        assert_eq!(first, vec!["a2".to_string()]);
     }
 
     #[test]
