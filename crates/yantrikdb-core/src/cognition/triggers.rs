@@ -329,8 +329,30 @@ fn check_redundancy_in_namespace(
             .collect::<Result<Vec<_>>>()?
     }; // conn lock released here
 
+    // One query per row instead of two per pair, and as sets: the pair loop
+    // below is then pure in-memory work.
+    let entities: Vec<std::collections::HashSet<String>> = {
+        let conn = db.conn();
+        let mut stmt =
+            conn.prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (rid, _, _) in &rows {
+            let names: std::collections::HashSet<String> = stmt
+                .query_map(rusqlite::params![rid], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            out.push(names);
+        }
+        out
+    };
+
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
+    let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
+    let t_ns = std::time::Instant::now();
+    if timing {
+        eprintln!("REDUNDANCY ns={namespace} rows={} start", rows.len());
+    }
 
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
@@ -359,25 +381,22 @@ fn check_redundancy_in_namespace(
                 context.insert("rid_a".to_string(), serde_json::json!(rows[i].0));
                 context.insert("rid_b".to_string(), serde_json::json!(rows[j].0));
 
-                // Check if the pair shares entities — if so, this is likely a
-                // contradiction (same topic, different facts) not a simple duplicate.
-                let (entities_a, entities_b) = {
-                    let conn = db.conn();
-                    let ea: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[i].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let eb: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[j].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    (ea, eb)
+                // Entity overlap decides duplicate-vs-contradiction.
+                //
+                // Resolved ONCE per row before the pair loop, into sets. The
+                // previous form queried twice per pair and compared with
+                // `Vec::contains`, which is O(n*m): on the `vela:adr` namespace
+                // (up to 4,399 entities per record, 435 pairs) that is ~17.6
+                // million string comparisons per pair. `think()` never returned
+                // on that namespace — measured, not inferred.
+                let shared: Vec<&String> = {
+                    let (small, large) = if entities[i].len() <= entities[j].len() {
+                        (&entities[i], &entities[j])
+                    } else {
+                        (&entities[j], &entities[i])
+                    };
+                    small.iter().filter(|e| large.contains(*e)).collect()
                 };
-
-                let shared: Vec<&String> = entities_a
-                    .iter()
-                    .filter(|e| entities_b.contains(e))
-                    .collect();
                 let is_potential_conflict = !shared.is_empty() && sim < 0.98;
 
                 if is_potential_conflict {
@@ -542,6 +561,14 @@ fn check_redundancy_in_namespace(
     }
 
     triggers.truncate(5);
+    if timing {
+        eprintln!(
+            "REDUNDANCY ns={namespace} rows={} done {:.2}s triggers={}",
+            rows.len(),
+            t_ns.elapsed().as_secs_f64(),
+            triggers.len()
+        );
+    }
     Ok(triggers)
 }
 
@@ -2199,5 +2226,69 @@ mod tests {
             .remove("redundancy_sim_threshold");
         let cfg: crate::types::ThinkConfig = serde_json::from_value(old).unwrap();
         assert_eq!(cfg.redundancy_sim_threshold, 0.85);
+    }
+}
+
+#[cfg(test)]
+mod redundancy_cost_tests {
+    use super::*;
+
+    /// Entity overlap must not be quadratic.
+    ///
+    /// The `vela:adr` namespace holds records with up to 4,399 entities. The old
+    /// pair loop queried the mention table twice per pair and compared with
+    /// `Vec::contains`, so a 30-row namespace meant ~17.6 million string
+    /// comparisons per pair — `think()` never returned there.
+    ///
+    /// Discriminating: the fixture below finishes in well under a second with
+    /// sets and one query per row, and takes tens of seconds with the old form.
+    #[test]
+    fn entity_overlap_is_linear_not_quadratic() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let vec = vec![0.25f32; 8];
+        let mut rids = Vec::new();
+        for i in 0..20 {
+            let rid = db
+                .record(
+                    &format!("adr document {i}"),
+                    "semantic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &vec,
+                    "adr-test",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        {
+            let conn = db.conn();
+            for rid in &rids {
+                for n in 0..3000 {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_entities \
+                         (memory_rid, entity_name, entity_name_norm) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![rid, format!("entity_{n}"), format!("entity_{n}")],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let triggers = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!triggers.is_empty(), "identical vectors are redundant");
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "entity overlap took {:.1}s — the pair loop is quadratic again",
+            elapsed.as_secs_f64()
+        );
     }
 }

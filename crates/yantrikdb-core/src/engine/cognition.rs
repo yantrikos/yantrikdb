@@ -132,30 +132,64 @@ impl YantrikDB {
             0
         };
 
-        // Phase 0: Expire old triggers
-        let expired = crate::triggers::expire_triggers(self, ts)?;
+        // Phase 0 is timed inside the run_check block below.
+        let expired = 0usize;
 
         // Phase 1: Run all trigger checks
+        //
+        // These run UNCONDITIONALLY — they are not behind the run_* switches —
+        // so a "think with everything off" still executes them. The timing
+        // below exists to name the one that dominates on a large store.
+        let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
         let mut all_triggers = Vec::new();
-        all_triggers.extend(crate::triggers::check_decay_triggers(
-            self,
-            config.importance_threshold,
-            config.decay_threshold,
-            config.max_triggers,
-        )?);
-        all_triggers.extend(crate::triggers::check_consolidation_triggers(
-            self,
-            config.min_active_memories,
-        )?);
-        all_triggers.extend(crate::triggers::check_conflict_escalation(self)?);
-        all_triggers.extend(crate::triggers::check_temporal_drift(self)?);
-        all_triggers.extend(crate::triggers::check_redundancy(
-            self,
-            config.redundancy_sim_threshold,
-        )?);
-        all_triggers.extend(crate::triggers::check_relationship_insight(self)?);
-        all_triggers.extend(crate::triggers::check_valence_trend(self)?);
-        all_triggers.extend(crate::triggers::check_entity_anomaly(self)?);
+        macro_rules! run_check {
+            ($label:expr, $call:expr) => {{
+                let t0 = crate::time::Instant::now();
+                let out = $call;
+                if timing {
+                    eprintln!("THINK {:>26} {:>8.2}s", $label, t0.elapsed().as_secs_f64());
+                }
+                all_triggers.extend(out);
+            }};
+        }
+        run_check!("expire_triggers", {
+            let _ = crate::triggers::expire_triggers(self, ts)?;
+            Vec::new()
+        });
+        run_check!(
+            "decay",
+            crate::triggers::check_decay_triggers(
+                self,
+                config.importance_threshold,
+                config.decay_threshold,
+                config.max_triggers,
+            )?
+        );
+        run_check!(
+            "consolidation",
+            crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
+        );
+        run_check!(
+            "conflict_escalation",
+            crate::triggers::check_conflict_escalation(self)?
+        );
+        run_check!(
+            "temporal_drift",
+            crate::triggers::check_temporal_drift(self)?
+        );
+        run_check!(
+            "redundancy",
+            crate::triggers::check_redundancy(self, config.redundancy_sim_threshold)?
+        );
+        run_check!(
+            "relationship_insight",
+            crate::triggers::check_relationship_insight(self)?
+        );
+        run_check!("valence_trend", crate::triggers::check_valence_trend(self)?);
+        run_check!(
+            "entity_anomaly",
+            crate::triggers::check_entity_anomaly(self)?
+        );
 
         // Phase 1.9 (v0.7.23 prototype): bridge free-text attribute-value
         // facts into the claim layer so the conflict scan below can see
