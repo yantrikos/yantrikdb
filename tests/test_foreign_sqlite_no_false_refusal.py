@@ -1,14 +1,16 @@
-"""Der neue shm-Identitaetscheck darf legitime Zugriffe nicht ablehnen.
+"""Legitimate access must not be refused by the shm-identity check.
 
-Geprueft werden die Faelle, die im Betrieb vorkommen und NICHT als
-Fremdbibliothek im eigenen Prozess gelten:
+Four cases that occur in the field and have to keep working:
 
-  * ein anderer PROZESS oeffnet und schliesst denselben Store (erlaubt: die
-    POSIX-Locks sind pro Prozess, der Kernel serialisiert);
-  * ein anderer Prozess macht einen WAL-Checkpoint;
-  * die Engine schliesst und oeffnet denselben Store neu;
-  * viele Schreibvorgaenge mit zwischenzeitlichem Lesen (kein Wechsel der
-    Dateiidentitaet).
+  * another **process** opening and closing the same store (legitimate: POSIX
+    locks are per process, the kernel serialises);
+  * another process running a WAL checkpoint;
+  * the engine closing and reopening the same store;
+  * a run of writes, each row verified from a child process.
+
+The first version of the visibility check read the row with Python's sqlite3 in
+the same process and died with a bus error — that is #225 itself, which is also
+why the check now runs in a child process.
 """
 
 import subprocess

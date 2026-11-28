@@ -1,62 +1,80 @@
-"""Regressionstest: kurzlebige Fremdverbindung darf keinen Schreibverlust erzeugen.
+"""Regression tests: a short-lived foreign connection must not void a write.
 
-Der Wächter sucht in /proc/self/maps nach einem zweiten Mapping der `-shm`.
-Eine Verbindung, die zwischen zwei Scans öffnet und schließt, hinterlässt kein
-Mapping — ihr Close löscht aber die `-shm` (sie hält sich für den letzten
-Nutzer, weil POSIX-Locks prozessweit gelten). Der nächste Engine-Commit landet
-dann in einem WAL, den niemand koordiniert: `record()` gab eine rid zurück und
-die Zeile war nie sichtbar.
+The #225 guard looks for a second mapping of the store's `-shm` in
+`/proc/self/maps`, so it only sees a foreign library while that library is
+open. A connection that opens and closes between two scans leaves no mapping,
+but its close unlinks the `-shm` (and the WAL), because with POSIX locks being
+per process it believes itself the last user. The engine is then left with a
+shm the path no longer names, and its next commit lands in a WAL nobody
+coordinates.
 
-Der Test ist diskriminierend: ohne Fix schlägt er mit genau diesem Symptom fehl;
-mit Fix wird der Schreibvorgang mit `ForeignSqliteInstance` verweigert.
+Two scenarios, both measured on 0.24.0 (`record()` returned a rid, a child
+process counted 0 rows):
+
+* **A** — the engine writes first, then a foreign connection opens, commits and
+  closes, then the engine writes again.
+* **B** — the foreign connection opens, commits and closes **before the
+  engine's first write**. This one needs the shm identity to be seeded at the
+  end of initialisation; a lazy first look sees an already-unlinked shm and
+  reads it as "nothing happened".
+
+Each test passes when the write is refused with `ForeignSqliteInstance`, or —
+if the engine accepted it — when the row is actually there.
+
+The scenarios run in a child process on purpose: a detection taints the engine
+for the rest of its life (#225), and a tainted engine alive in the pytest
+process makes later tests die with a bus error. Letting the child exit takes
+the tainted instance with it — and it is the same method the reviewer used to
+verify the table.
 """
 
-import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
-import pytest
-
-import yantrikdb
-
-DIM = 8
-VEC = [1.0] + [0.0] * (DIM - 1)
+HERE = Path(__file__).parent
+SCENARIO = HERE / "_foreign_scenario.py"
 
 
-def _record(db, text):
-    return db.record(
-        text, "semantic", 0.5, 0.0, 86400.0, {}, VEC,
-        "default", 0.8, "general", "user", None,
+def _run(path, scenario):
+    out = subprocess.run(
+        [sys.executable, str(SCENARIO), str(path), scenario],
+        capture_output=True, text=True, timeout=120,
     )
+    assert out.returncode == 0, (
+        f"scenario {scenario}: the child exited with {out.returncode} "
+        f"(negative = killed by a signal; SIGBUS means the uncoordinated write "
+        f"corrupted the store). stderr: {out.stderr[-300:]}"
+    )
+    return out.stdout.strip().splitlines()[-1]
 
 
-def test_short_lived_foreign_connection_does_not_lose_a_write(tmp_path):
-    path = tmp_path / "store.db"
-    db = yantrikdb.YantrikDB(str(path), DIM)
-    # Warm up: the store must be in WAL mode with a live -shm.
-    _record(db, "warm")
-
-    # A second SQLite library (Python's) opens, commits and closes — all
-    # between two detector scans, so /proc/self/maps never shows it.
-    con = sqlite3.connect(str(path))
-    con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('probe', 'x')")
-    con.commit()
-    con.close()
-
-    try:
-        rid = _record(db, "after the foreign close")
-    except Exception as exc:  # noqa: BLE001 — the refusal is the wanted outcome
-        msg = f"{type(exc).__name__}: {exc}"
+def _assert_refused_or_present(line, scenario):
+    if line.startswith("REFUSED"):
         assert (
-            "ForeignSqliteInstance" in msg or "SQLite library" in msg
-        ), f"refused, but not by the #225 guard: {msg}"
+            "ForeignSqliteInstance" in line or "SQLite library" in line
+        ), f"refused, but not by the #225 guard: {line}"
         return
-
-    # No refusal: the engine claims the write succeeded, so the row must exist.
-    con = sqlite3.connect(str(path))
-    try:
-        rows = con.execute("SELECT COUNT(*) FROM memories WHERE rid = ?", (rid,)).fetchone()[0]
-    finally:
-        con.close()
-    assert rows == 1, (
-        "record() returned a rid but wrote nothing: a short-lived foreign "
-        "connection in this process silently voided the write (issue #225)"
+    assert line.startswith("ACCEPTED"), f"unexpected output: {line}"
+    count = line.rsplit("row_count=", 1)[-1]
+    assert count == "1", (
+        f"scenario {scenario}: record() returned a rid but wrote nothing — "
+        f"a short-lived foreign connection silently voided the write ({line})"
     )
+
+
+def test_scenario_a_foreign_close_after_a_write(tmp_path):
+    """A: the engine has already written once when the foreign library closes."""
+    line = _run(tmp_path / "store.db", "A")
+    _assert_refused_or_present(line, "A")
+
+
+def test_scenario_b_foreign_close_before_the_first_write(tmp_path):
+    """B: the foreign library closes before the engine ever writes.
+
+    The shm identity has to be known by then. Without seeding at the end of
+    initialisation the first look sees an empty slot and a missing file, and
+    lets the write through into an uncoordinated WAL.
+    """
+    line = _run(tmp_path / "store.db", "B")
+    _assert_refused_or_present(line, "B")

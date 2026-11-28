@@ -1716,6 +1716,10 @@ impl YantrikDB {
             );
         }
         foreign_sqlite.note_data_version(&conn);
+        // Seed the shm identity now, not at the first write: a foreign
+        // connection that opens and closes before that first write would
+        // otherwise unlink the shm behind an empty slot (issue #339 scenario B).
+        foreign_sqlite.seed_shm_identity();
 
         // Missing is the v42-upgrade-compatible default. A malformed or zero
         // persisted value fails open() loudly: silently disabling a write-

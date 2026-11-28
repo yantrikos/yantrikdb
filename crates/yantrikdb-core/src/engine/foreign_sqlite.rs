@@ -405,13 +405,28 @@ impl ForeignSqliteGuard {
         abort
     }
 
-    /// The typed pre-check at a public write entry point. Each cause has
-    /// its own error (issue #247); a detection, the graver, wins.
     /// Has the `-shm` been replaced since we last looked?
     ///
     /// True means some other library performed a last-close on this store
     /// inside this process. The first observation only records the identity, so
     /// an engine opening on an existing store is never refused wrongly.
+    /// Record the `-shm` identity at the end of engine initialisation.
+    ///
+    /// The lazy first look in `note_shm_identity` is not enough: a foreign
+    /// connection that opens and closes **before the engine's first write**
+    /// unlinks the shm while the slot is still empty, so the first look sees
+    /// `(None, None)` and allows the write into an uncoordinated WAL. Seeding
+    /// here — once the store is in WAL mode and the shm exists — turns that
+    /// case into `(Some, None)`, which is the refusal we want.
+    pub(crate) fn seed_shm_identity(&self) {
+        let Some(path) = &self.shm_path else {
+            return;
+        };
+        if let Some(now) = shm_file_identity(path) {
+            *self.shm_identity.lock() = Some(now);
+        }
+    }
+
     fn note_shm_identity(&self) -> bool {
         let Some(path) = &self.shm_path else {
             return false;
@@ -433,6 +448,8 @@ impl ForeignSqliteGuard {
         }
     }
 
+    /// The typed pre-check at a public write entry point. Each cause has
+    /// its own error (issue #247); a detection, the graver, wins.
     pub(crate) fn check_write(&self) -> Result<()> {
         if self.note_shm_identity() {
             self.tainted.store(true, Ordering::Relaxed);
