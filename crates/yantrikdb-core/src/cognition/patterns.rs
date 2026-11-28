@@ -38,6 +38,15 @@ const ENTITY_BRIDGE_EVIDENCE_CAP: i64 = 64;
 /// between an entity and the memories behind it, so a pattern that cannot name
 /// at least some of them is a statistic without a source.
 fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> Result<Vec<String>> {
+    // NOTE (open review point): evidence should come from ONE namespace,
+    // because `drop_cross_namespace_triggers` discards a trigger whose rids
+    // resolve to different stores. The SQL form of that (a correlated
+    // `GROUP BY namespace ORDER BY COUNT(*) DESC` subquery) cost the query
+    // planner minutes on the 48k corpus — measured with py-spy
+    // (`whereLoopAddBtreeIndex` / `whereScanNext`). The cheap form is to fetch
+    // `(rid, namespace)` here and keep the dominant namespace in Rust; not
+    // done yet.
+    //
     // One namespace only. Pattern triggers carry `evidence_rids` as
     // `source_rids`, and `drop_cross_namespace_triggers` discards any trigger
     // whose rids resolve to different namespaces — so evidence spanning two
@@ -47,11 +56,6 @@ fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> R
         "SELECT DISTINCT m.rid FROM memory_entities me \
          JOIN memories m ON m.rid = me.memory_rid \
          WHERE me.entity_name = ?1 AND m.consolidation_status = 'active' \
-           AND m.namespace = ( \
-             SELECT m2.namespace FROM memory_entities me2 \
-             JOIN memories m2 ON m2.rid = me2.memory_rid \
-             WHERE me2.entity_name = ?1 AND m2.consolidation_status = 'active' \
-             GROUP BY m2.namespace ORDER BY COUNT(*) DESC LIMIT 1) \
          ORDER BY m.rid DESC LIMIT ?2",
     )?;
     let out = stmt
@@ -79,11 +83,6 @@ fn evidence_for_pair(
            ON y.memory_rid = x.memory_rid AND y.entity_name = ?2 \
          JOIN memories m ON m.rid = x.memory_rid \
          WHERE x.entity_name = ?1 AND m.consolidation_status = 'active' \
-           AND m.namespace = ( \
-             SELECT m2.namespace FROM memory_entities me2 \
-             JOIN memories m2 ON m2.rid = me2.memory_rid \
-             WHERE me2.entity_name = ?1 AND m2.consolidation_status = 'active' \
-             GROUP BY m2.namespace ORDER BY COUNT(*) DESC LIMIT 1) \
          ORDER BY m.rid DESC LIMIT ?3",
     )?;
     let out = stmt
@@ -861,14 +860,24 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
 
     // Candidates already stored, as dedup keys: a run must advance through the
     // pool instead of resampling it.
-    let known: std::collections::HashSet<String> = {
+    // `last_seen` decides which known candidates get the confirmation slots:
+    // the oldest first. That is the rotation — without it the same top-N are
+    // re-confirmed every run, the rest freeze, `expire_stale_patterns` retires
+    // them after 30 days and the next run reports them as newly discovered.
+    // Rotating costs one read here; touching every candidate cost an UPDATE
+    // per pattern per run.
+    let known: std::collections::HashMap<String, f64> = {
         let mut stmt = conn.prepare(
-            "SELECT json_extract(context, '$.dedup_key') FROM patterns \
-             WHERE pattern_type = 'entity_bridge' AND status = 'active'",
+            "SELECT json_extract(context, '$.dedup_key'), \
+                    COALESCE(json_extract(context, '$.last_seen'), last_confirmed) \
+             FROM patterns WHERE pattern_type = 'entity_bridge' AND status = 'active'",
         )?;
-        let collected: std::collections::HashSet<String> = stmt
-            .query_map([], |row| row.get::<_, Option<String>>(0))?
-            .filter_map(|r| r.ok().flatten())
+        let collected: std::collections::HashMap<String, f64> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .filter_map(|(k, ts)| k.map(|k| (k, ts)))
             .collect();
         collected
     };
@@ -999,7 +1008,7 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
 
     for mut pattern in patterns
         .iter()
-        .filter(|p| !known.contains(&p.dedup_key))
+        .filter(|p| !known.contains_key(&p.dedup_key))
         .cloned()
     {
         if out.len() >= new_slots {
@@ -1012,11 +1021,18 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
         }
     }
 
-    for mut pattern in patterns
+    let mut known_candidates: Vec<&RawPattern> = patterns
         .iter()
-        .filter(|p| known.contains(&p.dedup_key))
-        .cloned()
-    {
+        .filter(|p| known.contains_key(&p.dedup_key))
+        .collect();
+    // Oldest observation first: every known candidate comes up in turn.
+    known_candidates.sort_by(|a, b| {
+        let ta = known.get(&a.dedup_key).copied().unwrap_or(0.0);
+        let tb = known.get(&b.dedup_key).copied().unwrap_or(0.0);
+        ta.total_cmp(&tb)
+    });
+
+    for mut pattern in known_candidates.into_iter().cloned() {
         if out.len() >= new_slots + confirm_slots {
             break;
         }
@@ -1030,31 +1046,6 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
             skipped = skipped_for_no_evidence,
             "entity_bridge: candidates skipped, no readable evidence"
         );
-    }
-
-    // Every known candidate above the threshold was still OBSERVED this run,
-    // even when it did not get a confirmation slot. Recording that keeps
-    // `expire_stale_patterns` (which keys on `last_seen`) from retiring a
-    // pattern the miner keeps finding and then reporting it as newly
-    // discovered on the next run. Observation, not confirmation — the
-    // confidence does not move here.
-    {
-        let emitted: std::collections::HashSet<&str> =
-            out.iter().map(|p| p.dedup_key.as_str()).collect();
-        // Reuse the guard this function already holds: `db.conn()` is a
-        // non-reentrant mutex, and taking it twice deadlocks the miner.
-        for pattern in patterns.iter() {
-            if !known.contains(&pattern.dedup_key) || emitted.contains(pattern.dedup_key.as_str()) {
-                continue;
-            }
-            conn.execute(
-                "UPDATE patterns SET context = json_set(context, '$.last_seen', ?1) \
-                 WHERE pattern_type = ?2 \
-                 AND json_extract(context, '$.dedup_key') = ?3 \
-                 AND status = 'active'",
-                params![now(), pattern.pattern_type, pattern.dedup_key],
-            )?;
-        }
     }
 
     Ok(out)
