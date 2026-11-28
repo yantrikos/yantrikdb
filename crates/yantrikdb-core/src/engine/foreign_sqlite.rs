@@ -405,11 +405,6 @@ impl ForeignSqliteGuard {
         abort
     }
 
-    /// Has the `-shm` been replaced since we last looked?
-    ///
-    /// True means some other library performed a last-close on this store
-    /// inside this process. The first observation only records the identity, so
-    /// an engine opening on an existing store is never refused wrongly.
     /// Record the `-shm` identity at the end of engine initialisation.
     ///
     /// The lazy first look in `note_shm_identity` is not enough: a foreign
@@ -427,6 +422,13 @@ impl ForeignSqliteGuard {
         }
     }
 
+    /// Has the `-shm` been replaced since we last looked?
+    ///
+    /// True means some other library performed a last-close on this store
+    /// inside this process. The first observation only records the identity, so
+    /// an engine opening on an existing store is never refused wrongly — but
+    /// `seed_shm_identity` records it at open, so that case does not rely on
+    /// this lazy path any more.
     fn note_shm_identity(&self) -> bool {
         let Some(path) = &self.shm_path else {
             return false;
