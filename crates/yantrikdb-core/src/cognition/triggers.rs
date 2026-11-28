@@ -346,6 +346,11 @@ fn check_redundancy_in_namespace(
         out
     };
 
+    let substitution_pairs = {
+        let conn = db.conn();
+        load_substitution_pairs(&*conn)?
+    };
+
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
     let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
@@ -418,17 +423,9 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
-                } else if let Some((cat_name, token_a, token_b)) = {
-                    // CRITICAL: bind the conn guard inside this block so it
-                    // is dropped before create_conflict_if_absent() below takes
-                    // the same connection mutex. Without this scoping, the
-                    // if-let scrutinee's temporary MutexGuard lives through
-                    // the body and self-deadlocks the calling thread (the
-                    // engine's connection mutex is std::sync::Mutex, which
-                    // is non-reentrant).
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                } else if let Some((cat_name, token_a, token_b)) =
+                    check_substitution_category_pair(&substitution_pairs, &rows[i].1, &rows[j].1)
+                {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -498,13 +495,10 @@ fn check_redundancy_in_namespace(
             let sim = crate::consolidate::cosine_similarity(&emb_a, &emb_b);
 
             if sim > cat_threshold && sim <= threshold {
-                // Same self-deadlock fix as the first pass above: bind the
-                // conn guard inside a scrutinee block so it drops before
-                // create_conflict_if_absent() reacquires the connection mutex.
-                if let Some((cat_name, token_a, token_b)) = {
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                // Same index as the first pass: no query per token pair.
+                if let Some((cat_name, token_a, token_b)) =
+                    check_substitution_category_pair(&substitution_pairs, &rows[i].1, &rows[j].1)
+                {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
                         cat_name,
@@ -1200,8 +1194,37 @@ fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persiste
 
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
-fn check_substitution_category_pair(
+/// All substitution pairs that can conflict, loaded once.
+///
+/// Keyed by `(token_a, token_b)`; the value is the category name. 894 rows on
+/// the production store, so the whole set is cheaper than one query.
+fn load_substitution_pairs(
     conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<(String, String), String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m1.token_normalized, m2.token_normalized, c.name
+         FROM substitution_members m1
+         JOIN substitution_members m2 ON m1.category_id = m2.category_id
+         JOIN substitution_categories c ON c.id = m1.category_id
+         WHERE m1.status = 'active' AND m2.status = 'active'
+           AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
+           AND c.status = 'active' AND c.conflict_mode = 'exclusive'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows.flatten() {
+        out.insert(r.0, r.1);
+    }
+    Ok(out)
+}
+
+fn check_substitution_category_pair(
+    pairs: &std::collections::HashMap<(String, String), String>,
     text_a: &str,
     text_b: &str,
 ) -> Option<(String, String, String)> {
@@ -1225,23 +1248,17 @@ fn check_substitution_category_pair(
     let diff_a: Vec<&String> = words_a.difference(&words_b).collect();
     let diff_b: Vec<&String> = words_b.difference(&words_a).collect();
 
-    // Check each diff token pair against substitution_members
+    // Check each diff token pair against the pre-loaded substitution pairs.
+    //
+    // This used to run a three-table JOIN **per token pair**. The substitution
+    // tables hold 8 categories / 80 members in total — 894 possible pairs — but
+    // an ADR document carries ~2,500 distinct tokens, so one pair of ADR texts
+    // fired millions of joins. `think()` never returned on that namespace.
+    // The index is built once per namespace; the check is a hash probe.
     for ta in &diff_a {
         for tb in &diff_b {
-            let result: std::result::Result<(String,), _> = conn.query_row(
-                "SELECT c.name FROM substitution_members m1
-                 JOIN substitution_members m2 ON m1.category_id = m2.category_id
-                 JOIN substitution_categories c ON c.id = m1.category_id
-                 WHERE m1.token_normalized = ?1 AND m2.token_normalized = ?2
-                   AND m1.status = 'active' AND m2.status = 'active'
-                   AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
-                   AND c.status = 'active' AND c.conflict_mode = 'exclusive'
-                 LIMIT 1",
-                params![ta.as_str(), tb.as_str()],
-                |row| Ok((row.get::<_, String>(0)?,)),
-            );
-            if let Ok((cat_name,)) = result {
-                return Some((cat_name, ta.to_string(), tb.to_string()));
+            if let Some(cat_name) = pairs.get(&(ta.to_string(), tb.to_string())) {
+                return Some((cat_name.clone(), ta.to_string(), tb.to_string()));
             }
         }
     }
@@ -2288,6 +2305,52 @@ mod redundancy_cost_tests {
         assert!(
             elapsed.as_secs_f64() < 5.0,
             "entity overlap took {:.1}s — the pair loop is quadratic again",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_cost_tests {
+    use super::*;
+
+    /// The substitution check must not query per token pair.
+    ///
+    /// Two ADR-sized texts share few tokens, so the difference sets are large.
+    /// The old form ran a three-table JOIN for every (ta, tb) — 4 million on
+    /// this fixture — while the substitution tables hold 894 possible pairs in
+    /// total. The check is a hash probe now.
+    #[test]
+    fn substitution_check_is_not_query_per_token_pair() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let text_a: String = (0..2000).map(|i| format!("alpha{i} ")).collect();
+        let text_b: String = (0..2000).map(|i| format!("beta{i} ")).collect();
+        let vec = vec![0.25f32; 8];
+        for text in [&text_a, &text_b] {
+            db.record(
+                text,
+                "semantic",
+                0.5,
+                0.0,
+                604800.0,
+                &serde_json::json!({}),
+                &vec,
+                "sub-test",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let _ = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 3.0,
+            "substitution check took {:.1}s — it is querying per token pair again",
             elapsed.as_secs_f64()
         );
     }
