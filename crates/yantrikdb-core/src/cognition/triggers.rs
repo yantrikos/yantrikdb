@@ -351,6 +351,12 @@ fn check_redundancy_in_namespace(
         load_substitution_pairs(&*conn)?
     };
 
+    // Tokenise each row ONCE. The pair loop used to do this per pair: two ADR
+    // documents carry ~2,500 distinct tokens each, and 435 pairs tokenised the
+    // same 30 texts 29 times over.
+    let word_sets: Vec<std::collections::HashSet<String>> =
+        rows.iter().map(|r| tokenize_words(&r.1)).collect();
+
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
     let timing = std::env::var("YANTRIKDB_THINK_TIMING").is_ok();
@@ -423,9 +429,11 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
-                } else if let Some((cat_name, token_a, token_b)) =
-                    check_substitution_category_pair(&substitution_pairs, &rows[i].1, &rows[j].1)
-                {
+                } else if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -496,9 +504,11 @@ fn check_redundancy_in_namespace(
 
             if sim > cat_threshold && sim <= threshold {
                 // Same index as the first pass: no query per token pair.
-                if let Some((cat_name, token_a, token_b)) =
-                    check_substitution_category_pair(&substitution_pairs, &rows[i].1, &rows[j].1)
-                {
+                if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
                         cat_name,
@@ -1194,6 +1204,17 @@ fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persiste
 
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
+/// Words of a text, normalised the way the substitution tables store tokens.
+fn tokenize_words(text: &str) -> std::collections::HashSet<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// All substitution pairs that can conflict, loaded once.
 ///
 /// Keyed by `(token_a, token_b)`; the value is the category name. 894 rows on
@@ -1225,44 +1246,39 @@ fn load_substitution_pairs(
 
 fn check_substitution_category_pair(
     pairs: &std::collections::HashMap<(String, String), String>,
-    text_a: &str,
-    text_b: &str,
+    words_a: &std::collections::HashSet<String>,
+    words_b: &std::collections::HashSet<String>,
 ) -> Option<(String, String, String)> {
-    let words_a: std::collections::HashSet<String> = text_a
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-    let words_b: std::collections::HashSet<String> = text_b
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let diff_a: Vec<&String> = words_a.difference(&words_b).collect();
-    let diff_b: Vec<&String> = words_b.difference(&words_a).collect();
-
-    // Check each diff token pair against the pre-loaded substitution pairs.
+    // Iterate the substitution pairs, not the token cross-product.
     //
-    // This used to run a three-table JOIN **per token pair**. The substitution
-    // tables hold 8 categories / 80 members in total — 894 possible pairs — but
-    // an ADR document carries ~2,500 distinct tokens, so one pair of ADR texts
-    // fired millions of joins. `think()` never returned on that namespace.
-    // The index is built once per namespace; the check is a hash probe.
-    for ta in &diff_a {
-        for tb in &diff_b {
-            if let Some(cat_name) = pairs.get(&(ta.to_string(), tb.to_string())) {
-                return Some((cat_name.clone(), ta.to_string(), tb.to_string()));
-            }
+    // The old form built `diff_a x diff_b` and probed each combination: two ADR
+    // documents carry ~2,500 distinct tokens each, so one pair meant ~6.25
+    // million probes — with an in-memory index, which is why it still took
+    // 15 s per namespace after the query-per-pair fix. The tables hold 894
+    // pairs in total; probing those against the two word sets is the same
+    // decision at 894 probes.
+    //
+    // The reported token pair may differ from the old form's first hit (that
+    // order came from HashSet iteration and was never deterministic); the
+    // decision — "these two texts hit substitution category X" — is unchanged.
+    let mut hits: Vec<(&String, &String)> = pairs
+        .iter()
+        // Exactly the old `diff_a x diff_b` set: `ta` only in A, `tb` only in B.
+        // Probing all shared tokens would change the decision, not just its cost.
+        .filter(|((ta, tb), _)| {
+            words_a.contains(ta)
+                && !words_b.contains(ta)
+                && words_b.contains(tb)
+                && !words_a.contains(tb)
+        })
+        .map(|((ta, tb), _)| (ta, tb))
+        .collect();
+    hits.sort();
+    for (ta, tb) in hits {
+        if let Some(cat_name) = pairs.get(&(ta.clone(), tb.clone())) {
+            return Some((cat_name.clone(), ta.clone(), tb.clone()));
         }
     }
-
     None
 }
 
@@ -2352,6 +2368,58 @@ mod substitution_cost_tests {
             elapsed.as_secs_f64() < 3.0,
             "substitution check took {:.1}s — it is querying per token pair again",
             elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_semantics_tests {
+    use super::*;
+
+    fn seed_category(db: &YantrikDB) {
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO substitution_categories
+             (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)
+             VALUES ('cat1', 'colour', 'exclusive', 'active', 0.0, 0.0, x'00', 'test')",
+            [],
+        )
+        .unwrap();
+        for tok in ["red", "crimson"] {
+            conn.execute(
+                "INSERT INTO substitution_members
+                 (id, category_id, token_normalized, token_display, confidence, source,
+                  status, created_at, updated_at, hlc, origin_actor)
+                 VALUES (?1, 'cat1', ?2, ?2, 0.9, 'test', 'active', 0.0, 0.0, x'00', 'test')",
+                rusqlite::params![format!("m_{tok}"), tok],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Semantics must survive the cost fix: only tokens that occur in ONE side
+    /// count. Shared tokens are not a substitution.
+    #[test]
+    fn only_differing_tokens_match() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        seed_category(&db);
+        let pairs = {
+            let conn = db.conn();
+            load_substitution_pairs(&*conn).unwrap()
+        };
+
+        let a = tokenize_words("the car is red today");
+        let b = tokenize_words("the car is crimson today");
+        let hit = check_substitution_category_pair(&pairs, &a, &b);
+        assert!(hit.is_some(), "red vs crimson is a substitution");
+        assert_eq!(hit.unwrap().0, "colour");
+
+        // Both texts carry both tokens: nothing differs, no substitution.
+        let a2 = tokenize_words("red and crimson");
+        let b2 = tokenize_words("crimson and red");
+        assert!(
+            check_substitution_category_pair(&pairs, &a2, &b2).is_none(),
+            "shared tokens must not match"
         );
     }
 }
