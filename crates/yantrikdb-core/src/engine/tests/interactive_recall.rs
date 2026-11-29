@@ -36,6 +36,7 @@ fn test_recall_with_response_structure() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 
@@ -96,7 +97,7 @@ fn recall_with_response_reports_typed_search_coverage() {
 
     let respond = |query: &[f32], ns: Option<&str>| {
         db.recall_with_response(
-            query, 5, None, None, false, false, None, true, ns, None, None,
+            query, 5, None, None, false, false, None, true, ns, None, None, false,
         )
         .unwrap()
     };
@@ -149,7 +150,7 @@ fn test_high_confidence_no_hints() {
     // This maximises the density signal (results.len / top_k = 1.0).
     let response = db
         .recall_with_response(
-            &emb, 5, None, None, false, false, None, true, None, None, None,
+            &emb, 5, None, None, false, false, None, true, None, None, None, false,
         )
         .unwrap();
 
@@ -212,6 +213,7 @@ fn test_low_confidence_has_hints() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 
@@ -386,6 +388,7 @@ fn test_retrieval_summary_fields() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 

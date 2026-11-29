@@ -949,6 +949,7 @@ fn recall_emits_structural_intent_hint() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     assert!(
@@ -975,6 +976,7 @@ fn recall_emits_structural_intent_hint() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     assert!(
