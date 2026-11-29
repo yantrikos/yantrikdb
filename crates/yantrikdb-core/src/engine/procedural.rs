@@ -104,14 +104,18 @@ impl YantrikDB {
         let ts = now();
         let conn = self.conn();
 
-        // Get current importance
-        let current_importance: f64 = match conn.query_row(
-            "SELECT importance FROM memories WHERE rid = ?1 AND type = 'procedural' \
+        // Get current importance and certainty. Certainty is its own value:
+        // `correct()` rewrites importance in place and leaves certainty alone,
+        // and the belief layer treats them as different properties (usefulness
+        // vs. how well it is evidenced). Reading importance here made a
+        // correction silently reset the procedure's confidence.
+        let (current_importance, current_certainty): (f64, f64) = match conn.query_row(
+            "SELECT importance, certainty FROM memories WHERE rid = ?1 AND type = 'procedural' \
              AND consolidation_status = 'active'",
             params![rid],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ) {
-            Ok(imp) => imp,
+            Ok(pair) => pair,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
             Err(e) => return Err(e.into()),
         };
@@ -121,8 +125,11 @@ impl YantrikDB {
         let alpha = 0.3;
         let new_importance = ((1.0 - alpha) * current_importance + alpha * outcome).clamp(0.0, 1.0);
 
-        // Also update certainty to reflect confidence in this procedure
-        let new_certainty = ((1.0 - alpha) * current_importance + alpha * outcome).clamp(0.0, 1.0);
+        // Certainty moves from certainty, not from importance. The two are
+        // different properties: importance is usefulness, certainty is how
+        // well the procedure is evidenced. A copy-paste here made a
+        // reinforcement overwrite the confidence with the usefulness value.
+        let new_certainty = ((1.0 - alpha) * current_certainty + alpha * outcome).clamp(0.0, 1.0);
 
         conn.execute(
             "UPDATE memories SET importance = ?1, certainty = ?2, last_access = ?3 \

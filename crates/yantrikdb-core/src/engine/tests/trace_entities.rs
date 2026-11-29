@@ -557,6 +557,65 @@ fn test_reinforce_procedural() {
     );
 }
 
+/// #89 — certainty must move from certainty, not from importance.
+///
+/// `correct()` rewrites `importance` in place and deliberately leaves
+/// `certainty` alone, which is how the two values diverge in a real store.
+/// Before the fix the reinforcement read the *importance* twice, so this
+/// correction silently erased the procedure's confidence.
+#[test]
+fn test_reinforce_procedural_certainty_follows_certainty() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let emb = vec_seed(4.0, 8);
+
+    let rid = db
+        .record_procedural(
+            "Always run tests before pushing",
+            &emb,
+            "work",
+            "git workflow",
+            0.9,
+            "default",
+        )
+        .unwrap();
+
+    // Diverge the two values the way a recalibration or a `correct()` does:
+    // importance 0.9 -> 0.2, certainty stays 0.9.
+    db.correct(&rid, None, None, Some(0.2), None, "recalibrated")
+        .unwrap();
+
+    let before = db.get(&rid).unwrap().unwrap();
+    assert!(
+        (before.importance - 0.2).abs() < 1e-9,
+        "importance={}",
+        before.importance
+    );
+    assert!(
+        (before.certainty - 0.9).abs() < 1e-9,
+        "certainty={}",
+        before.certainty
+    );
+
+    assert!(db.reinforce_procedural(&rid, 1.0).unwrap());
+
+    let after = db.get(&rid).unwrap().unwrap();
+    // EMA with alpha = 0.3: importance 0.2 -> 0.44, certainty 0.9 -> 0.93.
+    assert!(
+        (after.importance - 0.44).abs() < 1e-9,
+        "importance={}",
+        after.importance
+    );
+    assert!(
+        (after.certainty - 0.93).abs() < 1e-9,
+        "certainty moved from importance ({}); expected 0.93 from certainty",
+        after.certainty
+    );
+    assert!(
+        after.certainty > after.importance,
+        "a well-evidenced but rarely useful procedure must keep its confidence"
+    );
+}
+
 #[test]
 fn test_procedural_stats() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
