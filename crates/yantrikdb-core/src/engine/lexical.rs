@@ -182,6 +182,17 @@ pub(crate) fn apply_keyword_reserve(
     let cutoff_idx = top_k.min(scored.len()).saturating_sub(1);
     let cutoff_score = scored.get(cutoff_idx).map(|r| r.score).unwrap_or(0.0);
 
+    // #126: with a single returned slot the cutoff IS the best score, so
+    // "lift the candidate to just above the cutoff" does not displace a
+    // weaker member — it evicts the best match. Measured: `top_k=1` on two
+    // records returned the similarity-0.0 record because it shared one query
+    // term, while the similarity-1.0 record was dropped. The reserve exists to
+    // trade a slot that would otherwise go to a weaker candidate; when there
+    // is no weaker candidate to trade, it must do nothing.
+    if cutoff_idx == 0 {
+        return;
+    }
+
     let mut kw_below: Vec<(usize, f64, f64)> = scored
         .iter()
         .enumerate()
@@ -379,6 +390,30 @@ mod tests {
             .why_retrieved
             .iter()
             .any(|w| w == "keyword_reserved"));
+    }
+
+    #[test]
+    fn a_single_slot_is_never_evicted_by_the_reserve() {
+        // #126: with one returned slot the cutoff IS the best score, so a lift
+        // to `cutoff + ε` evicts the best match instead of displacing a weaker
+        // one. Nothing may be reserved when there is no weaker member to trade.
+        let mut scored = vec![
+            hit("best", 0.90, 0.99, &[]),
+            hit("runner_up", 0.35, 0.0, &["keyword_match"]),
+        ];
+        let mut lex = HashMap::new();
+        lex.insert("runner_up".to_string(), 1.0);
+        apply_keyword_reserve(&mut scored, &lex, 1);
+
+        assert!(
+            !scored
+                .iter()
+                .any(|r| r.why_retrieved.iter().any(|w| w == "keyword_reserved")),
+            "a single slot must not be traded away"
+        );
+        scored.sort_by(rank_cmp);
+        assert_eq!(scored[0].rid, "best");
+        assert_eq!(scored[0].score, 0.90, "the best score is untouched");
     }
 
     #[test]
