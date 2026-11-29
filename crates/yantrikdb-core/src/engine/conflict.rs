@@ -486,31 +486,58 @@ impl YantrikDB {
         // pairs where both sides are hits would reproduce the same silence in a
         // new shape.
         let rids: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
-        let mut linked: std::collections::HashMap<String, Vec<String>> =
+        let mut linked: std::collections::HashMap<String, Vec<(String, String)>> =
             std::collections::HashMap::new();
         for chunk in rids.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
+            // The namespace of both endpoints comes from `memories`: a
+            // `contradicts` link is not namespace-gated at write time (only
+            // `supersedes` is), and recall is namespace-scoped. Stamping a rid
+            // from another namespace would be a small cross-namespace
+            // disclosure — the same thing `drop_cross_namespace_triggers`
+            // prevents on the trigger side.
             let sql = format!(
-                "SELECT source_rid, target_rid FROM record_links \
-                 WHERE link_type = 'contradicts' AND status = 'active' \
-                 AND (source_rid IN ({placeholders}) OR target_rid IN ({placeholders}))"
+                "SELECT l.source_rid, l.target_rid, ms.namespace, mt.namespace \
+                 FROM record_links l \
+                 JOIN memories ms ON ms.rid = l.source_rid \
+                 JOIN memories mt ON mt.rid = l.target_rid \
+                 WHERE l.link_type = 'contradicts' AND l.status = 'active' \
+                 AND (l.source_rid IN ({placeholders}) OR l.target_rid IN ({placeholders})) \
+                 ORDER BY l.created_at, l.source_rid, l.target_rid"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
                 rusqlite::params_from_iter(chunk.iter().chain(chunk.iter()).copied()),
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
             )?;
             for row in rows {
-                let (a, b) = row?;
-                linked.entry(a.clone()).or_default().push(b.clone());
-                linked.entry(b).or_default().push(a);
+                let (a, b, ns_a, ns_b) = row?;
+                linked.entry(a.clone()).or_default().push((b.clone(), ns_b));
+                linked.entry(b).or_default().push((a, ns_a));
             }
         }
+        // Three disputes per hit, ledger first (it carries a priority), the
+        // remaining slots from links. Both sources share the cap and the prose
+        // notes; the field stays a bounded signal rather than a listing.
+        const MAX_DISPUTES: usize = 3;
         for r in results.iter_mut() {
             let Some(others) = linked.get(&r.rid) else {
                 continue;
             };
-            for other in others.iter().take(3) {
+            for (other, other_ns) in others.iter() {
+                if other_ns != &r.namespace {
+                    continue;
+                }
+                if r.disputed_with.len() >= MAX_DISPUTES {
+                    break;
+                }
                 if !r.disputed_with.contains(other) {
                     r.disputed_with.push(other.clone());
                 }

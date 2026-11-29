@@ -148,3 +148,74 @@ fn a_supports_link_is_not_a_dispute() {
         hit_a.disputed_with
     );
 }
+
+/// The cap is shared by both sources: ledger entries have priority, links fill
+/// the remaining slots, and the field never grows past three.
+#[test]
+fn the_dispute_cap_is_three_across_both_sources() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let a = rec(&db, "the deploy window is Friday", 1.0, "default");
+    for i in 0..5 {
+        let other = rec(
+            &db,
+            &format!("variant {i} of the deploy window"),
+            1.1 + i as f32,
+            "default",
+        );
+        db.link(
+            &a,
+            &RecordLink {
+                target_rid: other,
+                link_type: LinkType::Contradicts,
+            },
+        )
+        .unwrap();
+    }
+
+    let hits = recall(&db, 1.0, 10, "deploy window", "default");
+    let hit_a = hits.iter().find(|r| r.rid == a).unwrap();
+    assert_eq!(
+        hit_a.disputed_with.len(),
+        3,
+        "disputed_with={:?}",
+        hit_a.disputed_with
+    );
+    let notes = hit_a
+        .why_retrieved
+        .iter()
+        .filter(|w| w.starts_with("⚠ recorded contradiction"))
+        .count();
+    assert!(notes <= 3, "{notes} link notes for a capped field");
+}
+
+/// A `contradicts` link is not namespace-gated at write time (only
+/// `supersedes` is). Recall is namespace-scoped, so a counterpart from
+/// another namespace must not be stamped.
+#[test]
+fn a_cross_namespace_contradiction_stays_silent() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let a = rec(&db, "the deploy window is Friday", 1.0, "default");
+    let b = rec(&db, "the deploy window is Tuesday", 1.05, "other");
+
+    db.link(
+        &a,
+        &RecordLink {
+            target_rid: b.clone(),
+            link_type: LinkType::Contradicts,
+        },
+    )
+    .unwrap();
+
+    let hits = recall(&db, 1.0, 5, "deploy window", "default");
+    let hit_a = hits.iter().find(|r| r.rid == a).unwrap();
+    assert!(
+        hit_a.disputed_with.is_empty(),
+        "cross-namespace counterpart leaked: {:?}",
+        hit_a.disputed_with
+    );
+    assert!(
+        !hit_a.why_retrieved.iter().any(|w| w.contains(&b)),
+        "cross-namespace counterpart named in prose: {:?}",
+        hit_a.why_retrieved
+    );
+}
