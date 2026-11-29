@@ -132,30 +132,73 @@ impl YantrikDB {
             0
         };
 
-        // Phase 0: Expire old triggers
+        // Phase 0: expire old triggers.
+        //
+        // The count is public: it reaches the Python result dict, the CLI's
+        // "Expired triggers:", the MCP tool and maintenance.think_triggers_expired.
+        // It is timed separately here instead of inside the run_check! block.
+        let phase_t0 = crate::time::Instant::now();
         let expired = crate::triggers::expire_triggers(self, ts)?;
+        tracing::debug!(
+            target: "yantrikdb::think",
+            phase = "expire_triggers",
+            ms = phase_t0.elapsed().as_millis() as u64,
+            "think phase"
+        );
 
         // Phase 1: Run all trigger checks
+        //
+        // These run UNCONDITIONALLY — they are not behind the run_* switches —
+        // so a "think with everything off" still executes them. The timing
+        // below exists to name the one that dominates on a large store.
         let mut all_triggers = Vec::new();
-        all_triggers.extend(crate::triggers::check_decay_triggers(
-            self,
-            config.importance_threshold,
-            config.decay_threshold,
-            config.max_triggers,
-        )?);
-        all_triggers.extend(crate::triggers::check_consolidation_triggers(
-            self,
-            config.min_active_memories,
-        )?);
-        all_triggers.extend(crate::triggers::check_conflict_escalation(self)?);
-        all_triggers.extend(crate::triggers::check_temporal_drift(self)?);
-        all_triggers.extend(crate::triggers::check_redundancy(
-            self,
-            config.redundancy_sim_threshold,
-        )?);
-        all_triggers.extend(crate::triggers::check_relationship_insight(self)?);
-        all_triggers.extend(crate::triggers::check_valence_trend(self)?);
-        all_triggers.extend(crate::triggers::check_entity_anomaly(self)?);
+        macro_rules! run_check {
+            ($label:expr, $call:expr) => {{
+                let t0 = crate::time::Instant::now();
+                let out = $call;
+                tracing::debug!(
+                    target: "yantrikdb::think",
+                    phase = $label,
+                    ms = t0.elapsed().as_millis() as u64,
+                    "think phase"
+                );
+                all_triggers.extend(out);
+            }};
+        }
+        run_check!(
+            "decay",
+            crate::triggers::check_decay_triggers(
+                self,
+                config.importance_threshold,
+                config.decay_threshold,
+                config.max_triggers,
+            )?
+        );
+        run_check!(
+            "consolidation",
+            crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
+        );
+        run_check!(
+            "conflict_escalation",
+            crate::triggers::check_conflict_escalation(self)?
+        );
+        run_check!(
+            "temporal_drift",
+            crate::triggers::check_temporal_drift(self)?
+        );
+        run_check!(
+            "redundancy",
+            crate::triggers::check_redundancy(self, config.redundancy_sim_threshold)?
+        );
+        run_check!(
+            "relationship_insight",
+            crate::triggers::check_relationship_insight(self)?
+        );
+        run_check!("valence_trend", crate::triggers::check_valence_trend(self)?);
+        run_check!(
+            "entity_anomaly",
+            crate::triggers::check_entity_anomaly(self)?
+        );
 
         // Phase 1.9 (v0.7.23 prototype): bridge free-text attribute-value
         // facts into the claim layer so the conflict scan below can see
@@ -675,5 +718,53 @@ impl YantrikDB {
     /// `(total, tombstoned)` evidence rows for one pattern, read at query time.
     pub fn pattern_evidence_counts(&self, pattern_id: &str) -> Result<(i64, i64)> {
         crate::patterns::pattern_evidence_counts(self, pattern_id)
+    }
+}
+
+#[cfg(test)]
+mod think_expiry_tests {
+    use super::*;
+
+    /// `think()` must report how many triggers it expired.
+    ///
+    /// The count is public: it reaches the Python result dict, the CLI's
+    /// "Expired triggers:", the MCP tool and `maintenance.think_triggers_expired`.
+    /// When Phase 0 moved into the timing macro the count was dropped and
+    /// nothing in the suite noticed.
+    #[test]
+    fn think_reports_the_expired_trigger_count() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let past = crate::time::now_secs() - 3600.0;
+        {
+            let conn = db.conn();
+            for i in 0..3 {
+                conn.execute(
+                    "INSERT INTO trigger_log
+                     (trigger_id, trigger_type, urgency, status, reason, suggested_action,
+                      source_rids, context, created_at, expires_at, hlc, origin_actor)
+                     VALUES (?1, 'decay', 0.5, 'pending', 'test', 'review',
+                             '[]', '{}', ?2, ?3, x'00', 'test')",
+                    rusqlite::params![format!("trig_{i}"), past - 60.0, past],
+                )
+                .unwrap();
+            }
+        }
+
+        let config = ThinkConfig {
+            run_consolidation: false,
+            run_conflict_scan: false,
+            run_pattern_mining: false,
+            run_personality: false,
+            ..Default::default()
+        };
+        let result = db.think(&config).unwrap();
+        assert_eq!(
+            result.expired_triggers, 3,
+            "the expiry count must reach the caller"
+        );
+
+        // And it is a real count: a second run has nothing left to expire.
+        let again = db.think(&config).unwrap();
+        assert_eq!(again.expired_triggers, 0);
     }
 }

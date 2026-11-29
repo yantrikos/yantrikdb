@@ -329,8 +329,39 @@ fn check_redundancy_in_namespace(
             .collect::<Result<Vec<_>>>()?
     }; // conn lock released here
 
+    // One query per row instead of two per pair, and as sets: the pair loop
+    // below is then pure in-memory work.
+    let entities: Vec<std::collections::HashSet<String>> = {
+        let conn = db.conn();
+        let mut stmt =
+            conn.prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (rid, _, _) in &rows {
+            let names: std::collections::HashSet<String> = stmt
+                .query_map(rusqlite::params![rid], |r| r.get::<_, String>(0))?
+                // Propagate: a swallowed read error would look like "no shared
+                // entities" and turn a potential conflict into a duplicate.
+                .collect::<std::result::Result<std::collections::HashSet<String>, _>>()?;
+            out.push(names);
+        }
+        out
+    };
+
+    let substitution_pairs = {
+        let conn = db.conn();
+        load_substitution_pairs(&*conn)?
+    };
+
+    // Tokenise each row ONCE. The pair loop used to do this per pair: two ADR
+    // documents carry ~2,500 distinct tokens each, and 435 pairs tokenised the
+    // same 30 texts 29 times over.
+    let word_sets: Vec<std::collections::HashSet<String>> =
+        rows.iter().map(|r| tokenize_words(&r.1)).collect();
+
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
+    let t_ns = std::time::Instant::now();
+    tracing::debug!(target: "yantrikdb::think", namespace, rows = rows.len(), "redundancy start");
 
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
@@ -359,25 +390,29 @@ fn check_redundancy_in_namespace(
                 context.insert("rid_a".to_string(), serde_json::json!(rows[i].0));
                 context.insert("rid_b".to_string(), serde_json::json!(rows[j].0));
 
-                // Check if the pair shares entities — if so, this is likely a
-                // contradiction (same topic, different facts) not a simple duplicate.
-                let (entities_a, entities_b) = {
-                    let conn = db.conn();
-                    let ea: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[i].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let eb: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[j].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    (ea, eb)
+                // Entity overlap decides duplicate-vs-contradiction.
+                //
+                // Resolved ONCE per row before the pair loop, into sets. The
+                // previous form queried twice per pair and compared with
+                // `Vec::contains`, which is O(n*m): on the `vela:adr` namespace
+                // (up to 4,399 entities per record, 435 pairs) that is ~17.6
+                // million string comparisons per pair. `think()` never returned
+                // on that namespace — measured, not inferred.
+                let shared: Vec<&String> = {
+                    let (small, large) = if entities[i].len() <= entities[j].len() {
+                        (&entities[i], &entities[j])
+                    } else {
+                        (&entities[j], &entities[i])
+                    };
+                    {
+                        // Stable output: a HashSet has no order, and this lands
+                        // in the trigger's reason and context.shared_entities.
+                        let mut v: Vec<&String> =
+                            small.iter().filter(|e| large.contains(*e)).collect();
+                        v.sort();
+                        v
+                    }
                 };
-
-                let shared: Vec<&String> = entities_a
-                    .iter()
-                    .filter(|e| entities_b.contains(e))
-                    .collect();
                 let is_potential_conflict = !shared.is_empty() && sim < 0.98;
 
                 if is_potential_conflict {
@@ -399,17 +434,11 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
-                } else if let Some((cat_name, token_a, token_b)) = {
-                    // CRITICAL: bind the conn guard inside this block so it
-                    // is dropped before create_conflict_if_absent() below takes
-                    // the same connection mutex. Without this scoping, the
-                    // if-let scrutinee's temporary MutexGuard lives through
-                    // the body and self-deadlocks the calling thread (the
-                    // engine's connection mutex is std::sync::Mutex, which
-                    // is non-reentrant).
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                } else if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -479,13 +508,12 @@ fn check_redundancy_in_namespace(
             let sim = crate::consolidate::cosine_similarity(&emb_a, &emb_b);
 
             if sim > cat_threshold && sim <= threshold {
-                // Same self-deadlock fix as the first pass above: bind the
-                // conn guard inside a scrutinee block so it drops before
-                // create_conflict_if_absent() reacquires the connection mutex.
-                if let Some((cat_name, token_a, token_b)) = {
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                // Same index as the first pass: no query per token pair.
+                if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
                         cat_name,
@@ -542,6 +570,14 @@ fn check_redundancy_in_namespace(
     }
 
     triggers.truncate(5);
+    tracing::debug!(
+        target: "yantrikdb::think",
+        namespace,
+        rows = rows.len(),
+        ms = t_ns.elapsed().as_millis() as u64,
+        triggers = triggers.len(),
+        "redundancy done"
+    );
     Ok(triggers)
 }
 
@@ -1171,54 +1207,83 @@ fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persiste
     })
 }
 
+/// Words of a text, normalised the way the substitution tables store tokens.
+fn tokenize_words(text: &str) -> std::collections::HashSet<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// All substitution pairs that can conflict, loaded once.
+///
+/// Keyed by `(token_a, token_b)`; the value is the category name. 894 rows on
+/// the production store, so the whole set is cheaper than one query.
+fn load_substitution_pairs(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<(String, String), String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m1.token_normalized, m2.token_normalized, c.name
+         FROM substitution_members m1
+         JOIN substitution_members m2 ON m1.category_id = m2.category_id
+         JOIN substitution_categories c ON c.id = m1.category_id
+         WHERE m1.status = 'active' AND m2.status = 'active'
+           AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
+           AND c.status = 'active' AND c.conflict_mode = 'exclusive'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows.flatten() {
+        out.insert(r.0, r.1);
+    }
+    Ok(out)
+}
+
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
 fn check_substitution_category_pair(
-    conn: &rusqlite::Connection,
-    text_a: &str,
-    text_b: &str,
+    pairs: &std::collections::HashMap<(String, String), String>,
+    words_a: &std::collections::HashSet<String>,
+    words_b: &std::collections::HashSet<String>,
 ) -> Option<(String, String, String)> {
-    let words_a: std::collections::HashSet<String> = text_a
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
+    // Iterate the substitution pairs, not the token cross-product.
+    //
+    // The old form built `diff_a x diff_b` and probed each combination: two ADR
+    // documents carry ~2,500 distinct tokens each, so one pair meant ~6.25
+    // million probes — with an in-memory index, which is why it still took
+    // 15 s per namespace after the query-per-pair fix. The tables hold 894
+    // pairs in total; probing those against the two word sets is the same
+    // decision at 894 probes.
+    //
+    // The reported token pair may differ from the old form's first hit (that
+    // order came from HashSet iteration and was never deterministic); the
+    // decision — "these two texts hit substitution category X" — is unchanged.
+    // The category travels with the hit: no second lookup, no clone per
+    // candidate. Sorting keeps the reported pair deterministic.
+    let mut hits: Vec<(&String, &String, &String)> = pairs
+        .iter()
+        // Exactly the old `diff_a x diff_b` set: `ta` only in A, `tb` only in B.
+        // Probing all shared tokens would change the decision, not just its cost.
+        .filter(|((ta, tb), _)| {
+            words_a.contains(ta)
+                && !words_b.contains(ta)
+                && words_b.contains(tb)
+                && !words_a.contains(tb)
         })
-        .filter(|w| !w.is_empty())
+        .map(|((ta, tb), cat)| (ta, tb, cat))
         .collect();
-    let words_b: std::collections::HashSet<String> = text_b
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let diff_a: Vec<&String> = words_a.difference(&words_b).collect();
-    let diff_b: Vec<&String> = words_b.difference(&words_a).collect();
-
-    // Check each diff token pair against substitution_members
-    for ta in &diff_a {
-        for tb in &diff_b {
-            let result: std::result::Result<(String,), _> = conn.query_row(
-                "SELECT c.name FROM substitution_members m1
-                 JOIN substitution_members m2 ON m1.category_id = m2.category_id
-                 JOIN substitution_categories c ON c.id = m1.category_id
-                 WHERE m1.token_normalized = ?1 AND m2.token_normalized = ?2
-                   AND m1.status = 'active' AND m2.status = 'active'
-                   AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
-                   AND c.status = 'active' AND c.conflict_mode = 'exclusive'
-                 LIMIT 1",
-                params![ta.as_str(), tb.as_str()],
-                |row| Ok((row.get::<_, String>(0)?,)),
-            );
-            if let Ok((cat_name,)) = result {
-                return Some((cat_name, ta.to_string(), tb.to_string()));
-            }
-        }
+    hits.sort();
+    if let Some((ta, tb, cat_name)) = hits.into_iter().next() {
+        return Some((cat_name.clone(), ta.clone(), tb.clone()));
     }
-
     None
 }
 
@@ -2199,5 +2264,167 @@ mod tests {
             .remove("redundancy_sim_threshold");
         let cfg: crate::types::ThinkConfig = serde_json::from_value(old).unwrap();
         assert_eq!(cfg.redundancy_sim_threshold, 0.85);
+    }
+}
+
+#[cfg(test)]
+mod redundancy_cost_tests {
+    use super::*;
+
+    /// Entity overlap must not be quadratic.
+    ///
+    /// The `vela:adr` namespace holds records with up to 4,399 entities. The old
+    /// pair loop queried the mention table twice per pair and compared with
+    /// `Vec::contains`, so a 30-row namespace meant ~17.6 million string
+    /// comparisons per pair — `think()` never returned there.
+    ///
+    /// Discriminating: the fixture below finishes in well under a second with
+    /// sets and one query per row, and takes tens of seconds with the old form.
+    #[test]
+    fn entity_overlap_is_linear_not_quadratic() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let vec = vec![0.25f32; 8];
+        let mut rids = Vec::new();
+        for i in 0..20 {
+            let rid = db
+                .record(
+                    &format!("adr document {i}"),
+                    "semantic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &vec,
+                    "adr-test",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        {
+            let conn = db.conn();
+            for rid in &rids {
+                for n in 0..3000 {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_entities \
+                         (memory_rid, entity_name, entity_name_norm) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![rid, format!("entity_{n}"), format!("entity_{n}")],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let triggers = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!triggers.is_empty(), "identical vectors are redundant");
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "entity overlap took {:.1}s — the pair loop is quadratic again",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_cost_tests {
+    use super::*;
+
+    /// The substitution check must not query per token pair.
+    ///
+    /// Two ADR-sized texts share few tokens, so the difference sets are large.
+    /// The old form ran a three-table JOIN for every (ta, tb) — 4 million on
+    /// this fixture — while the substitution tables hold 894 possible pairs in
+    /// total. The check is a hash probe now.
+    #[test]
+    fn substitution_check_is_not_query_per_token_pair() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let text_a: String = (0..2000).map(|i| format!("alpha{i} ")).collect();
+        let text_b: String = (0..2000).map(|i| format!("beta{i} ")).collect();
+        let vec = vec![0.25f32; 8];
+        for text in [&text_a, &text_b] {
+            db.record(
+                text,
+                "semantic",
+                0.5,
+                0.0,
+                604800.0,
+                &serde_json::json!({}),
+                &vec,
+                "sub-test",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let _ = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 3.0,
+            "substitution check took {:.1}s — it is querying per token pair again",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_semantics_tests {
+    use super::*;
+
+    fn seed_category(db: &YantrikDB) {
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO substitution_categories
+             (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)
+             VALUES ('cat1', 'colour', 'exclusive', 'active', 0.0, 0.0, x'00', 'test')",
+            [],
+        )
+        .unwrap();
+        for tok in ["red", "crimson"] {
+            conn.execute(
+                "INSERT INTO substitution_members
+                 (id, category_id, token_normalized, token_display, confidence, source,
+                  status, created_at, updated_at, hlc, origin_actor)
+                 VALUES (?1, 'cat1', ?2, ?2, 0.9, 'test', 'active', 0.0, 0.0, x'00', 'test')",
+                rusqlite::params![format!("m_{tok}"), tok],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Semantics must survive the cost fix: only tokens that occur in ONE side
+    /// count. Shared tokens are not a substitution.
+    #[test]
+    fn only_differing_tokens_match() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        seed_category(&db);
+        let pairs = {
+            let conn = db.conn();
+            load_substitution_pairs(&*conn).unwrap()
+        };
+
+        let a = tokenize_words("the car is red today");
+        let b = tokenize_words("the car is crimson today");
+        let hit = check_substitution_category_pair(&pairs, &a, &b);
+        assert!(hit.is_some(), "red vs crimson is a substitution");
+        assert_eq!(hit.unwrap().0, "colour");
+
+        // Both texts carry both tokens: nothing differs, no substitution.
+        let a2 = tokenize_words("red and crimson");
+        let b2 = tokenize_words("crimson and red");
+        assert!(
+            check_substitution_category_pair(&pairs, &a2, &b2).is_none(),
+            "shared tokens must not match"
+        );
     }
 }
