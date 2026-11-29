@@ -23,9 +23,15 @@ DIM = 8
 VEC = [1.0] + [0.0] * (DIM - 1)
 
 
+def stage(name: str) -> None:
+    """Mark progress on stderr, flushed, so a crash still says how far it got."""
+    print(f"stage={name}", file=sys.stderr, flush=True)
+
+
 def main() -> int:
     path, scenario = sys.argv[1], sys.argv[2]
     db = yantrikdb.YantrikDB(path, DIM)
+    stage("opened")
 
     def record(text):
         return db.record(text, "semantic", 0.5, 0.0, 86400.0, {}, VEC,
@@ -40,10 +46,13 @@ def main() -> int:
     con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('probe', 'x')")
     con.commit()
     con.close()
+    stage("foreign_closed")
 
+    stage("recording")
     try:
         rid = record("after the foreign close")
     except Exception as exc:  # noqa: BLE001 — a refusal is a valid outcome
+        stage("refused")
         print(f"REFUSED: {type(exc).__name__}: {str(exc)[:120]}")
         sys.stdout.flush()
         # A refusal means the engine detected the foreign close and is now
@@ -53,6 +62,7 @@ def main() -> int:
         # (issue #345). Leave without destructors, as the accepted path does.
         os._exit(0)
 
+    stage("accepted")
     code = ("import sqlite3,sys;"
             "c=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True);"
             "print(c.execute('SELECT COUNT(*) FROM memories WHERE rid=?',"
