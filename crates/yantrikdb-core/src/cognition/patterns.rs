@@ -1240,29 +1240,42 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
         let now_mentions = raw.context.get("mentions").and_then(|v| v.as_u64());
         let added = now_set.difference(&prev).count();
 
-        // A pattern written before `mentions` existed has no comparable
-        // count. Rather than damping it, take the measurement this run just
-        // made: that is the migration, and it happens the first time a miner
-        // finds the pattern again.
-        if prev_mentions.is_none() && now_mentions.is_some() {
-            conn.execute(
-                "UPDATE patterns SET confidence = ?1, last_confirmed = ?2, \
-                 context = json_set(context, '$.last_seen', ?2, '$.mentions', ?3, \
-                   '$.rescore_count', \
-                   COALESCE(json_extract(context, '$.rescore_count'), 0) + 1) \
-                 WHERE pattern_id = ?4",
-                params![
-                    raw.confidence.min(0.99),
-                    ts,
-                    now_mentions.unwrap_or(0) as i64,
-                    pattern_id
-                ],
-            )?;
-            sync_evidence(
-                &conn,
-                &pattern_id,
-                &now_set.iter().cloned().collect::<Vec<_>>(),
-            )?;
+        // A pattern written before `mentions` existed has no comparable count.
+        // It is re-scored, not confirmed: the first time any miner finds it
+        // again, the measurement of THAT run replaces the legacy value. If the
+        // miner also reports a count, the row gains it here; if it does not
+        // (a miner whose evidence is the full sample anyway), no count is
+        // invented — writing 0 would claim "no observations".
+        //
+        // The stored evidence is left alone. A re-score is not an observation,
+        // and rewriting the sample here would file a different evidence set
+        // under the same pattern id — the defect that
+        // `test_remine_refreshes_an_existing_mislabelled_pattern_in_place`
+        // (#328) guards against.
+        if prev_mentions.is_none() {
+            match now_mentions {
+                Some(now_n) => conn.execute(
+                    "UPDATE patterns SET description = ?5, confidence = ?1, last_confirmed = ?2, \
+                     context = json_set(context, '$.last_seen', ?2, '$.mentions', ?3, \
+                       '$.rescore_count', \
+                       COALESCE(json_extract(context, '$.rescore_count'), 0) + 1) \
+                     WHERE pattern_id = ?4",
+                    params![
+                        raw.confidence.min(0.99),
+                        ts,
+                        now_n as i64,
+                        pattern_id,
+                        raw.description
+                    ],
+                )?,
+                None => conn.execute(
+                    "UPDATE patterns SET description = ?4, confidence = ?1, last_confirmed = ?2, \
+                     context = json_set(context, '$.last_seen', ?2, '$.rescore_count', \
+                       COALESCE(json_extract(context, '$.rescore_count'), 0) + 1) \
+                     WHERE pattern_id = ?3",
+                    params![raw.confidence.min(0.99), ts, pattern_id, raw.description],
+                )?,
+            };
             return Ok(false);
         }
 
@@ -1287,7 +1300,7 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
             let gain = 0.05 * new_share.clamp(0.1, 1.0);
             let next_conf = (prev_conf + (1.0 - prev_conf) * gain).min(0.99);
             conn.execute(
-                "UPDATE patterns SET confidence = ?1, last_confirmed = ?2, \
+                "UPDATE patterns SET description = ?6, confidence = ?1, last_confirmed = ?2, \
                  occurrence_count = ?3, context = json_set(context, '$.last_seen', ?2, \
                    '$.confirmation_count', \
                    COALESCE(json_extract(context, '$.confirmation_count'), 0) + 1, \
@@ -1298,7 +1311,8 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
                     ts,
                     count + 1,
                     now_mentions.unwrap_or(0) as i64,
-                    pattern_id
+                    pattern_id,
+                    raw.description
                 ],
             )?;
             // Store THIS run's sample, not the union with the previous one.
@@ -1319,12 +1333,18 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
             // as one made every consolidation pass "disagree" with the store.
             let next_conf = (prev_conf * 0.95).max(0.0);
             conn.execute(
-                "UPDATE patterns SET confidence = ?1, context = json_set(context, \
+                "UPDATE patterns SET description = ?5, confidence = ?1, context = json_set(context, \
                    '$.last_seen', ?2, '$.mentions', ?3, \
                    '$.evidence_lost_count', \
                    COALESCE(json_extract(context, '$.evidence_lost_count'), 0) + 1) \
                  WHERE pattern_id = ?4",
-                params![next_conf, ts, now_mentions.unwrap_or(0) as i64, pattern_id],
+                params![
+                    next_conf,
+                    ts,
+                    now_mentions.unwrap_or(0) as i64,
+                    pattern_id,
+                    raw.description
+                ],
             )?;
             sync_evidence(
                 &conn,
@@ -1334,9 +1354,10 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
         } else {
             // Same evidence, same count: record that it was seen, nothing else.
             conn.execute(
-                "UPDATE patterns SET context = json_set(context, '$.last_seen', ?1) \
+                "UPDATE patterns SET description = ?3, \
+                 context = json_set(context, '$.last_seen', ?1) \
                  WHERE pattern_id = ?2",
-                params![ts, pattern_id],
+                params![ts, pattern_id, raw.description],
             )?;
             if added > 0 {
                 // Same bound as the growth branch: the stored list is this
@@ -1882,10 +1903,24 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(count, 2, "the matched path increments the occurrence count");
+        // v0.25 changes what this column means: `occurrence_count` moves only
+        // when the observation count grows. Re-scoring a legacy row (this one
+        // has no `mentions` yet) and re-observing unchanged evidence are not
+        // confirmations — counting them was the defect #343 fixes. The row is
+        // still refreshed in place, which is what this test guards.
+        assert_eq!(
+            count, 1,
+            "a re-score is not a confirmation: the occurrence count must not move"
+        );
+        // A re-score takes the measured value (capped at 0.99, the same ceiling
+        // every miner's confidence has) instead of `MAX(confidence, measured)`:
+        // a legacy row's 1.0 was a formula artefact, and keeping it would let it
+        // outrank every measured row forever.
         assert!(
-            conf >= raw.confidence,
-            "confidence is raised, never lowered"
+            (conf - raw.confidence.min(0.99)).abs() < 1e-9,
+            "the re-score takes the measured value, got {conf}"
+        );
+    }
 
     #[test]
     fn evidence_stays_inside_the_dominant_namespace() {
@@ -2063,6 +2098,7 @@ mod tests {
             "the corrected label falls back to the rid, got {:?}",
             same[0].description
         );
+    }
 
     #[test]
     fn evidence_cap_and_ties_are_deterministic() {
