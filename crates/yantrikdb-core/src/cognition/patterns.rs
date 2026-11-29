@@ -99,8 +99,18 @@ fn mine_temporal_clusters(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<
     // Build hour-of-week histogram (168 buckets)
     let mut buckets: Vec<Vec<(String, f64)>> = (0..168).map(|_| Vec::new()).collect();
     for (rid, created_at, valence) in &rows {
+        // `created_at` is caller-supplied on the import path, and a float-to-int
+        // cast saturates: negative and NaN become 0, which would silently place an
+        // invalid timestamp in bucket 0 (Thursday 00:00). Skip those records
+        // instead of labelling them with a weekday that an input never had.
+        if !created_at.is_finite() || *created_at < 0.0 {
+            continue;
+        }
         let secs = *created_at as u64;
-        // Convert to hour-of-week (0 = Monday 00:00, 167 = Sunday 23:00)
+        // Epoch-based hour of week. The bucket is anchored at the Unix epoch, so
+        // bucket 0 is Thursday 00:00 UTC; `day_names` below is Monday-first and
+        // the label is derived with `day_of_week_utc` rather than by a local
+        // offset constant.
         let hour_of_week = ((secs / 3600) % 168) as usize;
         buckets[hour_of_week].push((rid.clone(), *valence));
     }
@@ -127,7 +137,11 @@ fn mine_temporal_clusters(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<
 
     for (hour, bucket) in buckets.iter().enumerate() {
         if (bucket.len() as f64) > threshold && bucket.len() >= config.temporal_cluster_min_events {
-            let day = day_names[hour / 24];
+            // Derive the weekday from the bucket's own instant with the project's
+            // canonical UTC helper (cognition/temporal.rs), instead of keeping a
+            // local epoch-offset constant beside two other copies of the same rule.
+            let bucket_ts = (hour as f64) * 3600.0;
+            let day = day_names[crate::cognition::temporal::day_of_week_utc(bucket_ts)];
             let hour_of_day = hour % 24;
             let label = format!("{day} {hour_of_day}:00");
 
@@ -988,6 +1002,44 @@ pub fn get_patterns(
     Ok(rows)
 }
 
+/// Does this pattern type record per-record evidence?
+///
+/// Four miners derive a pattern from aggregates and write no `pattern_evidence`
+/// rows at all (`co_occurrence`, `valence_trend`, `entity_hub`, `entity_bridge`).
+/// For them the count is *unknown*, not zero — reporting `0` would claim "we
+/// looked and found none", which is a different and false statement.
+pub fn evidence_is_tracked(pattern_type: &str) -> bool {
+    !matches!(
+        pattern_type,
+        "co_occurrence" | "valence_trend" | "entity_hub" | "entity_bridge"
+    )
+}
+
+/// `(total, tombstoned)` evidence rows for one pattern, counted at read time.
+///
+/// `pattern_evidence` is append-only: `forget` tombstones the memory and leaves
+/// the join row behind, so counting the join alone would report dead support as
+/// live. The LEFT JOIN keeps a row whose memory is gone countable as *total*
+/// (the support was genuinely recorded) while counting it as tombstoned.
+///
+/// No stored increments and no migration: a replica that tombstones a record
+/// is reflected the next time anyone reads, which is the whole point.
+pub fn pattern_evidence_counts(db: &YantrikDB, pattern_id: &str) -> Result<(i64, i64)> {
+    let conn = db.conn();
+    conn.query_row(
+        "SELECT COUNT(pe.rid), \
+                COALESCE(SUM(CASE WHEN m.rid IS NULL
+                                   OR m.consolidation_status = 'tombstoned'
+                             THEN 1 ELSE 0 END), 0) \
+           FROM pattern_evidence pe \
+           LEFT JOIN memories m ON m.rid = pe.rid \
+          WHERE pe.pattern_id = ?1",
+        rusqlite::params![pattern_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1050,82 @@ mod tests {
             .collect();
         let norm: f32 = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
         raw.iter().map(|x| x / norm).collect()
+    }
+
+    #[test]
+    fn test_evidence_is_tracked_marks_aggregate_miners_untracked() {
+        // The four miners that derive a pattern from aggregates write no
+        // pattern_evidence rows. Reporting 0 for them would claim "we looked
+        // and found none"; the answer is "not tracked" (None in Python).
+        for t in [
+            "co_occurrence",
+            "valence_trend",
+            "entity_hub",
+            "entity_bridge",
+        ] {
+            assert!(!evidence_is_tracked(t), "{t} should be untracked");
+        }
+        for t in ["temporal_cluster", "causal", "some_future_type"] {
+            assert!(evidence_is_tracked(t), "{t} should be tracked");
+        }
+    }
+
+    #[test]
+    fn test_pattern_evidence_counts_splits_tombstoned_from_total() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut rids = Vec::new();
+        for i in 0..3 {
+            let rid = db
+                .record(
+                    &format!("support {i}"),
+                    "episodic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &vec_seed(700.0 + i as f32, 8),
+                    "default",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        db.conn()
+            .execute(
+                "INSERT INTO patterns (pattern_id, pattern_type, status, confidence, \
+                 description, evidence_rids, entity_names, context, first_seen, \
+                 last_confirmed, occurrence_count, hlc, origin_actor) \
+                 VALUES ('p1', 'temporal_cluster', 'active', 0.5, 'd', '[]', '[]', '{}', 0.0, 0.0, 1, x'0000000000000000', 'test')",
+                [],
+            )
+            .unwrap();
+        for rid in &rids {
+            db.conn()
+                .execute(
+                    "INSERT INTO pattern_evidence (pattern_id, rid) VALUES ('p1', ?1)",
+                    params![rid],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(pattern_evidence_counts(&db, "p1").unwrap(), (3, 0));
+
+        // One support is forgotten: the join row stays, the memory does not.
+        db.forget(&rids[0]).unwrap();
+        assert_eq!(
+            pattern_evidence_counts(&db, "p1").unwrap(),
+            (3, 1),
+            "total keeps the recorded support; exactly one is tombstoned"
+        );
+
+        // A pattern with no evidence rows at all is a 0 for a tracked type.
+        assert_eq!(
+            pattern_evidence_counts(&db, "no-such-pattern").unwrap(),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -1159,5 +1287,94 @@ mod tests {
         let trends = mine_valence_trends(&db, &config).unwrap();
         assert!(!trends.is_empty());
         assert_eq!(trends[0].pattern_type, "valence_trend");
+    }
+
+    #[test]
+    fn test_temporal_cluster_label_matches_known_weekdays() {
+        // Expectations are hardcoded from independently verified UTC dates, not
+        // derived from the implementation: 2026-11-26 is a Thursday,
+        // 2026-11-28 Saturday, 2026-11-29 Sunday, 2026-12-02 Wednesday.
+        let cases = [
+            (1_795_651_200.0_f64, "Thursday 0:00"),
+            (1_795_824_000.0, "Saturday 0:00"),
+            (1_795_910_400.0, "Sunday 0:00"),
+            (1_796_169_600.0, "Wednesday 0:00"),
+        ];
+
+        for (midnight, expected) in cases {
+            let db = YantrikDB::new(":memory:", 8).unwrap();
+            for i in 0..9 {
+                let rid = db
+                    .record(
+                        &format!("cluster {expected} {i}"),
+                        "episodic",
+                        0.5,
+                        0.0,
+                        604800.0,
+                        &serde_json::json!({}),
+                        &vec_seed(300.0 + i as f32, 8),
+                        "default",
+                        0.8,
+                        "general",
+                        "user",
+                        None,
+                    )
+                    .unwrap();
+                db.conn()
+                    .execute(
+                        "UPDATE memories SET created_at = ?1 WHERE rid = ?2",
+                        params![midnight + (i as f64) * 60.0, rid],
+                    )
+                    .unwrap();
+            }
+
+            let clusters = mine_temporal_clusters(&db, &PatternConfig::default()).unwrap();
+            assert_eq!(
+                clusters.len(),
+                1,
+                "one hour-of-week bucket must produce exactly one cluster"
+            );
+            assert_eq!(
+                clusters[0].context["label"], expected,
+                "bucket label must name the weekday of its own instant"
+            );
+        }
+    }
+
+    #[test]
+    fn test_temporal_cluster_ignores_invalid_timestamps() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..9 {
+            let rid = db
+                .record(
+                    &format!("invalid ts {i}"),
+                    "episodic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &vec_seed(500.0 + i as f32, 8),
+                    "default",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap();
+            // A negative instant saturates to 0 on an `as u64` cast and would
+            // otherwise be reported as "Thursday 0:00".
+            db.conn()
+                .execute(
+                    "UPDATE memories SET created_at = -1.0 WHERE rid = ?1",
+                    params![rid],
+                )
+                .unwrap();
+        }
+
+        let clusters = mine_temporal_clusters(&db, &PatternConfig::default()).unwrap();
+        assert!(
+            clusters.is_empty(),
+            "an invalid created_at must not be labelled as a weekday"
+        );
     }
 }
