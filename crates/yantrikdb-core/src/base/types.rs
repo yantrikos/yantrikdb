@@ -1458,7 +1458,13 @@ pub struct PatternMiningResult {
 }
 
 /// Configuration for pattern mining.
+///
+/// `#[non_exhaustive]`: this is a public knobs struct and it gains fields as
+/// miners are added. Without the attribute every new field is a breaking
+/// change for callers that build it with a struct literal, which is exactly
+/// what happened when the bridge miner arrived.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PatternConfig {
     pub co_occurrence_min_count: usize,
     pub temporal_cluster_min_events: usize,
@@ -1473,6 +1479,14 @@ pub struct PatternConfig {
     pub cross_domain_max_per_pair: usize,
     pub entity_bridge_min_domains: usize,
     pub entity_bridge_min_mentions_per_domain: usize,
+    /// Bridges below this confidence are not persisted. Without a threshold
+    /// the miner writes every one of the ~4,800 candidate entities on the
+    /// first run.
+    pub entity_bridge_min_confidence: f64,
+    /// How many *new* bridges one run takes in at most. Known candidates are
+    /// skipped, so consecutive runs advance through the candidate pool
+    /// instead of repeating its head.
+    pub entity_bridge_max: usize,
     pub run_cross_domain: bool,
 }
 
@@ -1896,6 +1910,8 @@ impl Default for PatternConfig {
             cross_domain_max_per_pair: 3,
             entity_bridge_min_domains: 2,
             entity_bridge_min_mentions_per_domain: 3,
+            entity_bridge_min_confidence: 0.45,
+            entity_bridge_max: 25,
             run_cross_domain: true,
         }
     }
