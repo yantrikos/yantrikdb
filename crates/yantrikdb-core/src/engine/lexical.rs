@@ -128,6 +128,13 @@ pub(crate) fn rank_cmp(a: &RecallResult, b: &RecallResult) -> std::cmp::Ordering
 /// bit-for-bit, so the measured +0.034 contribution of the lane's
 /// genuine matches is preserved; weaker matches pay `lex` as a direct
 /// discount.
+///
+/// The weight is resolved here, once, so the four call sites stay unchanged:
+/// a non-negative `YANTRIKDB_KEYWORD_BOOST` override replaces the learned
+/// weight for a sweep. The formula itself lives in
+/// [`keyword_lane_boost_with`] and takes the weight as an argument — a
+/// function that reads the process environment on every call cannot be
+/// pinned by a unit test.
 pub(crate) fn keyword_lane_boost(keyword_boost: f64, sim: f64, lex: f64) -> f64 {
     // A negative override defers to the learned weight, so the default path
     // is unchanged and the knob exists only to be swept.
@@ -137,6 +144,14 @@ pub(crate) fn keyword_lane_boost(keyword_boost: f64, sim: f64, lex: f64) -> f64 
     } else {
         keyword_boost
     };
+    keyword_lane_boost_with(kb, sim, lex)
+}
+
+/// The keyword-lane formula for an already-resolved weight.
+///
+/// Pure on purpose: no environment, no tuning singleton. The tests pin this
+/// one, which is what makes them independent of how the host was configured.
+pub(crate) fn keyword_lane_boost_with(kb: f64, sim: f64, lex: f64) -> f64 {
     kb * lex.clamp(0.0, 1.0) * (1.0 - sim).max(0.2)
 }
 
@@ -292,13 +307,16 @@ mod tests {
 
     #[test]
     fn uniform_ranks_reproduce_the_pre_fusion_lane() {
-        // When bm25 does not discriminate, every strength is 1.0 and
-        // keyword_lane_boost equals the old flat formula exactly.
+        // When bm25 does not discriminate, every strength is 1.0 and the lane
+        // equals the old flat formula exactly. Pinned on the pure function:
+        // `keyword_lane_boost` resolves a process-wide override first, so on a
+        // host that exported the sweep knob this assertion failed for a reason
+        // that had nothing to do with the formula (#348).
         let ranked = vec![("x".to_string(), -3.0), ("y".to_string(), -3.0)];
         let lex = lexical_strengths(&ranked);
         for rid in ["x", "y"] {
             let old = 0.31 * (1.0f64 - 0.4).max(0.2);
-            assert_eq!(keyword_lane_boost(0.31, 0.4, lex[rid]), old);
+            assert_eq!(keyword_lane_boost_with(0.31, 0.4, lex[rid]), old);
         }
     }
 
