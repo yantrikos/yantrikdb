@@ -13,6 +13,7 @@ mod backpressure_lifecycle;
 mod basics;
 #[cfg(feature = "bundled-embedder")]
 mod bound_extraction;
+mod broken_links;
 mod bundled_embedder;
 mod chunking;
 #[cfg(feature = "bundled-embedder")]
@@ -21,9 +22,11 @@ mod cognition_gates;
 mod consolidate_cluster;
 mod corrections;
 mod created_at;
+mod digest_changes;
 mod dimensions;
 mod drafted_facts;
 mod encryption;
+mod merge_idempotency;
 // 0.13.2: 'encrypted means encrypted', verified against the raw file
 // bytes rather than against the engine's own claim.
 #[cfg(feature = "bundled-embedder")]
@@ -33,6 +36,11 @@ mod event_time_recall;
 // The explain suite drives the full text path (record_text/
 // recall_text_explained), which needs the bundled embedder — slim
 // builds (--no-default-features) have no `with_default`.
+mod belief_decay_semantics;
+mod belief_lifecycle;
+mod belief_propagation;
+mod belief_propagation_identity;
+mod evidence_identity_semantics;
 #[cfg(feature = "bundled-embedder")]
 mod explain;
 mod idempotency;
@@ -62,5 +70,6 @@ mod source_turn_columns;
 #[cfg(feature = "bundled-embedder")]
 mod stated_claims;
 mod storage_fts;
+mod synthesis_idempotency;
 mod trace_entities;
 mod write_stats;
