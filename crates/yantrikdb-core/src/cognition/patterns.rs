@@ -332,6 +332,10 @@ fn mine_temporal_clusters(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<
                     "label": label,
                     "event_count": bucket.len(),
                     "mean_valence": mean_valence,
+                    // #343 review: the true count, so this miner's rows do not
+                    // fall into the legacy branch on every rediscovery. Its
+                    // evidence is the full bucket, not a capped sample.
+                    "mentions": bucket.len(),
                 }),
                 dedup_key: format!("temporal_cluster:{hour}"),
             });
@@ -577,6 +581,9 @@ fn mine_topic_clusters(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
             entity_names: vec![],
             context: serde_json::json!({
                 "cluster_size": indices.len(),
+                // #343 review: the cluster's member count is its true count;
+                // without it every rediscovery took the legacy branch.
+                "mentions": indices.len(),
                 "span_days": span_days,
                 "summary": summary,
             }),
@@ -854,6 +861,9 @@ fn mine_cross_domain_patterns(db: &YantrikDB, config: &PatternConfig) -> Result<
                     "domain_surprise": domain_surprise,
                     "entity_support": entity_support,
                     "score": score,
+                    // #343 review: a cross-domain pattern is a statement about
+                    // exactly one pair — that is its true count.
+                    "mentions": 2,
                 }),
                 dedup_key: dedup,
             });
@@ -3033,5 +3043,96 @@ mod legacy_migration_tests {
         let v: serde_json::Value = serde_json::from_str(&ctx).unwrap();
         assert_eq!(v.get("mentions").and_then(|x| x.as_u64()), Some(120));
         assert_eq!(v.get("rescore_count").and_then(|x| x.as_u64()), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod rescore_regression_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    const EMB: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    fn event(db: &YantrikDB, i: usize, base: f64) {
+        let rid = db
+            .record(
+                &format!("cluster event {i}"),
+                "episodic",
+                0.5,
+                0.0,
+                604800.0,
+                &serde_json::json!({}),
+                &EMB,
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE memories SET created_at = ?1 WHERE rid = ?2",
+                params![base + (i as f64) * 60.0, rid],
+            )
+            .unwrap();
+    }
+
+    fn state(db: &YantrikDB) -> (i64, Option<u64>, Option<u64>) {
+        let (occ, ctx): (i64, String) = db
+            .conn()
+            .query_row(
+                "SELECT occurrence_count, context FROM patterns \
+                 WHERE pattern_type = 'temporal_cluster'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let ctx: serde_json::Value = serde_json::from_str(&ctx).unwrap();
+        let n = |k: &str| ctx.get(k).and_then(|v| v.as_u64());
+        (occ, n("mentions"), n("rescore_count"))
+    }
+
+    /// Review round of #343: the legacy branch fires on `prev_mentions.is_none()`
+    /// alone. A miner that never reports `mentions` therefore re-scores on
+    /// **every** rediscovery — `occurrence_count` frozen, `rescore_count`
+    /// climbing, `last_confirmed` advancing without new evidence.
+    /// `temporal_cluster`, `topic_cluster` and `cross_domain` were that shape;
+    /// they now report their true count, so a grown bucket confirms and the
+    /// re-score stays a one-time migration.
+    #[test]
+    fn a_grown_temporal_cluster_confirms_instead_of_rescoring() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let base = 1_795_651_200.0_f64; // 2026-11-26, inside the mining window
+        for i in 0..9 {
+            event(&db, i, base);
+        }
+
+        let config = PatternConfig::default();
+        let first = mine_temporal_clusters(&db, &config).unwrap();
+        assert_eq!(first.len(), 1, "fixture must produce exactly one bucket");
+        upsert_pattern(&db, &first[0], 1000.0).unwrap();
+        let (occ1, mentions1, rescore1) = state(&db);
+        assert_eq!(occ1, 1, "a new pattern is not a confirmation");
+        assert_eq!(mentions1, Some(9), "the bucket size is the true count");
+        assert_eq!(rescore1, None, "nothing legacy here, so no re-score");
+
+        // One more event in the same hour-of-week bucket: the same row is
+        // matched (the dedup key is the hour), and the count grows.
+        event(&db, 9, base);
+        let second = mine_temporal_clusters(&db, &config).unwrap();
+        assert_eq!(
+            second[0].dedup_key, first[0].dedup_key,
+            "fixture check: the added event must stay in the same bucket"
+        );
+        upsert_pattern(&db, &second[0], 2000.0).unwrap();
+
+        let (occ2, mentions2, rescore2) = state(&db);
+        assert_eq!(occ2, 2, "a grown cluster is a confirmation");
+        assert_eq!(mentions2, Some(10));
+        assert_eq!(
+            rescore2, rescore1,
+            "the re-score is a one-time migration, not a per-run counter"
+        );
     }
 }
