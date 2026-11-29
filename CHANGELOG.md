@@ -8,6 +8,8 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.25.0 — 2026-11-29
+
 ### Breaking (Rust API)
 
 - `Evidence`, `BeliefPayload` and `EvidenceEntry` are `#[non_exhaustive]`. Build
