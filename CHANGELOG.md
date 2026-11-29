@@ -1,12 +1,75 @@
 # Changelog
 
-All notable changes to YantrikDB. The repository had no changelog file; this
-one starts with the changes that are currently under review, so a release note
-can be written from it. Format: [Keep a Changelog](https://keepachangelog.com/).
+All notable changes to YantrikDB, starting with 0.25. Earlier releases are
+described in the [GitHub release notes](https://github.com/yantrikos/yantrikdb/releases).
+Format: [Keep a Changelog](https://keepachangelog.com/). The maintainers keep
+this file up to date; contributors are welcome to add an entry under
+`Unreleased`, but it is not required.
 
 ## Unreleased
 
-### Changed — pattern mining (`run_pattern_mining`)
+### Breaking (Rust API)
+
+- `Evidence`, `BeliefPayload` and `EvidenceEntry` are `#[non_exhaustive]`. Build
+  them with `Evidence::new(..)` (plus `.with_observation_id(..)` and
+  `.with_propagation()`), `BeliefPayload::new(..)` and `EvidenceEntry::new(..)`
+  instead of struct literals (#313).
+- `recall_with_response` and `recall_with_seq` take a new trailing
+  `include_superseded: bool`; pass `false` for the previous behaviour. The Python
+  `recall_with_response` keeps it as an optional keyword (default `False`), so
+  Python callers are unaffected (#354).
+- `PatternConfig` is `#[non_exhaustive]`; it gains fields as miners are
+  added, and each addition used to break struct-literal callers (#343).
+
+### Fixed
+
+- A short-lived foreign SQLite connection in the same process could unlink the
+  store's `-shm` between guard scans; the next `record()` returned a rid and
+  wrote nothing. The guard now records the shm identity at open and refuses the
+  write (#340, fixes #339).
+- `think()` could run for minutes or never return on namespaces with many entity
+  mentions per record (three quadratic loops in the redundancy scan). It now
+  completes in under a second on the reporter's 24k-record store (#342).
+- `recall(top_k=1)` could return a keyword-matched record instead of the best
+  match: the keyword reserve evicted the only slot (#351, fixes #126).
+- `reinforce_procedural` moved `certainty` from `importance`; it now moves each
+  from itself (#346, fixes #89).
+- `what_changed_since()` reported a record created and superseded in the same
+  window as `active` in `new_records`; it now reports its chain status (#310).
+- Claims: modality and span are carried through the cooperative path, and
+  qualifier collisions are refused (#318).
+- Belief evidence: stable evidence identity, one vote per observation, and
+  time-based decay (#313).
+- Temporal pattern labels were three weekdays off (the Unix epoch is a
+  Thursday); they now name the real UTC weekday (#326).
+- An honest retry of `record_synthesis` / keyed `summarize_cluster` after a
+  recall, an importance recalibration or a `correct()` is accepted as the same
+  payload instead of being rejected (#332, fixes #330).
+- `resolve_conflict(strategy="merge")` could create the merged record twice
+  (after a crash, or with two concurrent callers); it now writes it once (#335).
+- A record id is never admitted as a graph entity; `reextract_entities()`
+  drops existing phantom entity rows while keeping their claims (#331, refs
+  #322 and #56).
+
+### Added
+
+- `resolve_conflict` leaves a trace: `keep_a`/`keep_b` write
+  `supersedes(winner → loser)`, `merge` writes `derived_from(merged → source)`
+  (#336).
+- `broken_links(rid, direction)` reads edges whose target was forgotten, without
+  changing the active view (#337).
+- `get_patterns` reports evidence support counts, including how much of it is
+  still live (#327).
+- `contradicts` links now appear in recall's `disputed_with`, capped at three per
+  hit together with the conflict ledger, and only within the hit's namespace
+  (#347, fixes #110).
+- Triggers declare their scope: aggregate triggers carry
+  `context.scope = "store_wide"`, namespace-scoped ones carry
+  `context.scope = "namespace"` and `context.namespace` (#350, refs #262).
+- `recall_with_response` / `recall_with_seq` accept `include_superseded`, like
+  `recall` (#354, fixes #109).
+
+### Changed — pattern mining (`run_pattern_mining`, #343)
 
 Pattern mining is off by default; the entries below only affect hosts that opt
 in.
@@ -14,9 +77,9 @@ in.
 - **Evidence decides confirmation.** `occurrence_count` and `last_confirmed` no
   longer count a run. A pattern is confirmed only when new evidence appears
   (a mention not seen before), decays when evidence is lost, and is *touched*
-  when the same evidence is seen again. `entity_bridge` carries the true
-  mention count as `context.mentions`; the capped `evidence_rids` list is what
-  is shown, not what is counted.
+  when the same evidence is seen again. Every miner records the true
+  observation count as `context.mentions`; the capped `evidence_rids` list is
+  what is shown, not what is counted.
 - **Evidence comes from one namespace.** Triggers whose rids span namespaces
   are dropped downstream, so the sample is drawn from the namespace that
   mentions the entity most. Ties break on the namespace name, which keeps two
@@ -29,8 +92,24 @@ in.
   floor under the persisted confidence and the number of *new* bridges a run
   takes in.
 
-### Added
+### Changed
 
-- `PatternConfig` is `#[non_exhaustive]`. It is a public knobs struct that
-  gains fields as miners are added; without the attribute every addition broke
-  callers that build it with a struct literal.
+- Pattern rendering: `co_occurrence` labels name entities instead of record
+  ids, record ids are skipped as hub/bridge subjects, and a re-mined pattern
+  refreshes its description in place (#328).
+
+### Known issues
+
+- After a foreign SQLite connection has unlinked the `-shm`, the tainted engine
+  can still crash with `SIGBUS` when it next touches the mapping (seen on
+  aarch64). The guard refuses the write, so this is a crash, not a silent loss;
+  reopen the engine after a `ForeignSqliteInstance` error (#345).
+
+### Internal
+
+- `keyword_lane_boost` is split into a pure formula and the weight resolution,
+  so the lexical tests no longer depend on `YANTRIKDB_KEYWORD_BOOST` in the
+  environment (#349, fixes #348).
+- The foreign-SQLite scenario tests record the stage a child process reached; a
+  #345 `SIGBUS` between the foreign close and an accepted write is an `xfail`
+  (#353).
