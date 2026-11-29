@@ -81,8 +81,7 @@ impl PyYantrikDB {
     #[pyo3(signature = (text, memory_type="episodic", importance=0.5, valence=0.0, half_life=604800.0, metadata=None, embedding=None, namespace="default", certainty=0.8, domain="general", source="user", emotional_state=None, idempotency_key=None, created_at=None))]
     #[allow(clippy::too_many_arguments)]
     fn record(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         text: &str,
         memory_type: &str,
         importance: f64,
@@ -98,10 +97,25 @@ impl PyYantrikDB {
         idempotency_key: Option<&str>,
         created_at: Option<f64>,
     ) -> PyResult<String> {
-        let db = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("YantrikDB is closed"))?;
+        // One snapshot decides the routing and supplies the vector (see
+        // `PyYantrikDB::planned`): the snapshot is taken under a short
+        // borrow, `encode()` runs with nothing of the store held, and the
+        // plan is remade if `set_embedder()` replaced the Python embedder
+        // while it ran. Before, record() took `&self`, so it held the
+        // wrapper's borrow, and the GIL, for the whole call: across
+        // `encode()`, where a `set_embedder()` or `close()` from another
+        // thread was refused with "Already borrowed" for as long as
+        // `encode()` took, and across the engine write, where since #303
+        // it could wait out another connection's write lock with every
+        // other Python thread stalled.
+        let py = slf.py();
+        let text = text.to_owned();
+        let memory_type = memory_type.to_owned();
+        let namespace = namespace.to_owned();
+        let domain = domain.to_owned();
+        let source = source.to_owned();
+        let emotional_state = emotional_state.map(str::to_owned);
+        let idempotency_key = idempotency_key.map(str::to_owned);
 
         let meta = match metadata {
             Some(d) => py_to_json(&d.as_any())?,
@@ -117,78 +131,84 @@ impl PyYantrikDB {
         // refusal: a key with a PYTHON-object fallback embedder (wrapper-side
         // vector generation the engine cannot reproduce — same drift hazard the
         // guard existed for, still real on that path only).
-        match embedding {
-            Some(emb) => db
-                .record_with_idempotency(
-                    text,
-                    memory_type,
-                    importance,
-                    valence,
-                    half_life,
-                    &meta,
-                    &emb,
-                    namespace,
-                    certainty,
-                    domain,
-                    source,
-                    emotional_state,
-                    idempotency_key,
-                    created_at,
-                )
-                .map_err(map_err),
+        enum Prepared {
+            With { emb: Vec<f32>, key: Option<String> },
+            Text { key: Option<String> },
+        }
+        let (db, prepared) = Self::planned(slf, |snapshot| {
+            // An explicit embedding outranks every embedder: it is the
+            // payload, not a routing choice.
+            if let Some(emb) = &embedding {
+                return Ok(Prepared::With {
+                    emb: emb.clone(),
+                    key: idempotency_key.clone(),
+                });
+            }
             // Only let the engine embed when the caller attached nothing of
             // their own — an explicit Python embedder outranks a default the
             // engine resolved for this dimension (#84).
-            None if db.has_embedder() && self.embedder.is_none() => db
-                .record_text_with_idempotency(
-                    text,
-                    memory_type,
-                    importance,
-                    valence,
-                    half_life,
-                    &meta,
-                    namespace,
-                    certainty,
-                    domain,
-                    source,
-                    emotional_state,
-                    idempotency_key,
-                    created_at,
-                )
-                .map_err(map_err),
-            None => {
-                if idempotency_key.is_some() {
-                    return Err(PyValueError::new_err(
-                        "idempotency_key with a Python-side fallback embedder is \
-                         not supported: the wrapper generates the vector outside \
-                         the engine, so a drift across retries would fake a \
-                         conflict. Pass an explicit `embedding`, or attach an \
-                         engine embedder (bundled/named).",
-                    ));
-                }
-                let emb = self.embed_text(py, text)?;
-                // Unkeyed, so the idempotency variant is byte-for-byte
-                // record() — used here only because it is the surface that
-                // carries `created_at`.
-                db.record_with_idempotency(
-                    text,
-                    memory_type,
-                    importance,
-                    valence,
-                    half_life,
-                    &meta,
-                    &emb,
-                    namespace,
-                    certainty,
-                    domain,
-                    source,
-                    emotional_state,
-                    None,
-                    created_at,
-                )
-                .map_err(map_err)
+            if snapshot.embedder.is_none() && snapshot.native {
+                return Ok(Prepared::Text {
+                    key: idempotency_key.clone(),
+                });
             }
-        }
+            if idempotency_key.is_some() {
+                return Err(PyValueError::new_err(
+                    "idempotency_key with a Python-side fallback embedder is \
+                     not supported: the wrapper generates the vector outside \
+                     the engine, so a drift across retries would fake a \
+                     conflict. Pass an explicit `embedding`, or attach an \
+                     engine embedder (bundled/named).",
+                ));
+            }
+            match plan_embed(py, snapshot, &text)? {
+                EmbedPlan::Ready(emb) => Ok(Prepared::With { emb, key: None }),
+                // Unreachable today (the engine-embedder snapshot returned
+                // above); kept so the match stays total if plan_embed's
+                // routing grows a native arm for this snapshot shape.
+                EmbedPlan::Native(_) => Ok(Prepared::Text { key: None }),
+            }
+        })?;
+
+        // Release the GIL for the engine call (#271): since #303 a write
+        // waits out another connection's write lock instead of failing at
+        // once, so a record() that waited with the GIL held would stall
+        // every other Python thread for up to busy_timeout. On every path
+        // the engine call itself runs detached with owned arguments; the
+        // Python-embedder path embedded above, before the detach.
+        run_detached(py, db, move |db| match prepared {
+            Prepared::With { emb, key } => db.record_with_idempotency(
+                &text,
+                &memory_type,
+                importance,
+                valence,
+                half_life,
+                &meta,
+                &emb,
+                &namespace,
+                certainty,
+                &domain,
+                &source,
+                emotional_state.as_deref(),
+                key.as_deref(),
+                created_at,
+            ),
+            Prepared::Text { key } => db.record_text_with_idempotency(
+                &text,
+                &memory_type,
+                importance,
+                valence,
+                half_life,
+                &meta,
+                &namespace,
+                certainty,
+                &domain,
+                &source,
+                emotional_state.as_deref(),
+                key.as_deref(),
+                created_at,
+            ),
+        })
     }
 
     // expand_entities defaults to FALSE as of 2026-08-05: measured on a
@@ -929,8 +949,7 @@ impl PyYantrikDB {
     #[pyo3(signature = (rid, reason, new_text=None, metadata_merge=None, new_importance=None, new_valence=None))]
     #[allow(clippy::too_many_arguments)]
     fn correct(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         rid: &str,
         reason: &str,
         new_text: Option<&str>,
@@ -938,51 +957,79 @@ impl PyYantrikDB {
         new_importance: Option<f64>,
         new_valence: Option<f64>,
     ) -> PyResult<PyObject> {
-        let db = self.get_inner()?;
+        let py = slf.py();
+        // Owned strings: everything below is used by the detached
+        // closure, which may not borrow `self` or any Python-bound
+        // argument.
+        let rid = rid.to_owned();
+        let reason = reason.to_owned();
+        let new_text = new_text.map(str::to_owned);
+        // v0.10 Item 3 embedder parity: a text-changing correction
+        // re-embeds inside the pure-Rust engine, which can only reach a
+        // NATIVE embedder (`search_state.embedder`). If the user attached
+        // a Python-callable embedder via `set_embedder(obj)` instead, the
+        // engine would raise NoEmbedder. Mirror `record`: pre-embed
+        // `new_text` here and hand the vector to
+        // `correct_with_embedding`. When a native embedder exists we let
+        // the engine embed (it also handles the reembed-cutover
+        // revalidation loop natively).
+        //
+        // sol r8 order: the search generation is snapshotted BEFORE any
+        // embedding, under a short borrow, so the vector is pinned to the
+        // space it is computed in. If a reembed cutover advances the
+        // generation before the correction commits, the engine rejects
+        // it retryably rather than committing a wrong-space vector. The
+        // snapshot precedes `planned` on purpose: the plan closure only
+        // sees the embedder snapshot, not the engine, so it cannot take
+        // the generation itself. If `planned` remakes the plan (a
+        // `set_embedder()` landed in between), the earlier generation is
+        // only more conservative.
+        let gen = Self::engine_and_embedder(slf)?.0.search_generation();
+        // Argument conversion comes after the handle: a closed store is
+        // reported before a bad metadata argument, as it was before.
         let metadata_json = match metadata_merge {
             Some(d) => Some(py_to_json(&d.as_any())?),
             None => None,
         };
-        // v0.10 Item 3 embedder parity: a text-changing correction re-embeds
-        // inside the pure-Rust engine, which can only reach a NATIVE embedder
-        // (`search_state.embedder`). If the user attached a Python-callable
-        // embedder via `set_embedder(obj)` instead, the engine would raise
-        // NoEmbedder. Mirror `record_text`: pre-embed `new_text` here on the
-        // Python thread (embed_text tries native first, then the Python
-        // embedder) and hand the vector to `correct_with_embedding`. When a
-        // native embedder exists we let the engine embed (it also handles the
-        // reembed-cutover revalidation loop natively).
-        let use_caller_embed = new_text.is_some() && self.embedder.is_some();
-        let result = if use_caller_embed {
-            // sol r8: snapshot the search generation BEFORE embedding so the
-            // vector is pinned to the space it is computed in. If a reembed
-            // cutover advances the generation before the correction commits,
-            // the engine rejects it retryably rather than committing a
-            // wrong-space vector.
-            let gen = db.search_generation();
-            let emb = self.embed_text(py, new_text.expect("checked is_some"))?;
-            db.correct_with_embedding(
-                rid,
-                new_text,
+        // The pre-embed is planned with nothing of the store held across
+        // `encode()` (see `planned`): the previous shape ran `embed_text`
+        // under the wrapper's shared borrow, so a `close()` or a swap
+        // arriving during a slow encode() was refused for its whole
+        // duration. Only a caller-attached Python embedder is planned
+        // here; the native path stays inside the engine call.
+        let text_ref = new_text.as_deref();
+        let (db, plan) = Self::planned(slf, |e| -> PyResult<Option<EmbedPlan<'_>>> {
+            match text_ref {
+                Some(t) if e.embedder.is_some() => plan_embed(py, e, t).map(Some),
+                _ => Ok(None),
+            }
+        })?;
+        // Release the GIL for the engine call (#271). A correction writes
+        // the revision, re-embeds inside the engine on the native path,
+        // and updates the indexes under SQLite locks; since #303 that
+        // write can also wait out another connection's write lock, and a
+        // correct() that waits with the GIL held stalls every other
+        // Python thread in the host.
+        let result = run_detached(py, db, move |db| match plan {
+            Some(EmbedPlan::Ready(emb)) => db.correct_with_embedding(
+                &rid,
+                text_ref,
                 &emb,
                 gen,
                 metadata_json.as_ref(),
                 new_importance,
                 new_valence,
-                reason,
-            )
-            .map_err(map_err)?
-        } else {
-            db.correct(
-                rid,
-                new_text,
+                &reason,
+            ),
+            _ => db.correct(
+                &rid,
+                text_ref,
                 metadata_json.as_ref(),
                 new_importance,
                 new_valence,
-                reason,
-            )
-            .map_err(map_err)?
-        };
+                &reason,
+            ),
+        })?;
         let dict = PyDict::new(py);
         dict.set_item("original_rid", &result.original_rid)?;
         dict.set_item("corrected_rid", &result.corrected_rid)?;
