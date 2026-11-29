@@ -661,7 +661,7 @@ impl PyYantrikDB {
     }
 
     /// Recall with response including confidence scoring and refinement hints.
-    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None))]
+    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None, include_superseded=false))]
     fn recall_with_response(
         slf: &Bound<'_, Self>,
         query: Option<&str>,
@@ -675,6 +675,8 @@ impl PyYantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        // #109: the Python default is `false`, so the surface is additive.
+        include_superseded: bool,
     ) -> PyResult<PyObject> {
         let py = slf.py();
         let (db, plan) = Self::planned(slf, |e| {
@@ -700,6 +702,7 @@ impl PyYantrikDB {
                 namespace,
                 domain,
                 source,
+                include_superseded,
             )
         })?;
 
