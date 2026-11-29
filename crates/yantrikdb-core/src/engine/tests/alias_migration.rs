@@ -166,6 +166,7 @@ fn claims_lane_surfaces_the_direction_cosine_destroys() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     let hit = resp
@@ -255,6 +256,7 @@ fn recall_is_deterministic_with_claims_in_the_reserve_band() {
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .results
@@ -275,6 +277,7 @@ fn recall_is_deterministic_with_claims_in_the_reserve_band() {
                 None,
                 None,
                 None,
+                false,
             )
             .unwrap()
             .results
@@ -305,6 +308,7 @@ fn recall_is_deterministic_with_claims_in_the_reserve_band() {
                 None,
                 None,
                 None,
+                false,
             )
             .unwrap()
             .results

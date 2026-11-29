@@ -531,6 +531,7 @@ fn recall_scores_stay_finite_and_sane_with_cold_candidates() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     assert!(
@@ -625,6 +626,7 @@ fn exact_phrase_in_a_long_record_survives_frame_noise() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     let rank = resp.results.iter().position(|r| r.rid == target);

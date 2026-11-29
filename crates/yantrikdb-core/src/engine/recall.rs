@@ -3865,6 +3865,11 @@ impl YantrikDB {
         source: Option<&str>,
         min_seq: u64,
         timeout: std::time::Duration,
+        // #109: parity with `recall`; see `recall_with_response`.
+        //
+        // **0.25 — Rust API change:** new parameter, last position. Pass
+        // `false` for the previous behaviour; the Python surface defaults to it.
+        include_superseded: bool,
     ) -> Result<Vec<RecallResult>> {
         let ns = namespace.unwrap_or("default");
         self.wait_for_visible_seq(ns, min_seq, timeout)?;
@@ -3880,11 +3885,11 @@ impl YantrikDB {
             namespace,
             domain,
             source,
-            None,  // certainty_min (#46) — recall_with_seq path defers to caller-side filtering
-            None,  // order (#46) — default relevance
-            false, // include_superseded (v0.10 Item 1) — policy default; use query() builder for history
-            None,  // event_after (#149) — no valid-time bound
-            None,  // event_before (#149)
+            None, // certainty_min (#46) — recall_with_seq path defers to caller-side filtering
+            None, // order (#46) — default relevance
+            include_superseded, // #109: parity with recall — history view keeps the envelope
+            None, // event_after (#149) — no valid-time bound
+            None, // event_before (#149)
         )
     }
 
@@ -3935,6 +3940,15 @@ impl YantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        // #109: parity with `recall`. Without it a consumer that needs the
+        // history view (superseded records re-admitted, stamped) had to drop
+        // this method and rebuild the envelope by hand, losing the hints.
+        //
+        // **0.25 — Rust API change:** this parameter is new, so Rust callers
+        // must pass it. The Python surface defaults it to `false`, so the
+        // binding stays source-compatible. Pass `false` for the previous
+        // behaviour.
+        include_superseded: bool,
     ) -> Result<RecallResponse> {
         let (results, retrieval_limits) = self.recall_with_limits(
             query_embedding,
@@ -3948,13 +3962,12 @@ impl YantrikDB {
             namespace,
             domain,
             source,
-            None,  // certainty_min (#46) — recall_with_response defers to caller-side filtering
-            None,  // order (#46) — default relevance
-            false, // include_superseded (v0.10 Item 1) — policy default; use query() builder for history
-            None,  // event_after (#149) — no valid-time bound
-            None,  // event_before (#149)
+            None, // certainty_min (#46) — recall_with_response defers to caller-side filtering
+            None, // order (#46) — default relevance
+            include_superseded, // #109: parity with recall — history view keeps the envelope
+            None, // event_after (#149) — no valid-time bound
+            None, // event_before (#149)
         )?;
-
         // Determine which retrieval sources were used
         let mut sources_used = vec!["hnsw".to_string()];
         if query_text.is_some() && !self.is_encrypted() {
@@ -4379,7 +4392,7 @@ impl YantrikDB {
         let mut response = self.recall_with_response(
             &combined, top_k, None, None, false, false, None,
             true, // skip_reinforce=true for refinement
-            namespace, domain, source,
+            namespace, domain, source, false,
         )?;
 
         // Exclude already-seen RIDs

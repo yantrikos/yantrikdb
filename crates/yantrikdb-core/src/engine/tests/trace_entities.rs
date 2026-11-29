@@ -387,6 +387,7 @@ fn test_recall_with_response_has_certainty_reasons() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 
@@ -415,6 +416,7 @@ fn test_recall_empty_db_low_confidence() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
 
