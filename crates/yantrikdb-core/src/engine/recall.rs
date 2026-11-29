@@ -3866,6 +3866,9 @@ impl YantrikDB {
         min_seq: u64,
         timeout: std::time::Duration,
         // #109: parity with `recall`; see `recall_with_response`.
+        //
+        // **0.25 — Rust API change:** new parameter, last position. Pass
+        // `false` for the previous behaviour; the Python surface defaults to it.
         include_superseded: bool,
     ) -> Result<Vec<RecallResult>> {
         let ns = namespace.unwrap_or("default");
@@ -3940,6 +3943,11 @@ impl YantrikDB {
         // #109: parity with `recall`. Without it a consumer that needs the
         // history view (superseded records re-admitted, stamped) had to drop
         // this method and rebuild the envelope by hand, losing the hints.
+        //
+        // **0.25 — Rust API change:** this parameter is new, so Rust callers
+        // must pass it. The Python surface defaults it to `false`, so the
+        // binding stays source-compatible. Pass `false` for the previous
+        // behaviour.
         include_superseded: bool,
     ) -> Result<RecallResponse> {
         let (results, retrieval_limits) = self.recall_with_limits(

@@ -155,3 +155,87 @@ fn the_response_path_keeps_the_history_view_and_agrees_with_recall() {
         "the two paths must return the same set for the same request"
     );
 }
+
+#[test]
+fn the_seq_path_keeps_the_history_view_and_agrees_with_recall() {
+    // Same contract as the response path: `recall_with_seq` is the
+    // read-your-writes variant and used to pass a hard `false` as well, so a
+    // caller that needs the watermark *and* the history view had no route.
+    let mut db = YantrikDB::new(":memory:", 8).unwrap();
+    db.set_embedder(Box::new(Toy)).unwrap();
+    let old = db
+        .record(
+            "alpha document",
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &emb(1.0),
+            "n",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    let successor = db
+        .record(
+            "alpha document, revised",
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &emb(1.0),
+            "n",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    db.link(
+        &successor,
+        &yantrikdb::types::RecordLink {
+            target_rid: old.clone(),
+            link_type: yantrikdb::types::LinkType::Supersedes,
+        },
+    )
+    .unwrap();
+
+    let seq = |include_superseded: bool| -> Vec<RecallResult> {
+        db.recall_with_seq(
+            &emb(1.0),
+            5,
+            None,
+            None,
+            false,
+            false,
+            None,
+            false,
+            Some("n"),
+            None,
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            include_superseded,
+        )
+        .unwrap()
+    };
+
+    assert!(
+        !rids(&seq(false)).contains(&old),
+        "the main view hides the superseded record on the seq path too"
+    );
+    assert!(
+        rids(&seq(true)).contains(&old),
+        "recall_with_seq(include_superseded = true) must show it — the same \
+         parity #109 asks for on the seq path"
+    );
+    assert_eq!(
+        rids(&seq(true)),
+        rids(&plain(&db, true)),
+        "the seq path must agree with recall() for the same request"
+    );
+}
