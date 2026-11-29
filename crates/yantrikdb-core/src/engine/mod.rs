@@ -2314,9 +2314,7 @@ impl YantrikDB {
         source: &str,
         metadata: &serde_json::Value,
     ) -> Result<GateVerdict> {
-        use crate::provenance::{
-            check_provenance_consistency_opt, ClaimKind, ConfidenceBasis, GateMode, Source,
-        };
+        use crate::provenance::{check_provenance_consistency_opt, ClaimKind, GateMode, Source};
         let mode = self.provenance_gate_mode();
         if mode == GateMode::Off {
             return Ok(GateVerdict::Clean);
@@ -2350,10 +2348,10 @@ impl YantrikDB {
             let Ok(src) = Source::parse(source) else {
                 return Ok(());
             };
-            let basis = match metadata.get("confidence_basis").and_then(|v| v.as_str()) {
-                Some(b) => Some(ConfidenceBasis::parse(b)?),
-                None => None,
-            };
+            // The single parse site for the declared basis (issue #319):
+            // the write paths stamp the `confidence_basis` column from
+            // this same parse, so gate and column cannot disagree.
+            let basis = crate::provenance::declared_confidence_basis(metadata)?;
             let kind = ClaimKind::parse(metadata.get("kind").and_then(|v| v.as_str()));
             let override_kind = metadata
                 .get("override_kind")

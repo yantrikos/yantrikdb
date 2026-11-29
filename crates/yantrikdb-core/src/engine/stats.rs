@@ -1180,6 +1180,12 @@ impl YantrikDB {
         // decrypt-and-stamp. Only a plaintext-visible metadata object was
         // stamped faithfully and may preserve the marker.
         let source_turn = crate::engine::thread::extract_source_turn(&metadata);
+        // #319: confidence_basis from the same value, via the shared
+        // extractor (the write gate's parse site). The ciphertext caveat
+        // is source_turn's: on an encrypted store the queued payload's
+        // metadata is the stored form, the extractor sees no keys, and
+        // the column stays NULL.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(&metadata);
         let metadata_is_plaintext = metadata.is_object();
 
         let embedding_generation: i64 = state.generation as i64;
@@ -1201,9 +1207,9 @@ impl YantrikDB {
                   half_life, last_access, valence, metadata, namespace, \
                   certainty, domain, source, emotional_state, embedding_generation, \
                   idempotency_key, origin_actor, event_time_min, event_time_max, \
-                  source_turn) \
+                  source_turn, confidence_basis) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                         ?18, ?19, ?20, ?21, ?22)",
+                         ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     rid,
                     memory_type,
@@ -1229,6 +1235,8 @@ impl YantrikDB {
                     event_time_max,
                     // v50 source turn.
                     source_turn,
+                    // #319 confidence_basis.
+                    confidence_basis,
                 ],
             )?;
             if let Some(prior) = marker_prior {

@@ -20,6 +20,7 @@ mod chunking;
 mod claim_chain_gate;
 mod cognition_gates;
 mod conflict_links;
+mod confidence_basis_columns;
 mod consolidate_cluster;
 mod corrections;
 mod created_at;
