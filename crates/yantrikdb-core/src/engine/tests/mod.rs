@@ -13,6 +13,7 @@ mod backpressure_lifecycle;
 mod basics;
 #[cfg(feature = "bundled-embedder")]
 mod bound_extraction;
+mod broken_links;
 mod bundled_embedder;
 mod chunking;
 #[cfg(feature = "bundled-embedder")]
@@ -25,6 +26,7 @@ mod digest_changes;
 mod dimensions;
 mod drafted_facts;
 mod encryption;
+mod merge_idempotency;
 // 0.13.2: 'encrypted means encrypted', verified against the raw file
 // bytes rather than against the engine's own claim.
 #[cfg(feature = "bundled-embedder")]
@@ -68,5 +70,6 @@ mod source_turn_columns;
 #[cfg(feature = "bundled-embedder")]
 mod stated_claims;
 mod storage_fts;
+mod synthesis_idempotency;
 mod trace_entities;
 mod write_stats;
