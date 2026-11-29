@@ -473,6 +473,56 @@ impl YantrikDB {
                 ));
             }
         }
+
+        // #110 — a caller-asserted contradiction is a `record_links` row, not a
+        // ledger entry. The `conflicts` table is written only by the detection
+        // paths, so a record linked with `link_type = 'contradicts'` never
+        // surfaced as disputed, however faithfully the caller recorded it.
+        //
+        // Read once over the result rids (the table is indexed on both
+        // endpoints) instead of a second lookup per hit. The counterpart is
+        // emitted from the link row whether or not that record was returned:
+        // after a consolidation it usually is not, and restricting the stamp to
+        // pairs where both sides are hits would reproduce the same silence in a
+        // new shape.
+        let rids: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
+        let mut linked: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in rids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT source_rid, target_rid FROM record_links \
+                 WHERE link_type = 'contradicts' AND status = 'active' \
+                 AND (source_rid IN ({placeholders}) OR target_rid IN ({placeholders}))"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().chain(chunk.iter()).copied()),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for row in rows {
+                let (a, b) = row?;
+                linked.entry(a.clone()).or_default().push(b.clone());
+                linked.entry(b).or_default().push(a);
+            }
+        }
+        for r in results.iter_mut() {
+            let Some(others) = linked.get(&r.rid) else {
+                continue;
+            };
+            for other in others.iter().take(3) {
+                if !r.disputed_with.contains(other) {
+                    r.disputed_with.push(other.clone());
+                }
+                // The ledger stamp above already names this counterpart when
+                // both sources know about it; keep one note per counterpart.
+                if !r.why_retrieved.iter().any(|w| w.contains(other)) {
+                    r.why_retrieved.push(format!(
+                        "⚠ recorded contradiction with {other} — verify before relying"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
