@@ -473,6 +473,83 @@ impl YantrikDB {
                 ));
             }
         }
+
+        // #110 — a caller-asserted contradiction is a `record_links` row, not a
+        // ledger entry. The `conflicts` table is written only by the detection
+        // paths, so a record linked with `link_type = 'contradicts'` never
+        // surfaced as disputed, however faithfully the caller recorded it.
+        //
+        // Read once over the result rids (the table is indexed on both
+        // endpoints) instead of a second lookup per hit. The counterpart is
+        // emitted from the link row whether or not that record was returned:
+        // after a consolidation it usually is not, and restricting the stamp to
+        // pairs where both sides are hits would reproduce the same silence in a
+        // new shape.
+        let rids: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
+        let mut linked: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for chunk in rids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            // The namespace of both endpoints comes from `memories`: a
+            // `contradicts` link is not namespace-gated at write time (only
+            // `supersedes` is), and recall is namespace-scoped. Stamping a rid
+            // from another namespace would be a small cross-namespace
+            // disclosure — the same thing `drop_cross_namespace_triggers`
+            // prevents on the trigger side.
+            let sql = format!(
+                "SELECT l.source_rid, l.target_rid, ms.namespace, mt.namespace \
+                 FROM record_links l \
+                 JOIN memories ms ON ms.rid = l.source_rid \
+                 JOIN memories mt ON mt.rid = l.target_rid \
+                 WHERE l.link_type = 'contradicts' AND l.status = 'active' \
+                 AND (l.source_rid IN ({placeholders}) OR l.target_rid IN ({placeholders})) \
+                 ORDER BY l.created_at, l.source_rid, l.target_rid"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().chain(chunk.iter()).copied()),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (a, b, ns_a, ns_b) = row?;
+                linked.entry(a.clone()).or_default().push((b.clone(), ns_b));
+                linked.entry(b).or_default().push((a, ns_a));
+            }
+        }
+        // Three disputes per hit, ledger first (it carries a priority), the
+        // remaining slots from links. Both sources share the cap and the prose
+        // notes; the field stays a bounded signal rather than a listing.
+        const MAX_DISPUTES: usize = 3;
+        for r in results.iter_mut() {
+            let Some(others) = linked.get(&r.rid) else {
+                continue;
+            };
+            for (other, other_ns) in others.iter() {
+                if other_ns != &r.namespace {
+                    continue;
+                }
+                if r.disputed_with.len() >= MAX_DISPUTES {
+                    break;
+                }
+                if !r.disputed_with.contains(other) {
+                    r.disputed_with.push(other.clone());
+                }
+                // The ledger stamp above already names this counterpart when
+                // both sources know about it; keep one note per counterpart.
+                if !r.why_retrieved.iter().any(|w| w.contains(other)) {
+                    r.why_retrieved.push(format!(
+                        "⚠ recorded contradiction with {other} — verify before relying"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
