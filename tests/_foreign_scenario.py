@@ -45,7 +45,13 @@ def main() -> int:
         rid = record("after the foreign close")
     except Exception as exc:  # noqa: BLE001 — a refusal is a valid outcome
         print(f"REFUSED: {type(exc).__name__}: {str(exc)[:120]}")
-        return 0
+        sys.stdout.flush()
+        # A refusal means the engine detected the foreign close and is now
+        # tainted: its shm mapping points at an unlinked file. A normal
+        # interpreter exit runs its destructors, SQLite's close touches that
+        # mapping, and the process can die with SIGBUS after the line above
+        # (issue #345). Leave without destructors, as the accepted path does.
+        os._exit(0)
 
     code = ("import sqlite3,sys;"
             "c=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro',uri=True);"
