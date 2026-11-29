@@ -86,7 +86,9 @@ fn evidence_for_entity(conn: &rusqlite::Connection, entity: &str, cap: i64) -> R
          WHERE me.entity_name = ?1 AND m.consolidation_status = 'active'",
     )?;
     let rows: Vec<(String, String)> = stmt
-        .query_map(params![entity], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map(params![entity], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .filter_map(|r| r.ok())
         .collect();
     Ok(sample_from_dominant_namespace(rows, cap))
@@ -112,7 +114,9 @@ fn evidence_for_pair(
          WHERE x.entity_name = ?1 AND m.consolidation_status = 'active'",
     )?;
     let rows: Vec<(String, String)> = stmt
-        .query_map(params![a, b], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map(params![a, b], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .filter_map(|r| r.ok())
         .collect();
     Ok(sample_from_dominant_namespace(rows, cap))
