@@ -391,96 +391,6 @@ impl PyYantrikDB {
             .collect()
     }
 
-    /// `recall(rerank=True)`: the engine's rerank stage with the attached
-    /// reranker. Split out so the plain path above stays exactly as it was.
-    #[allow(clippy::too_many_arguments)]
-    fn recall_reranked_py(
-        slf: &Bound<'_, Self>,
-        query: Option<&str>,
-        query_embedding: Option<Vec<f32>>,
-        top_k: usize,
-        time_window: Option<(f64, f64)>,
-        memory_type: Option<&str>,
-        include_consolidated: bool,
-        expand_entities: bool,
-        skip_reinforce: bool,
-        namespace: Option<&str>,
-        domain: Option<&str>,
-        source: Option<&str>,
-        certainty_min: Option<f64>,
-        order: Option<&str>,
-        include_superseded: bool,
-        snippets: bool,
-        min_score_ratio: Option<f64>,
-        event_after: Option<f64>,
-        event_before: Option<f64>,
-    ) -> PyResult<Vec<PyObject>> {
-        let py = slf.py();
-        if min_score_ratio.is_some() {
-            return Err(PyValueError::new_err(
-                "min_score_ratio cannot be combined with rerank=True: reranked results \
-                 are not in score order, so a score floor would cut arbitrary results",
-            ));
-        }
-        let Some(query_text) = query else {
-            return Err(PyValueError::new_err(
-                "rerank=True needs query text: the reranker reads it",
-            ));
-        };
-        let reranker = slf.try_borrow()?.reranker.clone().ok_or_else(|| {
-            PyValueError::new_err("rerank=True but no reranker is attached (set_reranker)")
-        })?;
-        let (db, plan) = Self::planned(slf, |e| {
-            query_plan(
-                py,
-                e,
-                query_embedding.clone(),
-                query,
-                "Must provide either query or query_embedding",
-            )
-        })?;
-        // run_detached marks this thread as inside the engine call, so a
-        // reranker that calls back into this store is told apart from a
-        // new call (see `in_engine_call`). The closure borrows the
-        // reranker; this frame keeps the Arc, so its last drop happens
-        // here, with the GIL held, even if set_reranker(None) runs
-        // meanwhile.
-        let reranker: &PyReranker = &reranker;
-        let (mut results, report) = run_detached(py, db, move |db| {
-            let emb = plan.into_vector(db)?;
-            db.recall_reranked(
-                &emb,
-                top_k,
-                time_window,
-                memory_type,
-                include_consolidated,
-                expand_entities,
-                query_text,
-                skip_reinforce,
-                namespace,
-                domain,
-                source,
-                certainty_min,
-                order,
-                include_superseded,
-                event_after,
-                event_before,
-                Some(reranker),
-            )
-        })?;
-
-        if snippets {
-            apply_snippets(&mut results);
-        }
-
-        let dicts: Vec<PyObject> = results
-            .iter()
-            .map(|r| recall_result_to_dict(py, r))
-            .collect::<PyResult<_>>()?;
-        annotate_rerank_hits(py, &dicts, &report)?;
-        Ok(dicts)
-    }
-
     /// Empirically detect the attached embedder's input window, in
     /// characters. Returns None if no truncation was found.
     ///
@@ -2049,6 +1959,99 @@ impl PyYantrikDB {
             EmbedPlan::Ready(v) => Ok(v),
             plan @ EmbedPlan::Native(_) => run_detached(py, db, move |db| plan.into_vector(db)),
         }
+    }
+}
+
+impl PyYantrikDB {
+    /// `recall(rerank=True)`: the engine's rerank stage with the attached
+    /// reranker. Split out so the plain path stays exactly as it was; kept
+    /// outside `#[pymethods]` so it is not a Python method.
+    #[allow(clippy::too_many_arguments)]
+    fn recall_reranked_py(
+        slf: &Bound<'_, Self>,
+        query: Option<&str>,
+        query_embedding: Option<Vec<f32>>,
+        top_k: usize,
+        time_window: Option<(f64, f64)>,
+        memory_type: Option<&str>,
+        include_consolidated: bool,
+        expand_entities: bool,
+        skip_reinforce: bool,
+        namespace: Option<&str>,
+        domain: Option<&str>,
+        source: Option<&str>,
+        certainty_min: Option<f64>,
+        order: Option<&str>,
+        include_superseded: bool,
+        snippets: bool,
+        min_score_ratio: Option<f64>,
+        event_after: Option<f64>,
+        event_before: Option<f64>,
+    ) -> PyResult<Vec<PyObject>> {
+        let py = slf.py();
+        if min_score_ratio.is_some() {
+            return Err(PyValueError::new_err(
+                "min_score_ratio cannot be combined with rerank=True: reranked results \
+                 are not in score order, so a score floor would cut arbitrary results",
+            ));
+        }
+        let Some(query_text) = query else {
+            return Err(PyValueError::new_err(
+                "rerank=True needs query text: the reranker reads it",
+            ));
+        };
+        let reranker = slf.try_borrow()?.reranker.clone().ok_or_else(|| {
+            PyValueError::new_err("rerank=True but no reranker is attached (set_reranker)")
+        })?;
+        let (db, plan) = Self::planned(slf, |e| {
+            query_plan(
+                py,
+                e,
+                query_embedding.clone(),
+                query,
+                "Must provide either query or query_embedding",
+            )
+        })?;
+        // run_detached marks this thread as inside the engine call, so a
+        // reranker that calls back into this store is told apart from a
+        // new call (see `in_engine_call`). The closure borrows the
+        // reranker; this frame keeps the Arc, so its last drop happens
+        // here, with the GIL held, even if set_reranker(None) runs
+        // meanwhile.
+        let reranker: &PyReranker = &reranker;
+        let (mut results, report) = run_detached(py, db, move |db| {
+            let emb = plan.into_vector(db)?;
+            db.recall_reranked(
+                &emb,
+                top_k,
+                time_window,
+                memory_type,
+                include_consolidated,
+                expand_entities,
+                query_text,
+                skip_reinforce,
+                namespace,
+                domain,
+                source,
+                certainty_min,
+                order,
+                include_superseded,
+                event_after,
+                event_before,
+                Some(reranker),
+            )
+        })?;
+
+        if snippets {
+            apply_snippets(&mut results);
+        }
+
+        let dicts: Vec<PyObject> = results
+            .iter()
+            .map(|r| recall_result_to_dict(py, r))
+            .collect::<PyResult<_>>()?;
+        annotate_rerank_hits(py, &dicts, &report)?;
+        Ok(dicts)
     }
 }
 
