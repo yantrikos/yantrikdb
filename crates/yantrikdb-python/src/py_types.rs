@@ -128,6 +128,9 @@ pub fn recall_response_to_dict(
         .iter()
         .map(|res| recall_result_to_dict(py, res))
         .collect::<PyResult<_>>()?;
+    if let Some(report) = &r.rerank {
+        annotate_rerank_hits(py, &results, report)?;
+    }
     dict.set_item("results", results)?;
     dict.set_item("confidence", r.confidence)?;
     let reasons: Vec<&str> = r.certainty_reasons.iter().map(|s| s.as_str()).collect();
@@ -198,7 +201,60 @@ pub fn recall_response_to_dict(
     coverage.set_item("label_request", label_req)?;
     dict.set_item("coverage", coverage)?;
 
+    if let Some(report) = &r.rerank {
+        dict.set_item("rerank", rerank_report_to_dict(py, report)?)?;
+    }
+
     Ok(dict.into())
+}
+
+/// The rerank stage's report as a dict: `applied`, `model`,
+/// `model_fingerprint`, `pool`, `scored`, `ms`, `pool_ms`, `fallback`, and `hits` (one `{rid, rerank_score,
+/// pre_rerank_rank}` per returned result, in result order).
+pub fn rerank_report_to_dict(
+    py: Python<'_>,
+    report: &yantrikdb_core::types::RerankReport,
+) -> PyResult<PyObject> {
+    let dict = PyDict::new(py);
+    dict.set_item("applied", report.applied)?;
+    dict.set_item("model", &report.model)?;
+    dict.set_item("model_fingerprint", &report.model_fingerprint)?;
+    dict.set_item("pool", report.pool)?;
+    dict.set_item("scored", report.scored)?;
+    dict.set_item("ms", report.ms)?;
+    dict.set_item("pool_ms", report.pool_ms)?;
+    dict.set_item("fallback", &report.fallback)?;
+    let hits = pyo3::types::PyList::empty(py);
+    for h in &report.hits {
+        let hd = PyDict::new(py);
+        hd.set_item("rid", &h.rid)?;
+        hd.set_item("rerank_score", h.rerank_score)?;
+        hd.set_item("pre_rerank_rank", h.pre_rerank_rank)?;
+        hits.append(hd)?;
+    }
+    dict.set_item("hits", hits)?;
+    Ok(dict.into())
+}
+
+/// Copy each hit's `rerank_score` and `pre_rerank_rank` onto its result
+/// dict (matched by rid), so a caller reading one result sees both.
+pub fn annotate_rerank_hits(
+    py: Python<'_>,
+    results: &[PyObject],
+    report: &yantrikdb_core::types::RerankReport,
+) -> PyResult<()> {
+    for obj in results {
+        let d = obj.bind(py).cast::<PyDict>()?;
+        let Some(rid) = d.get_item("rid")? else {
+            continue;
+        };
+        let rid: String = rid.extract()?;
+        if let Some(h) = report.hits.iter().find(|h| h.rid == rid) {
+            d.set_item("rerank_score", h.rerank_score)?;
+            d.set_item("pre_rerank_rank", h.pre_rerank_rank)?;
+        }
+    }
+    Ok(())
 }
 
 /// Convert an yantrikdb-core Edge to a Python dict.

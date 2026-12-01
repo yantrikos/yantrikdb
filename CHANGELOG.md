@@ -8,6 +8,48 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **Opt-in rerank stage for recall.** Attach a reranker (a cross-encoder, or
+  anything that scores `(query, document)` pairs) and recall lets it reorder
+  the engine's own candidate pool.
+  - Rust: the `Reranker` trait, `set_reranker`, `has_reranker`,
+    `recall_reranked` and `recall_with_response_reranked`.
+  - Python: `db.set_reranker(obj)`, where `obj` has `score(query, docs) ->
+    list[float]`, then `recall(..., rerank=True)` or
+    `recall_with_response(..., rerank=True)`.
+  - Every filter and status rule still decides what is eligible, so the
+    reranker can only reorder records plain recall would admit.
+  - Reinforcement and impressions land only on the records returned.
+  - If the reranker fails, the result is exactly what plain recall returns,
+    and the fallback is reported.
+  - Results carry `rerank_score` and `pre_rerank_rank`; the response carries
+    a `rerank` report.
+  - Tuning: `YANTRIKDB_RERANK_POOL` (default 50) and
+    `YANTRIKDB_RERANK_DOC_CHARS` (default 2000). At most `RERANK_MAX_SCORED`
+    (200) records are scored per recall.
+  - Measured on a 10.7k-record production store with ms-marco-MiniLM-L6-v2
+    at pool 50, against plain recall:
+    - 100 hand-labeled questions: 9 wins and 1 loss, then 11 wins and 1 loss
+      on an independent holdout set.
+    - Exact-wording self-retrieval: MRR@10 0.958 → 0.998.
+    - Cost: about 1.7 s per recall on a desktop CPU.
+
+### Changed
+
+- The demand ledger records the best engine score among a recall's results,
+  not the first row's. With `order="recency"` (or `certainty`,
+  `first_mention`) the first row is not the best match, so those recalls
+  under-reported how well the query was answered.
+- `yantrikdb.recall_reranked` (the Python helper) is deprecated in favour of
+  `set_reranker` plus `recall(..., rerank=True)`. The helper reinforces its
+  whole candidate pool; the engine stage reinforces only what it returns.
+
+### Breaking (Rust API)
+
+- `RecallResponse` gains a `rerank: Option<RerankReport>` field. Code that
+  builds `RecallResponse` with a struct literal must add `rerank: None`.
+
 ## 0.25.0 — 2026-11-29
 
 ### Breaking (Rust API)
