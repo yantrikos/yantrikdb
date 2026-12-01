@@ -25,6 +25,45 @@ use crate::state::{
 
 use super::YantrikDB;
 
+/// Shared upsert for `cognitive_nodes` (params `?1..?19`, bound in column order
+/// with `?17` = created_at, `?18` = hlc, `?19` = origin_actor).
+///
+/// `created_at` and `tombstoned` are deliberately absent from the `DO UPDATE`
+/// list: they are set only when the row is first inserted. A re-persist (every
+/// `cognitive_tick`, or a stale in-memory copy) must neither re-date the node
+/// nor revive a tombstoned one.
+const UPSERT_COGNITIVE_NODE_SQL: &str = "INSERT INTO cognitive_nodes (
+        node_id, kind, label,
+        confidence, activation, salience, persistence, valence,
+        urgency, novelty, volatility, provenance, evidence_count,
+        last_updated_ms, payload, metadata,
+        created_at, tombstoned, hlc, origin_actor
+    ) VALUES (
+        ?1, ?2, ?3,
+        ?4, ?5, ?6, ?7, ?8,
+        ?9, ?10, ?11, ?12, ?13,
+        ?14, ?15, ?16,
+        ?17, 0, ?18, ?19
+    )
+    ON CONFLICT(node_id) DO UPDATE SET
+        kind = excluded.kind,
+        label = excluded.label,
+        confidence = excluded.confidence,
+        activation = excluded.activation,
+        salience = excluded.salience,
+        persistence = excluded.persistence,
+        valence = excluded.valence,
+        urgency = excluded.urgency,
+        novelty = excluded.novelty,
+        volatility = excluded.volatility,
+        provenance = excluded.provenance,
+        evidence_count = excluded.evidence_count,
+        last_updated_ms = excluded.last_updated_ms,
+        payload = excluded.payload,
+        metadata = excluded.metadata,
+        hlc = excluded.hlc,
+        origin_actor = excluded.origin_actor";
+
 /// Summary of a cognitive graph save operation.
 #[derive(Debug, Clone)]
 pub struct CognitiveGraphSaveResult {
@@ -85,8 +124,9 @@ impl YantrikDB {
 
     /// Persist a single cognitive node (insert or update).
     ///
-    /// Uses INSERT OR REPLACE — the node_id is the primary key, so this
-    /// is an upsert. All attributes, payload, and metadata are written.
+    /// Uses `INSERT ... ON CONFLICT(node_id) DO UPDATE`, so an existing row
+    /// keeps its `created_at` and `tombstoned` state. All attributes, payload,
+    /// and metadata are written.
     /// Also updates the high-water mark for this node's kind.
     pub fn persist_cognitive_node(&self, node: &CognitiveNode) -> Result<()> {
         let payload_json = serialize_payload(&node.payload).to_string();
@@ -97,19 +137,7 @@ impl YantrikDB {
         {
             let conn = self.conn();
             conn.execute(
-                "INSERT OR REPLACE INTO cognitive_nodes (
-                    node_id, kind, label,
-                    confidence, activation, salience, persistence, valence,
-                    urgency, novelty, volatility, provenance, evidence_count,
-                    last_updated_ms, payload, metadata,
-                    created_at, tombstoned, hlc, origin_actor
-                ) VALUES (
-                    ?1, ?2, ?3,
-                    ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16,
-                    ?17, 0, ?18, ?19
-                )",
+                UPSERT_COGNITIVE_NODE_SQL,
                 params![
                     node.id.to_raw() as i64,
                     node.kind().as_str(),
@@ -235,21 +263,7 @@ impl YantrikDB {
         let hlc_bytes = self.tick_hlc().to_bytes();
 
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO cognitive_nodes (
-                    node_id, kind, label,
-                    confidence, activation, salience, persistence, valence,
-                    urgency, novelty, volatility, provenance, evidence_count,
-                    last_updated_ms, payload, metadata,
-                    created_at, tombstoned, hlc, origin_actor
-                ) VALUES (
-                    ?1, ?2, ?3,
-                    ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16,
-                    ?17, 0, ?18, ?19
-                )",
-            )?;
+            let mut stmt = tx.prepare_cached(UPSERT_COGNITIVE_NODE_SQL)?;
 
             let mut hwm_stmt = tx.prepare_cached(
                 "INSERT INTO cognitive_node_hwm (kind, high_water_mark)
@@ -740,21 +754,7 @@ impl YantrikDB {
         // Persist nodes
         let mut node_count = 0;
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO cognitive_nodes (
-                    node_id, kind, label,
-                    confidence, activation, salience, persistence, valence,
-                    urgency, novelty, volatility, provenance, evidence_count,
-                    last_updated_ms, payload, metadata,
-                    created_at, tombstoned, hlc, origin_actor
-                ) VALUES (
-                    ?1, ?2, ?3,
-                    ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16,
-                    ?17, 0, ?18, ?19
-                )",
-            )?;
+            let mut stmt = tx.prepare_cached(UPSERT_COGNITIVE_NODE_SQL)?;
 
             let mut hwm_stmt = tx.prepare_cached(
                 "INSERT INTO cognitive_node_hwm (kind, high_water_mark)
@@ -1622,5 +1622,120 @@ mod tests {
 
         assert!(db.load_cognitive_node(entity_id).unwrap().is_some());
         assert!(db.load_cognitive_node(intent_id).unwrap().is_none());
+    }
+
+    /// A sentinel `created_at` far in the past, so a rewrite to "now" is
+    /// unambiguous without sleeping.
+    const OLD_CREATED_AT: f64 = 1_000.0;
+
+    fn raw_created_at(db: &YantrikDB, id: NodeId) -> f64 {
+        db.conn()
+            .query_row(
+                "SELECT created_at FROM cognitive_nodes WHERE node_id = ?1",
+                params![id.to_raw() as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn raw_tombstoned(db: &YantrikDB, id: NodeId) -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT tombstoned FROM cognitive_nodes WHERE node_id = ?1",
+                params![id.to_raw() as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn backdate_created_at(db: &YantrikDB, id: NodeId) {
+        db.conn()
+            .execute(
+                "UPDATE cognitive_nodes SET created_at = ?1 WHERE node_id = ?2",
+                params![OLD_CREATED_AT, id.to_raw() as i64],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_repersist_preserves_created_at() {
+        let db = test_db();
+        let mut alloc = NodeIdAllocator::new();
+        let id = alloc.alloc(NodeKind::Goal);
+        let mut node = CognitiveNode::new(id, "Ship".into(), make_goal("Ship it"));
+
+        // Single-node path.
+        db.persist_cognitive_node(&node).unwrap();
+        backdate_created_at(&db, id);
+        node.label = "Ship v2".into();
+        db.persist_cognitive_node(&node).unwrap();
+        assert_eq!(raw_created_at(&db, id), OLD_CREATED_AT);
+        assert_eq!(
+            db.load_cognitive_node(id).unwrap().unwrap().label,
+            "Ship v2"
+        );
+
+        // Batch path.
+        node.label = "Ship v3".into();
+        db.persist_cognitive_nodes(std::slice::from_ref(&node))
+            .unwrap();
+        assert_eq!(raw_created_at(&db, id), OLD_CREATED_AT);
+        assert_eq!(
+            db.load_cognitive_node(id).unwrap().unwrap().label,
+            "Ship v3"
+        );
+
+        // Working-set path.
+        let mut ws = WorkingSet::with_allocator(AttentionConfig::default(), alloc);
+        node.label = "Ship v4".into();
+        ws.insert(node);
+        db.save_working_set(&ws).unwrap();
+        assert_eq!(raw_created_at(&db, id), OLD_CREATED_AT);
+        assert_eq!(
+            db.load_cognitive_node(id).unwrap().unwrap().label,
+            "Ship v4"
+        );
+    }
+
+    #[test]
+    fn test_cognitive_tick_preserves_created_at() {
+        let db = test_db();
+        let mut alloc = NodeIdAllocator::new();
+        let id = alloc.alloc(NodeKind::Task);
+        db.persist_cognitive_node(&CognitiveNode::new(id, "Task".into(), make_task("Task")))
+            .unwrap();
+        backdate_created_at(&db, id);
+
+        db.cognitive_tick().unwrap();
+        db.cognitive_tick().unwrap();
+
+        assert_eq!(raw_created_at(&db, id), OLD_CREATED_AT);
+    }
+
+    #[test]
+    fn test_stale_persist_does_not_revive_tombstoned_node() {
+        let db = test_db();
+        let mut alloc = NodeIdAllocator::new();
+        let id = alloc.alloc(NodeKind::Goal);
+        // A caller holding an in-memory copy loaded before the tombstone.
+        let stale = CognitiveNode::new(id, "Goal".into(), make_goal("Goal"));
+
+        db.persist_cognitive_node(&stale).unwrap();
+        assert!(db.tombstone_cognitive_node(id).unwrap());
+        assert_eq!(raw_tombstoned(&db, id), 1);
+
+        db.persist_cognitive_node(&stale).unwrap();
+        assert_eq!(raw_tombstoned(&db, id), 1, "single-node persist revived");
+
+        db.persist_cognitive_nodes(std::slice::from_ref(&stale))
+            .unwrap();
+        assert_eq!(raw_tombstoned(&db, id), 1, "batch persist revived");
+
+        let mut ws = WorkingSet::with_allocator(AttentionConfig::default(), alloc);
+        ws.insert(stale);
+        db.save_working_set(&ws).unwrap();
+        assert_eq!(raw_tombstoned(&db, id), 1, "working-set save revived");
+
+        assert!(db.load_cognitive_node(id).unwrap().is_none());
     }
 }
