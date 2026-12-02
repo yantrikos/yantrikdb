@@ -191,6 +191,20 @@ def test_recall_with_a_python_embedder_releases_the_gil(db):
     assert _seen_during(lambda: db.recall(query="topic 3", top_k=5)) >= 1
 
 
+class Rerank:
+    def score(self, query, docs):
+        return [float(len(d) % 7) for d in docs]
+
+
+@needs_a_second_cpu
+def test_recall_with_a_reranker_releases_the_gil(db):
+    # score() runs with the GIL re-attached (it is Python); the candidate
+    # search before it and the commit after it must not hold it.
+    db.set_reranker(Rerank())
+    q = Emb().encode("topic 3")
+    assert _seen_during(lambda: db.recall(query="topic 3", query_embedding=q, top_k=5, rerank=True)) >= 1
+
+
 @needs_a_second_cpu
 def test_recall_with_the_engine_embedder_releases_the_gil(tmp_path):
     # 64 dims: the bundled engine-native embedder is attached, no Python one.
@@ -783,11 +797,16 @@ HOLDS = {
         "its probe and identity check call the Python embedder; #295 "
         "released the wrapper's borrow there, not the GIL"
     ),
+    "set_reranker": (
+        "its probe calls the Python reranker before any store work, and the "
+        "store work is one field assignment"
+    ),
     # pure in-memory reads: an atomic, a field or the mounted-pack list,
     # whose lock is never held across I/O. Detaching would add a GIL handoff
     # (milliseconds when another thread is CPU-bound) to a call that costs
     # microseconds and touches no store.
     "has_embedder": "reads two fields; the witness's held control above",
+    "has_reranker": "reads one field, no store",
     "status_read_policy": "atomic load, no store",
     "provenance_gate_mode": "atomic load, no store",
     "claim_chain_gate_mode": "atomic load, no store",

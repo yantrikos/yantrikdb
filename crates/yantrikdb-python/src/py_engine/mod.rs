@@ -26,6 +26,12 @@ use crate::py_types::*;
 pub struct PyYantrikDB {
     pub(crate) inner: Option<Arc<YantrikDB>>,
     pub(crate) embedder: Option<PyObject>,
+    /// The reranker for `recall(rerank=True)`, set by `set_reranker`. Kept
+    /// on the wrapper, like `embedder`, because it holds a Python object:
+    /// its lifetime belongs with the Python wrapper, which drops it with
+    /// the GIL held (`set_reranker`, `close`, or when the wrapper is
+    /// freed), never from inside an engine call.
+    pub(crate) reranker: Option<Arc<PyReranker>>,
     /// Bumped whenever `embedder` is replaced (`set_embedder`). A binding
     /// that planned its vector with one Python embedder checks it before it
     /// uses the vector (`planned`).
@@ -120,6 +126,7 @@ impl PyYantrikDB {
         Self {
             inner: Some(inner),
             embedder,
+            reranker: None,
             embedder_epoch: 0,
             workers,
             swap_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -632,6 +639,79 @@ impl PyYantrikDB {
     fn has_embedder(&self) -> PyResult<bool> {
         let db = self.get_inner()?;
         Ok(db.has_embedder() || self.embedder.is_some())
+    }
+
+    /// Attach a reranker for `recall(..., rerank=True)` and
+    /// `recall_with_response(..., rerank=True)`, or detach it with `None`.
+    ///
+    /// The object must implement `score(query: str, docs: list[str]) ->
+    /// list[float] | numpy.ndarray`, one score per doc, higher = more
+    /// relevant; scores are read as logits (a cross-encoder's raw output).
+    /// It is probed once here with two documents. Its `name` attribute, if
+    /// a string, is reported as the model; otherwise the class name is.
+    ///
+    /// A reranker that raises, or returns the wrong number of scores or a
+    /// non-finite one, never fails a recall: the engine keeps its own order
+    /// and reports `fallback`.
+    #[pyo3(signature = (reranker=None))]
+    fn set_reranker(slf: &Bound<'_, Self>, reranker: Option<PyObject>) -> PyResult<()> {
+        let py = slf.py();
+        let wrapped = match reranker {
+            None => None,
+            Some(obj) => {
+                // Probe with no borrow held: score() is Python and may call
+                // back into this store.
+                let probe = obj
+                    .call_method1(py, "score", ("__yantrikdb_probe__", vec!["a", "b"]))
+                    .map_err(|e| {
+                        PyTypeError::new_err(format!(
+                            "reranker must implement score(query: str, docs: list[str]) -> \
+                             list[float] (calling .score('__yantrikdb_probe__', ['a', 'b']) \
+                             raised: {e})"
+                        ))
+                    })?;
+                let scores = py_vector(py, &probe).map_err(|_| {
+                    PyTypeError::new_err(
+                        "reranker.score(query, docs) must return list[float] or numpy.ndarray",
+                    )
+                })?;
+                if scores.len() != 2 || scores.iter().any(|s| !s.is_finite()) {
+                    return Err(PyTypeError::new_err(format!(
+                        "reranker.score(query, docs) must return one finite score per doc; \
+                         got {scores:?} for 2 docs"
+                    )));
+                }
+                let name = obj
+                    .getattr(py, "name")
+                    .ok()
+                    .and_then(|n| n.extract::<String>(py).ok())
+                    .unwrap_or_else(|| {
+                        obj.bind(py)
+                            .get_type()
+                            .name()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|_| "reranker".to_string())
+                    });
+                Some(Arc::new(PyReranker { obj, name }))
+            }
+        };
+        // Store under a brief mutable borrow; drop the previous reranker
+        // after it ends (its __del__ may call back into this store).
+        let previous = {
+            let mut borrowed = slf.try_borrow_mut()?;
+            if borrowed.inner.is_none() {
+                return Err(PyRuntimeError::new_err("YantrikDB is closed"));
+            }
+            std::mem::replace(&mut borrowed.reranker, wrapped)
+        };
+        drop(previous);
+        Ok(())
+    }
+
+    /// Whether a reranker is attached (see `set_reranker`).
+    fn has_reranker(&self) -> PyResult<bool> {
+        self.get_inner()?;
+        Ok(self.reranker.is_some())
     }
 
     /// Attach a Python-callable embedder. Must implement
@@ -1262,15 +1342,18 @@ impl PyYantrikDB {
         // across its probe, and every other method reports a closed store
         // at once), so the public API cannot reach that state, and no test
         // drives it.
-        let (arc, pool) = {
+        let (arc, pool, reranker) = {
             let mut this = Self::borrow_mut_briefly(slf)?;
             match this.inner.take() {
-                Some(arc) => (arc, this.workers.clone()),
+                Some(arc) => (arc, this.workers.clone(), this.reranker.take()),
                 // Already closed: idempotent, and truthfully "no exclusive
                 // close performed by this call".
                 None => return Ok(false),
             }
         };
+        // The reranker holds a model; release it here, with the GIL held and
+        // no borrow (its __del__ may run Python).
+        drop(reranker);
         slf.py()
             .detach(move || -> Result<bool, yantrikdb_core::YantrikDbError> {
                 drop(pool.take());
@@ -1326,6 +1409,34 @@ pub(crate) fn py_vector(py: Python<'_>, result: &PyObject) -> PyResult<Vec<f32>>
     }
     let list = result.call_method0(py, "tolist")?;
     list.extract::<Vec<f32>>(py)
+}
+
+/// A Python reranker: any object with `score(query: str, docs: list[str])
+/// -> list[float] | numpy.ndarray`, one score per doc, higher = more
+/// relevant (read as logits). The engine calls it inside a detached call;
+/// it re-attaches to the GIL for the call and holds no engine lock, so it
+/// may itself call back into the store.
+pub(crate) struct PyReranker {
+    obj: PyObject,
+    name: String,
+}
+
+impl yantrikdb_core::types::Reranker for PyReranker {
+    fn score(
+        &self,
+        query: &str,
+        docs: &[&str],
+    ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+        Python::attach(|py| {
+            let out = self.obj.call_method1(py, "score", (query, docs.to_vec()))?;
+            py_vector(py, &out)
+        })
+        .map_err(|e| e.to_string().into())
+    }
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
 }
 
 /// What a binding plans its vector with, taken under one brief borrow and

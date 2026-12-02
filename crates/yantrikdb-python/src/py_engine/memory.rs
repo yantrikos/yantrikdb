@@ -5,7 +5,28 @@ type PyObject = pyo3::Py<pyo3::PyAny>;
 
 use crate::py_types::*;
 
-use super::{map_err, plan_embed, py_vector, query_plan, run_detached, EmbedPlan, PyYantrikDB};
+use super::{
+    map_err, plan_embed, py_vector, query_plan, run_detached, EmbedPlan, PyReranker, PyYantrikDB,
+};
+
+/// 0.13 token diet (`snippets=True`): replace each long result's text
+/// with its matched window (engine-computed `best_span`), with `…`
+/// markers and a why_retrieved stamp carrying the original coordinates.
+fn apply_snippets(results: &mut [yantrikdb_core::RecallResult]) {
+    for r in results {
+        if let Some((a, b)) = r.best_span {
+            if a < b && b <= r.text.len() {
+                let total = r.text.len();
+                let head = if a > 0 { "…" } else { "" };
+                let tail = if b < total { "…" } else { "" };
+                let sliced = format!("{head}{}{tail}", &r.text[a..b]);
+                r.why_retrieved
+                    .push(format!("snippet {a}..{b} of {total} chars"));
+                r.text = sliced;
+            }
+        }
+    }
+}
 
 /// Adapter from a Python-side embedder to the engine's embedding closure
 /// signature.
@@ -217,7 +238,7 @@ impl PyYantrikDB {
     // entity-linked noise sharing an entity name outranks genuinely
     // similar records. Neutral even on the synthetic connected corpus.
     // Opt in per-call for curated, dense entity graphs.
-    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None, certainty_min=None, order=None, include_superseded=false, snippets=false, min_score_ratio=None, event_after=None, event_before=None))]
+    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None, certainty_min=None, order=None, include_superseded=false, snippets=false, min_score_ratio=None, event_after=None, event_before=None, rerank=false))]
     #[allow(clippy::too_many_arguments)]
     fn recall(
         slf: &Bound<'_, Self>,
@@ -258,7 +279,36 @@ impl PyYantrikDB {
         // interval overlap is inclusive; after > before raises ValueError.
         event_after: Option<f64>,
         event_before: Option<f64>,
+        // Opt-in rerank stage: the attached reranker (`set_reranker`)
+        // reorders the engine's candidate pool. Needs `query` text; cannot
+        // combine with `min_score_ratio` (the reranked order is not score
+        // order, so a score floor would cut arbitrary results). Each result
+        // gains `rerank_score` and `pre_rerank_rank`.
+        rerank: bool,
     ) -> PyResult<Vec<PyObject>> {
+        if rerank {
+            return Self::recall_reranked_py(
+                slf,
+                query,
+                query_embedding,
+                top_k,
+                time_window,
+                memory_type,
+                include_consolidated,
+                expand_entities,
+                skip_reinforce,
+                namespace,
+                domain,
+                source,
+                certainty_min,
+                order,
+                include_superseded,
+                snippets,
+                min_score_ratio,
+                event_after,
+                event_before,
+            );
+        }
         // An owned engine handle, so the detached closure borrows nothing of
         // `self`. `Arc<YantrikDB>` is Send + Sync; the `&str` arguments are
         // Rust strings PyO3 has already extracted, valid for the whole call;
@@ -332,19 +382,7 @@ impl PyYantrikDB {
         }
 
         if snippets {
-            for r in &mut results {
-                if let Some((a, b)) = r.best_span {
-                    if a < b && b <= r.text.len() {
-                        let total = r.text.len();
-                        let head = if a > 0 { "…" } else { "" };
-                        let tail = if b < total { "…" } else { "" };
-                        let sliced = format!("{head}{}{tail}", &r.text[a..b]);
-                        r.why_retrieved
-                            .push(format!("snippet {a}..{b} of {total} chars"));
-                        r.text = sliced;
-                    }
-                }
-            }
+            apply_snippets(&mut results);
         }
 
         results
@@ -661,7 +699,8 @@ impl PyYantrikDB {
     }
 
     /// Recall with response including confidence scoring and refinement hints.
-    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None, include_superseded=false))]
+    #[pyo3(signature = (query=None, query_embedding=None, top_k=10, time_window=None, memory_type=None, include_consolidated=false, expand_entities=false, skip_reinforce=false, namespace=None, domain=None, source=None, include_superseded=false, rerank=false))]
+    #[allow(clippy::too_many_arguments)]
     fn recall_with_response(
         slf: &Bound<'_, Self>,
         query: Option<&str>,
@@ -677,8 +716,51 @@ impl PyYantrikDB {
         source: Option<&str>,
         // #109: the Python default is `false`, so the surface is additive.
         include_superseded: bool,
+        // Opt-in rerank stage (see `recall`). The response gains a `rerank`
+        // report, and each result `rerank_score` and `pre_rerank_rank`.
+        rerank: bool,
     ) -> PyResult<PyObject> {
         let py = slf.py();
+        if rerank {
+            let Some(query_text) = query else {
+                return Err(PyValueError::new_err(
+                    "rerank=True needs query text: the reranker reads it",
+                ));
+            };
+            let reranker = slf.try_borrow()?.reranker.clone().ok_or_else(|| {
+                PyValueError::new_err("rerank=True but no reranker is attached (set_reranker)")
+            })?;
+            let (db, plan) = Self::planned(slf, |e| {
+                query_plan(
+                    py,
+                    e,
+                    query_embedding.clone(),
+                    query,
+                    "Must provide either query or query_embedding",
+                )
+            })?;
+            // Borrowed into the closure, as in `recall` (see there).
+            let reranker: &PyReranker = &reranker;
+            let response = run_detached(py, db, move |db| {
+                let emb = plan.into_vector(db)?;
+                db.recall_with_response_reranked(
+                    &emb,
+                    top_k,
+                    time_window,
+                    memory_type,
+                    include_consolidated,
+                    expand_entities,
+                    query_text,
+                    skip_reinforce,
+                    namespace,
+                    domain,
+                    source,
+                    include_superseded,
+                    Some(reranker),
+                )
+            })?;
+            return recall_response_to_dict(py, &response);
+        }
         let (db, plan) = Self::planned(slf, |e| {
             query_plan(
                 py,
@@ -1877,6 +1959,99 @@ impl PyYantrikDB {
             EmbedPlan::Ready(v) => Ok(v),
             plan @ EmbedPlan::Native(_) => run_detached(py, db, move |db| plan.into_vector(db)),
         }
+    }
+}
+
+impl PyYantrikDB {
+    /// `recall(rerank=True)`: the engine's rerank stage with the attached
+    /// reranker. Split out so the plain path stays exactly as it was; kept
+    /// outside `#[pymethods]` so it is not a Python method.
+    #[allow(clippy::too_many_arguments)]
+    fn recall_reranked_py(
+        slf: &Bound<'_, Self>,
+        query: Option<&str>,
+        query_embedding: Option<Vec<f32>>,
+        top_k: usize,
+        time_window: Option<(f64, f64)>,
+        memory_type: Option<&str>,
+        include_consolidated: bool,
+        expand_entities: bool,
+        skip_reinforce: bool,
+        namespace: Option<&str>,
+        domain: Option<&str>,
+        source: Option<&str>,
+        certainty_min: Option<f64>,
+        order: Option<&str>,
+        include_superseded: bool,
+        snippets: bool,
+        min_score_ratio: Option<f64>,
+        event_after: Option<f64>,
+        event_before: Option<f64>,
+    ) -> PyResult<Vec<PyObject>> {
+        let py = slf.py();
+        if min_score_ratio.is_some() {
+            return Err(PyValueError::new_err(
+                "min_score_ratio cannot be combined with rerank=True: reranked results \
+                 are not in score order, so a score floor would cut arbitrary results",
+            ));
+        }
+        let Some(query_text) = query else {
+            return Err(PyValueError::new_err(
+                "rerank=True needs query text: the reranker reads it",
+            ));
+        };
+        let reranker = slf.try_borrow()?.reranker.clone().ok_or_else(|| {
+            PyValueError::new_err("rerank=True but no reranker is attached (set_reranker)")
+        })?;
+        let (db, plan) = Self::planned(slf, |e| {
+            query_plan(
+                py,
+                e,
+                query_embedding.clone(),
+                query,
+                "Must provide either query or query_embedding",
+            )
+        })?;
+        // run_detached marks this thread as inside the engine call, so a
+        // reranker that calls back into this store is told apart from a
+        // new call (see `in_engine_call`). The closure borrows the
+        // reranker; this frame keeps the Arc, so its last drop happens
+        // here, with the GIL held, even if set_reranker(None) runs
+        // meanwhile.
+        let reranker: &PyReranker = &reranker;
+        let (mut results, report) = run_detached(py, db, move |db| {
+            let emb = plan.into_vector(db)?;
+            db.recall_reranked(
+                &emb,
+                top_k,
+                time_window,
+                memory_type,
+                include_consolidated,
+                expand_entities,
+                query_text,
+                skip_reinforce,
+                namespace,
+                domain,
+                source,
+                certainty_min,
+                order,
+                include_superseded,
+                event_after,
+                event_before,
+                Some(reranker),
+            )
+        })?;
+
+        if snippets {
+            apply_snippets(&mut results);
+        }
+
+        let dicts: Vec<PyObject> = results
+            .iter()
+            .map(|r| recall_result_to_dict(py, r))
+            .collect::<PyResult<_>>()?;
+        annotate_rerank_hits(py, &dicts, &report)?;
+        Ok(dicts)
     }
 }
 

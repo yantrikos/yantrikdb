@@ -14,6 +14,7 @@ mod claims_lane;
 pub use claims_lane::ChainGateMode;
 pub(crate) mod foreign_sqlite;
 pub use foreign_sqlite::{ForeignSqliteMode, SQLITE_CONSTRAINT_COMMITHOOK};
+pub use rerank::RERANK_MAX_SCORED;
 mod cognition;
 mod coherence;
 pub mod conflict;
@@ -64,6 +65,7 @@ pub mod reembed;
 pub mod reextract;
 pub mod repair;
 mod replay_engine;
+mod rerank;
 mod reservation;
 mod sanitize;
 mod savepoint;
@@ -314,6 +316,10 @@ pub struct YantrikDB {
     /// Optional text-to-embedding converter. When set, enables `record_text()`
     /// and `recall_text()` which auto-embed text without an external server.
     embedder: Option<Box<dyn crate::types::Embedder + Send + Sync>>,
+    /// Optional reranker for the opt-in rerank stage of recall
+    /// ([`Self::recall_reranked`]). Read once per reranked recall; the
+    /// reranker is called with no engine lock held.
+    pub(crate) reranker: RwLock<Option<std::sync::Arc<dyn crate::types::Reranker>>>,
     /// Cache of active sessions: namespace → session_id
     pub(crate) active_sessions: RwLock<HashMap<String, String>>,
     /// **Issue #41 reembed primitive.** Synchronized cutover barrier
@@ -1791,6 +1797,7 @@ impl YantrikDB {
             graph_index: RwLock::new(graph_index),
             enc,
             embedder: None,
+            reranker: RwLock::new(None),
             active_sessions: RwLock::new(active_sessions),
             // Issue #41: WriteRouter starts in Normal state. Reembed
             // is the only path that flips it to Queueing; until then,

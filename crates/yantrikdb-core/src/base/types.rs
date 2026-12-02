@@ -57,6 +57,79 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+// ── Reranker trait ──
+
+/// Scores (query, document) pairs jointly: a cross-encoder, or anything
+/// with the same contract. Used by the opt-in rerank stage of recall
+/// ([`crate::YantrikDB::recall_reranked`]), which reorders the candidate
+/// pool the normal pipeline selected.
+///
+/// The engine ships no model. Hosts attach one: the MCP server through
+/// ONNX Runtime, the Python binding through any object with a
+/// `score(query, docs)` method.
+pub trait Reranker: Send + Sync {
+    /// One relevance score per document, in the order given; higher means
+    /// more relevant. Scores are read as logits: the engine ranks by
+    /// `sigmoid(score)`, times the pack trust-tier multiplier for pack rows.
+    /// A result of the wrong length, or one holding a non-finite value, is
+    /// treated like an error: the engine keeps its own order and reports
+    /// the fallback.
+    fn score(
+        &self,
+        query: &str,
+        docs: &[&str],
+    ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Human-readable model name, reported in the rerank report.
+    fn name(&self) -> String {
+        "reranker".to_string()
+    }
+
+    /// Stable model identity (for example a SHA-256 of the weights), when known.
+    fn fingerprint(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Where one returned record sat before and after the rerank stage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RerankHit {
+    pub rid: String,
+    /// The reranker's raw score for this record; `None` on a fallback.
+    pub rerank_score: Option<f64>,
+    /// 0-based position in the engine's own order, before reranking.
+    pub pre_rerank_rank: usize,
+}
+
+/// What the rerank stage did on one recall.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RerankReport {
+    /// True when the reranker's scores decided the order. False on a
+    /// fallback, where the result is exactly what plain recall returns.
+    pub applied: bool,
+    /// The reranker's `name()`.
+    pub model: String,
+    /// The reranker's `fingerprint()`, when it has one.
+    #[serde(default)]
+    pub model_fingerprint: Option<String>,
+    /// The candidate pool size requested from the pipeline.
+    pub pool: usize,
+    /// Documents actually sent to the reranker (at most
+    /// [`crate::engine::RERANK_MAX_SCORED`]; rows past it keep engine order).
+    pub scored: usize,
+    /// Wall time of the reranker call, in milliseconds.
+    pub ms: f64,
+    /// Wall time of the candidate-pool pipeline run, in milliseconds.
+    #[serde(default)]
+    pub pool_ms: f64,
+    /// Why the engine kept its own order, when it did.
+    pub fallback: Option<String>,
+    /// One entry per returned result, in result order.
+    pub hits: Vec<RerankHit>,
+}
+
 /// A memory record returned by get() and recall().
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
@@ -355,6 +428,9 @@ pub struct RecallResponse {
     /// Exact HNSW candidate request and whether its safety ceiling bound.
     #[serde(default)]
     pub retrieval_limits: RetrievalLimits,
+    /// Present when the recall asked for the rerank stage.
+    #[serde(default)]
+    pub rerank: Option<RerankReport>,
 }
 
 /// Summary of how retrieval was performed.

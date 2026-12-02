@@ -791,6 +791,41 @@ fn apply_lane_agreement(
     }
 }
 
+/// Issue #46: the caller-requested presentation order of the final top_k,
+/// for the orders that need only pre-hydration fields. `Relevance` keeps
+/// score order; `FirstMention` needs hydrated metadata and runs later, in
+/// [`apply_first_mention_order`].
+pub(super) fn apply_presentation_order(scored: &mut [RecallResult], order: RecallOrder) {
+    match order {
+        RecallOrder::Relevance | RecallOrder::FirstMention => {}
+        RecallOrder::Certainty => {
+            scored.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
+        }
+        RecallOrder::Recency => {
+            scored.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+        }
+    }
+}
+
+/// `order="first_mention"`: ascending by the metadata's `first_mention_at`
+/// (falling back to `created_at`). Needs hydrated metadata.
+pub(super) fn apply_first_mention_order(scored: &mut [RecallResult]) {
+    let first_mention_at = |result: &RecallResult| {
+        result
+            .metadata
+            .get("first_mention_at")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(result.created_at)
+    };
+    scored.sort_by(|a, b| {
+        first_mention_at(a)
+            .total_cmp(&first_mention_at(b))
+            .then_with(|| a.created_at.total_cmp(&b.created_at))
+            .then_with(|| a.rid.cmp(&b.rid))
+    });
+}
+
 impl YantrikDB {
     pub(super) fn note_recall_candidate_cap_bound(&self, namespace: Option<&str>) {
         let key = namespace.unwrap_or("*");
@@ -875,12 +910,13 @@ impl YantrikDB {
             include_superseded,
             event_after,
             event_before,
+            true,
         )
         .map(|(results, _)| results)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recall_with_limits(
+    pub(super) fn recall_with_limits(
         &self,
         query_embedding: &[f32],
         top_k: usize,
@@ -898,6 +934,11 @@ impl YantrikDB {
         include_superseded: bool,
         event_after: Option<f64>,
         event_before: Option<f64>,
+        // Stamp conflict and trust signals on the results (and count served
+        // superseded rows). False only for the rerank stage's candidate
+        // pool, which stamps the rows it finally returns, after their
+        // reinforcement, so the stamps match plain recall's.
+        stamp: bool,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
         // v0.10 Item 3 seqlock (sol r5): EVERY attempt validates — a result
         // is never returned without a passing epoch recheck (coherence is
@@ -928,6 +969,7 @@ impl YantrikDB {
                 event_after,
                 event_before,
                 attempt == 0,
+                stamp,
                 epoch0,
                 None,
             )? {
@@ -993,6 +1035,7 @@ impl YantrikDB {
                 event_after,
                 event_before,
                 attempt == 0,
+                true,
                 epoch0,
                 Some(&mut explain),
             )? {
@@ -1051,6 +1094,8 @@ impl YantrikDB {
         // seqlock attempts. Only the first attempt increments the counter;
         // every binding attempt still emits its structured trace.
         observe_limit_binding: bool,
+        // See `recall_with_limits`: false defers conflict/trust stamping.
+        stamp: bool,
         // v0.10 Item 3 seqlock: the even correction epoch snapshotted by the
         // wrapper before candidate generation, rechecked (with an Acquire
         // fence) after hydration. Returns Ok(None) on mismatch → wrapper
@@ -3610,16 +3655,7 @@ impl YantrikDB {
         // order (most-confident-first, most-recent-first) does not
         // sacrifice diversity. Default (`Relevance`) leaves the existing
         // score-desc order untouched.
-        match recall_order {
-            RecallOrder::Relevance => {}
-            RecallOrder::Certainty => {
-                scored.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
-            }
-            RecallOrder::Recency => {
-                scored.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
-            }
-            RecallOrder::FirstMention => {}
-        }
+        apply_presentation_order(&mut scored, recall_order);
 
         // Step 5: Hydrate final top_k with text + metadata from SQLite
         let final_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
@@ -3643,20 +3679,7 @@ impl YantrikDB {
         }
 
         if recall_order == RecallOrder::FirstMention {
-            let first_mention_at = |result: &RecallResult| {
-                result
-                    .metadata
-                    .get("first_mention_at")
-                    .and_then(serde_json::Value::as_f64)
-                    .filter(|value| value.is_finite())
-                    .unwrap_or(result.created_at)
-            };
-            scored.sort_by(|a, b| {
-                first_mention_at(a)
-                    .total_cmp(&first_mention_at(b))
-                    .then_with(|| a.created_at.total_cmp(&b.created_at))
-                    .then_with(|| a.rid.cmp(&b.rid))
-            });
+            apply_first_mention_order(&mut scored);
         }
 
         if crate::engine::capture::enabled() {
@@ -3711,42 +3734,17 @@ impl YantrikDB {
         // ranker's own traversals are not consumer evidence). Best-effort:
         // the read path must not fail because the ledger hiccuped.
         if !skip_reinforce {
-            let generation = learned_weights.generation;
-            let _ = self.log_recall_impressions(&scored, query_embedding, namespace, generation);
+            self.commit_recall_side_effects(
+                &scored,
+                query_embedding,
+                namespace,
+                query_text,
+                learned_weights.generation,
+            );
         }
 
-        // Reinforce accessed memories (spaced repetition). Best-effort:
-        // reinforcement is a side-effect of a READ, and a read that found
-        // its results must return them — failing the recall over a
-        // bookkeeping UPDATE (as `?` did here) turned a transient BUSY
-        // into a lost answer.
-        if !skip_reinforce {
-            for r in &scored {
-                if let Err(e) = self.reinforce(&r.rid) {
-                    tracing::warn!(rid = %r.rid, error = %e, "reinforce failed; recall unaffected");
-                }
-            }
-        }
-
-        // Task 25: surface unresolved conflicts at the moment of use, so a
-        // contradicted memory arrives visibly flagged rather than asserted
-        // as current fact.
-        self.stamp_open_conflicts(&mut scored)?;
-
-        // Task 41: surface trust metadata (aged-unconfirmed, superseded) so a
-        // stale fact arrives visibly hedged rather than asserted as current.
-        self.stamp_trust_metadata(&mut scored)?;
-
-        // v0.9.0: record demand (what was asked + how well it was answered) so
-        // the substrate can surface its own knowledge gaps. Skipped for
-        // internal / eval recalls; best-effort (never fails the recall).
-        // v0.9.3: scoped to the recall's namespace filter (None = the global
-        // bucket) and a no-op on encrypted databases — see engine/demand.rs.
-        if !skip_reinforce {
-            if let Some(qt) = query_text {
-                let top = scored.first().map(|r| r.score).unwrap_or(0.0);
-                let _ = self.record_recall_demand(namespace, qt, scored.len(), top);
-            }
+        if stamp {
+            self.stamp_recall_results(&mut scored)?;
         }
 
         // v0.13.1 explain: mark survivors and hand the report through the
@@ -3764,6 +3762,64 @@ impl YantrikDB {
         }
 
         Ok(Some((scored, retrieval_limits)))
+    }
+
+    /// The side effects of a consumer-facing READ, on the results actually
+    /// returned: the impression ledger, reinforcement, and demand. Called
+    /// only when `skip_reinforce` is false (internal and eval recalls leave
+    /// no trace), and only after the seqlock recheck passed, so a discarded
+    /// attempt leaves none either. All three are best-effort: a read that
+    /// found its results must return them.
+    ///
+    /// The impression ledger is written BEFORE reinforcement mutates
+    /// last_access/access_count (v0.10 Item 2): the learner reads features
+    /// from the ledger, never from mutable memory state.
+    pub(super) fn commit_recall_side_effects(
+        &self,
+        results: &[RecallResult],
+        query_embedding: &[f32],
+        namespace: Option<&str>,
+        query_text: Option<&str>,
+        weight_generation: i64,
+    ) {
+        let _ = self.log_recall_impressions(results, query_embedding, namespace, weight_generation);
+
+        // Reinforce accessed memories (spaced repetition). Failing the
+        // recall over a bookkeeping UPDATE (as `?` once did here) turned a
+        // transient BUSY into a lost answer.
+        for r in results {
+            if let Err(e) = self.reinforce(&r.rid) {
+                tracing::warn!(rid = %r.rid, error = %e, "reinforce failed; recall unaffected");
+            }
+        }
+
+        // v0.9.0: record demand (what was asked + how well it was answered)
+        // so the substrate can surface its own knowledge gaps. v0.9.3:
+        // scoped to the recall's namespace filter (None = the global
+        // bucket) and a no-op on encrypted databases — see engine/demand.rs.
+        // The best engine score among the results, not the first row's:
+        // `order=` and the rerank stage both present rows out of score
+        // order, and the gap ledger asks how well the query was answered.
+        if let Some(qt) = query_text {
+            let top = results
+                .iter()
+                .map(|r| r.score)
+                .fold(None, |best: Option<f64>, s| {
+                    Some(best.map_or(s, |b| b.max(s)))
+                })
+                .unwrap_or(0.0);
+            let _ = self.record_recall_demand(namespace, qt, results.len(), top);
+        }
+    }
+
+    /// Stamp what a reader must see at the moment of use: unresolved
+    /// conflicts (Task 25) and trust signals — aged-unconfirmed, superseded
+    /// (Task 41) — so a contradicted or stale fact arrives visibly hedged
+    /// rather than asserted as current. Runs after reinforcement, so the
+    /// "rarely confirmed" test counts this read.
+    pub(super) fn stamp_recall_results(&self, results: &mut [RecallResult]) -> Result<()> {
+        self.stamp_open_conflicts(results)?;
+        self.stamp_trust_metadata(results)
     }
 
     /// Task 41 — annotate recall hits with trust signals so staleness is
@@ -3967,7 +4023,41 @@ impl YantrikDB {
             include_superseded, // #109: parity with recall — history view keeps the envelope
             None, // event_after (#149) — no valid-time bound
             None, // event_before (#149)
+            true, // stamp
         )?;
+        self.build_recall_response(
+            results,
+            retrieval_limits,
+            query_embedding,
+            top_k,
+            memory_type,
+            include_consolidated,
+            expand_entities,
+            query_text,
+            namespace,
+            domain,
+            source,
+        )
+    }
+
+    /// The confidence/hints/coverage envelope around a finished result
+    /// list. Shared by [`Self::recall_with_response`] and the reranked
+    /// variant, so the two can never drift apart.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_recall_response(
+        &self,
+        results: Vec<RecallResult>,
+        retrieval_limits: crate::types::RetrievalLimits,
+        query_embedding: &[f32],
+        top_k: usize,
+        memory_type: Option<&str>,
+        include_consolidated: bool,
+        expand_entities: bool,
+        query_text: Option<&str>,
+        namespace: Option<&str>,
+        domain: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<RecallResponse> {
         // Determine which retrieval sources were used
         let mut sources_used = vec!["hnsw".to_string()];
         if query_text.is_some() && !self.is_encrypted() {
@@ -4159,6 +4249,7 @@ impl YantrikDB {
             hints,
             coverage,
             retrieval_limits,
+            rerank: None,
         })
     }
 
