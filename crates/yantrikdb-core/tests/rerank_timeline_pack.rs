@@ -108,9 +108,9 @@ fn manifest() -> PackManifest {
     }
 }
 
-/// Scores by a marker in the text: `HOST-A` best, then `PACK`, then
-/// `HOST-B`, then `HOST-C`. The pack row's score is high enough that it
-/// keeps second place after its trust-tier multiplier.
+/// Scores by a marker in the text: `HOST-A` and `PACK` equally high, then
+/// `HOST-B`, then `HOST-C`. The pack row's trust-tier multiplier puts it
+/// just below `HOST-A`, and still far above `HOST-B`: second place.
 struct ByMarker;
 
 impl Reranker for ByMarker {
@@ -122,9 +122,7 @@ impl Reranker for ByMarker {
         Ok(docs
             .iter()
             .map(|d| {
-                if d.contains("HOST-A") {
-                    9.0
-                } else if d.contains("PACK") {
+                if d.contains("HOST-A") || d.contains("PACK") {
                     9.0
                 } else if d.contains("HOST-B") {
                     -3.0
