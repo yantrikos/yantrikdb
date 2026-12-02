@@ -34,6 +34,30 @@ this file up to date; contributors are welcome to add an entry under
       on an independent holdout set.
     - Exact-wording self-retrieval: MRR@10 0.958 → 0.998.
     - Cost: about 1.7 s per recall on a desktop CPU.
+- **Timeline rule in the rerank stage.** When a reranked query asks for the
+  current state, the first five results are put newest first.
+  - The trigger is one of a fixed list of English words and phrases, matched
+    as whole words: "current", "currently", "latest", "newest", "now", "right
+    now", "these days", "at the moment", "today", "still", "anymore", "this
+    week", "presently".
+  - It only reorders the returned results: the same records come back, with
+    the same side effects.
+  - Pack rows keep their positions, so a pack row never passes one of your
+    own rows.
+  - It runs only when the reranker decided the order and `order` is
+    relevance, so plain recall and fallbacks are unchanged.
+  - The rerank report has a `timeline` field (`{trigger, window, moved}`, or
+    `None` when the rule did not fire), and each moved result says why in
+    `why_retrieved`.
+  - On by default with rerank. Turn it off with `YANTRIKDB_RERANK_TIMELINE=off`.
+  - Measured on a blind 160-question holdout over a 10.7k-record production
+    store. The trigger fired on 17 questions. Against the same reranker
+    without the rule:
+    - ms-marco-MiniLM-L6 (int8, pool 100): 4 wins, 0 losses.
+    - The same model at 512 tokens: 3 wins, 0 losses.
+    - ColBERT GTE: 3 wins, 0 losses.
+  - Applied to every question instead of only triggered ones, it lost 13.
+    On plain recall it changed nothing.
 
 ### Changed
 

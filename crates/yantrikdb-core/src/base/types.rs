@@ -128,6 +128,25 @@ pub struct RerankReport {
     pub fallback: Option<String>,
     /// One entry per returned result, in result order.
     pub hits: Vec<RerankHit>,
+    /// The timeline rule, when it fired: the query asked for the current
+    /// state, so the head of the result was put newest first. `None` when
+    /// it did not fire (no trigger word, a non-relevance `order`, a
+    /// fallback, or `YANTRIKDB_RERANK_TIMELINE=off`).
+    #[serde(default)]
+    pub timeline: Option<TimelineReport>,
+}
+
+/// What the rerank stage's timeline rule did on one recall.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TimelineReport {
+    /// The trigger word or phrase found in the query, lowercased.
+    pub trigger: String,
+    /// How many leading results the rule ordered: `min(5, results)`.
+    pub window: usize,
+    /// How many of those changed position. `0` means the rule fired and the
+    /// head was already newest first.
+    pub moved: usize,
 }
 
 /// A memory record returned by get() and recall().

@@ -841,3 +841,273 @@ fn the_envelope_does_not_read_the_reranked_order() {
     // And the order really was changed, or this test proves nothing.
     assert!(r.results[0].scores.similarity < max_sim);
 }
+
+// ── The timeline rule ───────────────────────────────────────────────────
+
+const NOW_QUERY: &str = "which record is the answer now";
+
+/// Eight records, engine order roughly 1..=8 by cosine, written oldest
+/// first by that order: record `i` is `9 - i` days old, so the reranker's
+/// head (under `Identity`) is oldest first and the rule has work to do.
+fn dated_seed() -> (YantrikDB, Vec<String>) {
+    let db = YantrikDB::new(":memory:", DIM).unwrap();
+    let now = crate::time::now_secs();
+    let rids = (1..=8)
+        .map(|i| {
+            let mut row = Row::new(format!("record {i} filler text"), emb(i));
+            row.created_at = Some(now - (9 - i) as f64 * 86_400.0);
+            write(&db, &row)
+        })
+        .collect();
+    (db, rids)
+}
+
+fn reranked_q(
+    db: &YantrikDB,
+    top_k: usize,
+    skip_reinforce: bool,
+    query: &str,
+    order: Option<&'static str>,
+    reranker: &dyn Reranker,
+) -> crate::error::Result<(Vec<RecallResult>, crate::types::RerankReport)> {
+    db.recall_reranked(
+        &basis(0),
+        top_k,
+        None,
+        None,
+        false,
+        false,
+        query,
+        skip_reinforce,
+        None,
+        None,
+        None,
+        None,
+        order,
+        false,
+        None,
+        None,
+        Some(reranker),
+    )
+}
+
+/// Runs `f` with the timeline rule off in this thread (the test stand-in
+/// for `YANTRIKDB_RERANK_TIMELINE=off`).
+fn timeline_off<T>(f: impl FnOnce() -> T) -> T {
+    use crate::engine::rerank::TIMELINE_OFF_IN_THIS_THREAD as OFF;
+    OFF.with(|c| c.set(true));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    OFF.with(|c| c.set(false));
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+fn timeline_stamped(results: &[RecallResult]) -> usize {
+    results
+        .iter()
+        .filter(|r| r.why_retrieved.iter().any(|w| w.starts_with("timeline:")))
+        .count()
+}
+
+#[test]
+fn the_timeline_permutes_the_head_and_nothing_else() {
+    let (db, _) = dated_seed();
+    for top_k in 0..=8 {
+        let (on, report) = reranked_q(&db, top_k, true, NOW_QUERY, None, &Identity).unwrap();
+        let (off, off_report) =
+            timeline_off(|| reranked_q(&db, top_k, true, NOW_QUERY, None, &Identity)).unwrap();
+        assert!(off_report.timeline.is_none(), "top_k {top_k}");
+        // Same set.
+        let (mut a, mut b) = (rids(&on), rids(&off));
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "top_k {top_k}: the rule changed membership");
+        if top_k == 0 {
+            assert!(on.is_empty());
+            assert!(report.timeline.is_none(), "nothing was reranked");
+            continue;
+        }
+        let w = on.len().min(crate::engine::rerank::TIMELINE_WINDOW);
+        let t = report
+            .timeline
+            .clone()
+            .expect("a trigger query fires the rule");
+        assert_eq!((t.trigger.as_str(), t.window), ("now", w), "top_k {top_k}");
+        // The head is the reranker's head, newest first; the tail is untouched.
+        let mut head = off[..w].to_vec();
+        head.sort_by(|x, y| y.created_at.total_cmp(&x.created_at));
+        assert_eq!(rids(&on[..w]), rids(&head), "top_k {top_k}");
+        assert_eq!(rids(&on[w..]), rids(&off[w..]), "top_k {top_k}");
+        let changed = (0..w).filter(|&i| on[i].rid != off[i].rid).count();
+        assert_eq!(t.moved, changed, "top_k {top_k}");
+        assert_eq!(timeline_stamped(&on), changed, "top_k {top_k}");
+        // The report follows the final order.
+        assert_eq!(
+            rids(&on),
+            report
+                .hits
+                .iter()
+                .map(|h| h.rid.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+    // The seed really is out of date order, or this test proves nothing.
+    let (on, report) = reranked_q(&db, 5, true, NOW_QUERY, None, &Identity).unwrap();
+    assert!(report.timeline.unwrap().moved >= 2);
+    assert!(on.windows(2).all(|p| p[0].created_at >= p[1].created_at));
+}
+
+#[test]
+fn the_timeline_moves_no_side_effect() {
+    let by_text = |db: &YantrikDB, ids: &[String]| -> Vec<(String, u32)> {
+        let mut v: Vec<(String, u32)> = ids
+            .iter()
+            .map(|r| {
+                let m = db.get(r).unwrap().unwrap();
+                (m.text, m.access_count)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let (on_db, on_ids) = dated_seed();
+    let (off_db, off_ids) = dated_seed();
+    let (on, report) = reranked_q(&on_db, 4, false, NOW_QUERY, None, &Identity).unwrap();
+    assert!(
+        report.timeline.unwrap().moved > 0,
+        "the rule must have moved rows"
+    );
+    let (off, _) =
+        timeline_off(|| reranked_q(&off_db, 4, false, NOW_QUERY, None, &Identity)).unwrap();
+    assert_eq!(on.len(), off.len());
+    assert_eq!(by_text(&on_db, &on_ids), by_text(&off_db, &off_ids));
+    assert_eq!(impressions(&on_db), impressions(&off_db));
+    assert_eq!(impressions(&on_db), 4);
+}
+
+#[test]
+fn a_query_without_a_trigger_is_exactly_the_reranker_order() {
+    let (db, _) = dated_seed();
+    let (results, report) = reranked_q(&db, 6, true, QUERY, None, &Identity).unwrap();
+    assert!(report.timeline.is_none());
+    assert_eq!(timeline_stamped(&results), 0);
+    let ranks: Vec<usize> = report.hits.iter().map(|h| h.pre_rerank_rank).collect();
+    let mut sorted = ranks.clone();
+    sorted.sort();
+    assert_eq!(ranks, sorted, "Identity keeps the engine order");
+    let (off, _) = timeline_off(|| reranked_q(&db, 6, true, QUERY, None, &Identity)).unwrap();
+    assert_eq!(rids(&results), rids(&off));
+}
+
+#[test]
+fn the_off_switch_restores_the_reranker_order() {
+    let (db, _) = dated_seed();
+    let (off, report) =
+        timeline_off(|| reranked_q(&db, 6, true, NOW_QUERY, None, &Identity)).unwrap();
+    assert!(report.timeline.is_none());
+    assert_eq!(timeline_stamped(&off), 0);
+    let ranks: Vec<usize> = report.hits.iter().map(|h| h.pre_rerank_rank).collect();
+    let mut sorted = ranks.clone();
+    sorted.sort();
+    assert_eq!(
+        ranks, sorted,
+        "off: the reranker's order, as before the rule"
+    );
+    // And on, the same call does reorder.
+    let (on, _) = reranked_q(&db, 6, true, NOW_QUERY, None, &Identity).unwrap();
+    assert_ne!(rids(&on), rids(&off));
+}
+
+#[test]
+fn a_fallback_never_runs_the_timeline() {
+    let (db, _) = dated_seed();
+    let plain_now = |k: usize| {
+        db.recall(
+            &basis(0),
+            k,
+            None,
+            None,
+            false,
+            false,
+            Some(NOW_QUERY),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    for broken in [
+        Broken::Error,
+        Broken::WrongLength,
+        Broken::NonFinite,
+        Broken::Panic,
+    ] {
+        let (results, report) = reranked_q(&db, 5, true, NOW_QUERY, None, &broken).unwrap();
+        assert!(report.fallback.is_some());
+        assert!(report.timeline.is_none());
+        assert_eq!(timeline_stamped(&results), 0);
+        assert_eq!(rids(&results), rids(&plain_now(5)));
+    }
+}
+
+#[test]
+fn a_presentation_order_skips_the_timeline() {
+    let (db, _) = dated_seed();
+    for order in ["certainty", "recency", "first_mention", "chronological"] {
+        let (on, report) = reranked_q(&db, 5, true, NOW_QUERY, Some(order), &Identity).unwrap();
+        assert!(report.timeline.is_none(), "{order}");
+        assert_eq!(timeline_stamped(&on), 0, "{order}");
+        let (off, _) =
+            timeline_off(|| reranked_q(&db, 5, true, NOW_QUERY, Some(order), &Identity)).unwrap();
+        assert_eq!(rids(&on), rids(&off), "{order}");
+    }
+}
+
+#[test]
+fn the_response_entry_point_runs_and_explains_the_timeline() {
+    let (db, _) = dated_seed();
+    let call = || {
+        db.recall_with_response_reranked(
+            &basis(0),
+            5,
+            None,
+            None,
+            false,
+            false,
+            NOW_QUERY,
+            true,
+            None,
+            None,
+            None,
+            false,
+            Some(&Identity),
+        )
+        .unwrap()
+    };
+    let r = call();
+    let t = r.rerank.clone().unwrap().timeline.expect("fired");
+    assert!(t.moved >= 2);
+    assert!(r
+        .results
+        .windows(2)
+        .all(|p| p[0].created_at >= p[1].created_at));
+    assert!(
+        r.certainty_reasons
+            .iter()
+            .any(|c| c.contains("newest first because the query asks for the current state")),
+        "{:?}",
+        r.certainty_reasons
+    );
+    // Off, the reason is the plain one.
+    let off = timeline_off(call);
+    assert!(off.rerank.unwrap().timeline.is_none());
+    assert!(off
+        .certainty_reasons
+        .iter()
+        .any(|c| c.contains("results are in the reranker's order;")));
+}

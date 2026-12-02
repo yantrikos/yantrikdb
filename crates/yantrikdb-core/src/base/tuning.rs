@@ -102,6 +102,14 @@ pub struct Tuning {
     /// (`YANTRIKDB_RERANK_DOC_CHARS`, default 2000, about 512 tokens; clamped
     /// to 200..=20000). The model truncates again at its own window.
     pub rerank_doc_chars: usize,
+    /// The rerank stage's timeline rule (`YANTRIKDB_RERANK_TIMELINE`, default
+    /// on; `off`, `0`, `false` or `no` turns it off). When a reranked query
+    /// asks for the current state ("now", "latest", "currently", ...), the
+    /// first five results are put newest first. Measured 2026-12-02 on a
+    /// blind 160-question holdout over a 10.7k-record production clone: on
+    /// top of the cross-encoder it fixed 4 questions and broke none (17
+    /// fired); on plain recall it changes nothing. See `engine::rerank`.
+    pub rerank_timeline: bool,
 
     /// Override for the lexical lane's ADDITIVE boost, or negative to defer to
     /// the learned weight (the default).
@@ -202,6 +210,7 @@ impl Default for Tuning {
             mmr_lambda: 0.9,
             rerank_pool: 50,
             rerank_doc_chars: 2000,
+            rerank_timeline: true,
             keyword_boost_override: -1.0,
             quota_vector: 1.0,
             quota_lexical: 1.0,
@@ -210,6 +219,16 @@ impl Default for Tuning {
             quota_exploration: 1.0,
             novelty_weight: 0.0,
         }
+    }
+}
+
+/// An on/off switch: `off`, `0`, `false`, `no` (any case) is off; `on`,
+/// `1`, `true`, `yes` is on; anything else, or unset, is `fallback`.
+fn parse_switch(value: Option<&str>, fallback: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "false" | "no") => false,
+        Some("on" | "1" | "true" | "yes") => true,
+        _ => fallback,
     }
 }
 
@@ -245,6 +264,10 @@ impl Tuning {
                 as usize,
             rerank_doc_chars: env_f64("YANTRIKDB_RERANK_DOC_CHARS", d.rerank_doc_chars as f64)
                 .clamp(200.0, 20000.0) as usize,
+            rerank_timeline: parse_switch(
+                std::env::var("YANTRIKDB_RERANK_TIMELINE").ok().as_deref(),
+                d.rerank_timeline,
+            ),
             keyword_boost_override: env_f64("YANTRIKDB_KEYWORD_BOOST", d.keyword_boost_override),
             quota_vector: env_f64("YANTRIKDB_QUOTA_VECTOR", d.quota_vector).clamp(0.0, 1.0),
             quota_lexical: env_f64("YANTRIKDB_QUOTA_LEXICAL", d.quota_lexical).clamp(0.0, 1.0),
@@ -289,7 +312,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{})",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{})",
             self.policy_budget,
             f,
             i,
@@ -306,6 +329,7 @@ impl Tuning {
             self.novelty_weight,
             self.rerank_pool,
             self.rerank_doc_chars,
+            if self.rerank_timeline { "on" } else { "off" },
         )
     }
 }
@@ -460,7 +484,21 @@ mod tests {
         let s = Tuning::default().fingerprint();
         assert!(s.contains("budget=1.300"));
         assert!(s.contains("gate=(0.250,12.0)"));
-        assert!(s.contains("rerank=(pool50,chars2000)"));
+        assert!(s.contains("rerank=(pool50,chars2000,timelineon)"));
+    }
+
+    #[test]
+    fn the_timeline_switch_parses_both_ways_and_ignores_typos() {
+        for off in ["off", "OFF", " 0 ", "false", "No"] {
+            assert!(!parse_switch(Some(off), true), "{off:?} turns it off");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert!(parse_switch(Some(on), false), "{on:?} turns it on");
+        }
+        // A typo or an unset variable keeps the shipped default.
+        assert!(parse_switch(Some("of"), true));
+        assert!(parse_switch(None, true));
+        assert!(Tuning::default().rerank_timeline);
     }
 }
 
