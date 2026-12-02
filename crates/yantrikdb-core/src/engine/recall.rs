@@ -4270,6 +4270,8 @@ impl YantrikDB {
         // for a deterministic question.
         if let Some(qt) = query_text {
             let lq = qt.to_lowercase();
+            // Separate from the rerank stage's measured TIMELINE_TRIGGERS
+            // (engine/rerank.rs): this list only chooses a hint.
             let recency = [
                 "most recent",
                 "latest",

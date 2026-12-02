@@ -23,7 +23,8 @@
 //!    rows, so mounted packs keep ranking below the user's own records at
 //!    equal relevance. Rows past the scored window keep engine order after
 //!    it. A near-duplicate guard keeps copies from filling `top_k`.
-//! 3. The caller's presentation order (`order=`) applies to the final
+//! 3. The timeline rule (below) may re-sort the head of the final `top_k`.
+//!    Then the caller's presentation order (`order=`) applies to the final
 //!    `top_k`; the read's side effects (impressions, reinforcement, demand)
 //!    commit on exactly the records returned, never the pool; then conflict
 //!    and trust stamps are applied, as plain recall does, after
@@ -36,6 +37,39 @@
 //! reserve, lane quotas, the graph cap, MMR — depend on `top_k`), and the
 //! fallback is reported in the [`RerankReport`] and on each result's
 //! `why_retrieved`.
+//!
+//! # The timeline rule
+//!
+//! A query that asks for the current state ("what is X now", "the latest
+//! Y", "do we still Z") wants the newest of the relevant records, but a
+//! reranker scores relevance only, so an older revision of a value that
+//! changed often can outrank the current one. When the query contains one
+//! of [`TIMELINE_TRIGGERS`] (English, whole words, any case), the first
+//! `min(`[`TIMELINE_WINDOW`]`, results)` results are re-sorted newest first
+//! by `created_at`:
+//!
+//! - It permutes the returned rows only. The set returned, and with it every
+//!   side effect, is what it would be without the rule.
+//! - Only reranker-scored host rows move. Pack rows keep their slots (a
+//!   pack's `created_at` is not on the user's timeline, and sorting it in
+//!   could lift a pack row above a host row), and so do rows past the
+//!   scored window.
+//! - Ties keep the reranker's order; a row with a non-finite `created_at`
+//!   never leads.
+//! - It runs only when the reranker's scores decided the order and `order`
+//!   is relevance: never on a fallback, never on plain recall.
+//! - `YANTRIKDB_RERANK_TIMELINE=off` turns it off.
+//!
+//! Measured 2026-12-02 on a blind 160-question holdout (gold labeled by SQL
+//! only) over a 10.7k-record production clone. The trigger fired on 17
+//! questions. Against the same reranker without the rule it fixed 4 and
+//! broke none with ms-marco-MiniLM-L6 (int8, pool 100), 3 and none at 512
+//! tokens, and 3 and none with ColBERT GTE. Applied to every question
+//! instead, it broke 13 (rules questions most), which is why it needs the
+//! trigger. On plain recall it changed nothing: there the current record
+//! was either already first or not returned at all. The word list is the
+//! measured one; a word added to it is an unmeasured rule. `generate_hints`
+//! in `recall.rs` keeps its own, separate recency list for its hint.
 //!
 //! # Consistency
 //!
@@ -70,6 +104,113 @@ pub const RERANK_MAX_SCORED: usize = 200;
 /// Records at least this cosine-similar to one already selected are
 /// skipped: the same guard MMR applies to near-exact duplicates.
 const NEAR_DUPLICATE_COSINE: f64 = 0.98;
+
+/// Words and phrases that make a query ask for the current state (see the
+/// module docs). Matched case-insensitively as whole words; a phrase's
+/// words are separated by one space. Measured as a set: do not add to it
+/// without re-measuring.
+pub const TIMELINE_TRIGGERS: [&str; 13] = [
+    "current",
+    "currently",
+    "latest",
+    "newest",
+    "now",
+    "right now",
+    "these days",
+    "at the moment",
+    "today",
+    "still",
+    "anymore",
+    "this week",
+    "presently",
+];
+
+/// The most leading results the timeline rule re-sorts.
+pub const TIMELINE_WINDOW: usize = 5;
+
+/// The trigger the timeline rule fires on: the leftmost of
+/// [`TIMELINE_TRIGGERS`] in `query` as whole words (no letter, digit or
+/// `_` on either side), lowercased. `None` when there is none.
+fn timeline_trigger(query: &str) -> Option<&'static str> {
+    let q = query.to_lowercase();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut best: Option<(usize, &'static str)> = None;
+    for &trigger in &TIMELINE_TRIGGERS {
+        let mut from = 0;
+        while let Some(offset) = q[from..].find(trigger) {
+            let start = from + offset;
+            let end = start + trigger.len();
+            let clear_before = q[..start].chars().next_back().is_none_or(|c| !is_word(c));
+            let clear_after = q[end..].chars().next().is_none_or(|c| !is_word(c));
+            if clear_before && clear_after {
+                if best.is_none_or(|(s, _)| start < s) {
+                    best = Some((start, trigger));
+                }
+                break;
+            }
+            // Triggers are ASCII, so one byte on is a char boundary.
+            from = start + 1;
+        }
+    }
+    best.map(|(_, trigger)| trigger)
+}
+
+/// Whether the timeline rule may run: the tuning switch, which a test can
+/// turn off for its own thread.
+fn timeline_enabled(tuning: &crate::base::tuning::Tuning) -> bool {
+    #[cfg(test)]
+    if TIMELINE_OFF_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return false;
+    }
+    tuning.rerank_timeline
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_RERANK_TIMELINE=off`: the tuning is
+    /// read once per process, so a test turns the rule off here instead.
+    pub(crate) static TIMELINE_OFF_IN_THIS_THREAD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The timeline rule's re-sort (module docs). Among the first `window`
+/// rows, those with `movable[i]` (reranker-scored host rows) are put newest
+/// first in the slots they already hold; every other row keeps its slot.
+/// Stable, so ties keep the reranker's order; a non-finite `created_at`
+/// sorts last. Rows that changed slot get a `why_retrieved` line. Returns
+/// how many did.
+fn apply_timeline(
+    results: &mut [RecallResult],
+    movable: &[bool],
+    window: usize,
+    trigger: &str,
+) -> usize {
+    let window = window.min(results.len()).min(movable.len());
+    let slots: Vec<usize> = (0..window).filter(|&i| movable[i]).collect();
+    let when = |row: &RecallResult| {
+        if row.created_at.is_finite() {
+            row.created_at
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let mut order = slots.clone();
+    order.sort_by(|&a, &b| when(&results[b]).total_cmp(&when(&results[a])));
+    let rows: Vec<RecallResult> = order.iter().map(|&i| results[i].clone()).collect();
+    let mut moved = 0;
+    for ((&slot, &from), mut row) in slots.iter().zip(&order).zip(rows) {
+        if slot != from {
+            moved += 1;
+            row.why_retrieved.push(format!(
+                "timeline: the query asks for the current state (\"{trigger}\"), so the top \
+                 {window} are newest first (reranked position {})",
+                from + 1
+            ));
+        }
+        results[slot] = row;
+    }
+    moved
+}
 
 /// The pack trust-tier multiplier for a row; 1.0 for the host's own rows.
 /// An unknown tier word gets the lowest tier, never a free pass.
@@ -267,14 +408,22 @@ impl YantrikDB {
             source,
         )?;
         response.results = results;
-        response.certainty_reasons.push(match &report.fallback {
-            None => format!(
+        let timeline = report.timeline.as_ref().filter(|t| t.moved > 0);
+        let reason = match (&report.fallback, timeline) {
+            (None, Some(t)) => format!(
+                "Reranked by {}: results are in the reranker's order, then the top {} \
+                 newest first because the query asks for the current state (\"{}\"); \
+                 confidence and coverage come from the engine's scores for the same results",
+                report.model, t.window, t.trigger
+            ),
+            (None, None) => format!(
                 "Reranked by {}: results are in the reranker's order; confidence and \
                  coverage come from the engine's scores for the same results",
                 report.model
             ),
-            Some(reason) => format!("Rerank fell back to plain recall: {reason}"),
-        });
+            (Some(reason), _) => format!("Rerank fell back to plain recall: {reason}"),
+        };
+        response.certainty_reasons.push(reason);
         response.rerank = Some(report);
         Ok(response)
     }
@@ -446,6 +595,23 @@ impl YantrikDB {
             results.push(row);
         }
 
+        // The timeline rule, on the final top_k only (module docs).
+        if report.applied && recall_order == RecallOrder::Relevance && timeline_enabled(tuning) {
+            if let Some(trigger) = timeline_trigger(query_text) {
+                let movable: Vec<bool> = results
+                    .iter()
+                    .map(|r| r.pack.is_none() && placed[r.rid.as_str()].0.is_some())
+                    .collect();
+                let window = results.len().min(TIMELINE_WINDOW);
+                let moved = apply_timeline(&mut results, &movable, window, trigger);
+                report.timeline = Some(TimelineReport {
+                    trigger: trigger.to_string(),
+                    window,
+                    moved,
+                });
+            }
+        }
+
         // The caller's presentation order, on the final top_k only.
         apply_presentation_order(&mut results, recall_order);
         if recall_order == RecallOrder::FirstMention {
@@ -590,6 +756,129 @@ mod tests {
     fn ranking_follows_the_scores_and_keeps_ties_stable() {
         let rows: Vec<RecallResult> = (0..4).map(|i| row(&i.to_string(), None)).collect();
         assert_eq!(rank_scored(&[0.0, 3.0, -1.0, 3.0], &rows), vec![1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn the_trigger_matches_whole_words_only() {
+        let fires = [
+            ("What is the current pool size?", "current"),
+            ("Currently?", "currently"),
+            ("which model do we use right now", "right now"),
+            ("what's NOW the default", "now"),
+            ("Is the gate still on", "still"),
+            ("latest release", "latest"),
+            ("the newest store", "newest"),
+            ("what runs these days", "these days"),
+            ("who owns it at the moment", "at the moment"),
+            ("do we ship today", "today"),
+            ("not used anymore?", "anymore"),
+            ("what changed this week", "this week"),
+            ("which branch is presently live", "presently"),
+            ("now: what changed", "now"),
+            ("deployed (now)", "now"),
+            (
+                "the_latest is not a word break, but this is: latest",
+                "latest",
+            ),
+        ];
+        for (query, trigger) in fires {
+            assert_eq!(timeline_trigger(query), Some(trigger), "{query:?}");
+        }
+        let silent = [
+            "nowhere to be found",
+            "it began to snow",
+            "currency of the claim",
+            "knowledge cutoff",
+            "the stillwater project",
+            "currents in the lake",
+            "these  days with two spaces",
+            "how did we decide on the embedder",
+            "",
+        ];
+        for query in silent {
+            assert_eq!(timeline_trigger(query), None, "{query:?}");
+        }
+        // The leftmost trigger is the one reported.
+        assert_eq!(timeline_trigger("still the latest"), Some("still"));
+        assert_eq!(timeline_trigger("latest, still"), Some("latest"));
+        // Non-ASCII around a trigger: letters block it, punctuation does not.
+        assert_eq!(timeline_trigger("énow"), None);
+        assert_eq!(timeline_trigger("«now»"), Some("now"));
+    }
+
+    fn dated(rid: &str, created_at: f64, pack: Option<&str>) -> RecallResult {
+        let mut r = row(rid, pack);
+        r.created_at = created_at;
+        r
+    }
+
+    fn order_of(results: &[RecallResult]) -> Vec<&str> {
+        results.iter().map(|r| r.rid.as_str()).collect()
+    }
+
+    #[test]
+    fn the_timeline_sorts_the_window_newest_first_and_nothing_else() {
+        let mut rs = vec![
+            dated("a", 10.0, None),
+            dated("b", 30.0, None),
+            dated("c", 20.0, None),
+            dated("d", 50.0, None),
+            dated("e", 40.0, None),
+            dated("f", 99.0, None),
+        ];
+        let moved = apply_timeline(&mut rs, &[true; 6], 5, "now");
+        assert_eq!(
+            order_of(&rs),
+            ["d", "e", "b", "c", "a", "f"],
+            "f is past the window"
+        );
+        assert_eq!(moved, 5);
+        assert!(rs[0].why_retrieved[0].contains("reranked position 4"));
+        assert!(rs[5].why_retrieved.is_empty());
+    }
+
+    #[test]
+    fn pack_rows_and_unscored_rows_hold_their_slots() {
+        // A future-dated pack row never passes a host row, at any tier.
+        for tier in ["signed", "unsigned", "unverified", "made-up"] {
+            let mut rs = vec![
+                dated("old", 1.0, None),
+                dated("pack", 1e12, Some(tier)),
+                dated("new", 9.0, None),
+            ];
+            apply_timeline(&mut rs, &[true, false, true], 5, "now");
+            assert_eq!(order_of(&rs), ["new", "pack", "old"], "{tier}");
+        }
+        // A row past the scored window keeps its slot too.
+        let mut rs = vec![dated("a", 1.0, None), dated("unscored", 99.0, None)];
+        assert_eq!(apply_timeline(&mut rs, &[true, false], 5, "now"), 0);
+        assert_eq!(order_of(&rs), ["a", "unscored"]);
+    }
+
+    #[test]
+    fn ties_keep_reranker_order_and_bad_dates_never_lead() {
+        let mut rs = vec![
+            dated("nan", f64::NAN, None),
+            dated("t1", 5.0, None),
+            dated("inf", f64::INFINITY, None),
+            dated("t2", 5.0, None),
+        ];
+        let moved = apply_timeline(&mut rs, &[true; 4], 5, "now");
+        assert_eq!(order_of(&rs), ["t1", "t2", "nan", "inf"]);
+        assert_eq!(moved, 4);
+        // Already newest first: the rule fires and moves nothing.
+        let mut rs = vec![dated("a", 3.0, None), dated("b", 2.0, None)];
+        assert_eq!(apply_timeline(&mut rs, &[true; 2], 5, "now"), 0);
+        assert!(rs.iter().all(|r| r.why_retrieved.is_empty()));
+    }
+
+    #[test]
+    fn the_window_is_bounded_by_the_result() {
+        let mut rs = vec![dated("a", 1.0, None), dated("b", 2.0, None)];
+        assert_eq!(apply_timeline(&mut rs, &[true; 2], 5, "now"), 2);
+        assert_eq!(order_of(&rs), ["b", "a"]);
+        let mut empty: Vec<RecallResult> = Vec::new();
+        assert_eq!(apply_timeline(&mut empty, &[], 5, "now"), 0);
     }
 
     #[test]

@@ -209,8 +209,9 @@ pub fn recall_response_to_dict(
 }
 
 /// The rerank stage's report as a dict: `applied`, `model`,
-/// `model_fingerprint`, `pool`, `scored`, `ms`, `pool_ms`, `fallback`, and `hits` (one `{rid, rerank_score,
-/// pre_rerank_rank}` per returned result, in result order).
+/// `model_fingerprint`, `pool`, `scored`, `ms`, `pool_ms`, `fallback`, `hits` (one `{rid, rerank_score,
+/// pre_rerank_rank}` per returned result, in result order), and `timeline` (`None`, or
+/// `{trigger, window, moved}` when the timeline rule fired).
 pub fn rerank_report_to_dict(
     py: Python<'_>,
     report: &yantrikdb_core::types::RerankReport,
@@ -233,6 +234,16 @@ pub fn rerank_report_to_dict(
         hits.append(hd)?;
     }
     dict.set_item("hits", hits)?;
+    match &report.timeline {
+        Some(t) => {
+            let td = PyDict::new(py);
+            td.set_item("trigger", &t.trigger)?;
+            td.set_item("window", t.window)?;
+            td.set_item("moved", t.moved)?;
+            dict.set_item("timeline", td)?;
+        }
+        None => dict.set_item("timeline", py.None())?,
+    }
     Ok(dict.into())
 }
 
