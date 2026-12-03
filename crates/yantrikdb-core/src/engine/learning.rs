@@ -85,6 +85,11 @@ const ROLLBACK_MARGIN: f64 = 0.02;
 #[derive(Debug, Clone)]
 struct LabeledImpression {
     episode_id: String,
+    /// The record this label is about. Two labels for the same record must
+    /// never be paired against each other: their frozen features are
+    /// identical, so the pair carries no contrast and its loss is a constant
+    /// `ln 2` with zero gradient.
+    rid: String,
     first_seen: f64, // episode's earliest impression created_at
     f_similarity: f64,
     f_decay: f64,
@@ -114,6 +119,32 @@ struct Episode {
     has_explicit: bool,
     first_seen: f64,
     newest_label: f64,
+}
+
+/// Everything the ledger says about preference evidence in one pass: the
+/// preference-bearing episodes, plus the record-level disagreements it saw.
+/// A disagreement is reported, never silently collapsed — both labels stay
+/// in storage.
+#[derive(Debug, Clone, Default)]
+struct LoadedEvidence {
+    episodes: Vec<Episode>,
+    conflicting_labels: usize,
+}
+
+/// The distinct records that actually appear in `episodes`' pairs. This is
+/// the only defensible population for the rid-diversity gate: a rid with a
+/// label but no usable pair (single polarity, or only ever paired with
+/// itself) cannot contribute a gradient, so counting it would let a store
+/// of two real records pass a diversity bar of eight.
+fn pair_rids<'a>(episodes: &[&'a Episode]) -> std::collections::HashSet<&'a str> {
+    let mut rids = std::collections::HashSet::new();
+    for ep in episodes {
+        for pair in &ep.pairs {
+            rids.insert(ep.rows[pair.pos].rid.as_str());
+            rids.insert(ep.rows[pair.neg].rid.as_str());
+        }
+    }
+    rids
 }
 
 /// Typed outcome of one learning-loop invocation. Persisted (JSON) to
@@ -149,6 +180,13 @@ pub struct LearningReport {
     /// (nuron's review — lets the 7-day value be tuned from data
     /// instead of argued).
     pub expired_unlabeled_impressions: i64,
+    /// The number of `(episode_id, rid)` pairs carrying BOTH polarities —
+    /// two sources disagreeing about the same record in the same recall.
+    /// Both labels are kept in storage: the disagreement is signal, not a
+    /// duplicate to dedup away. Counted over every loaded label, including
+    /// episodes dropped for having no real (non-self) pair.
+    #[serde(default)]
+    pub conflicting_labels: usize,
 }
 
 /// Score an impression's frozen features under candidate weights,
@@ -383,7 +421,9 @@ impl YantrikDB {
             return Ok(rollback);
         }
 
-        let episodes = self.load_preference_episodes()?;
+        let evidence = self.load_preference_episodes()?;
+        let episodes = evidence.episodes;
+        report.conflicting_labels = evidence.conflicting_labels;
         for ep in &episodes {
             for row in &ep.rows {
                 *report.label_counts.entry(row.source.clone()).or_insert(0) += 1;
@@ -412,29 +452,6 @@ impl YantrikDB {
             );
             return Ok(report);
         }
-        let distinct_rids: std::collections::HashSet<&str> = episodes
-            .iter()
-            .flat_map(|e| e.rows.iter().map(|r| r.episode_id.as_str()))
-            .collect();
-        // (episode_id above is a typo guard: rid diversity below)
-        drop(distinct_rids);
-        let rid_diversity: std::collections::HashSet<String> = {
-            let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT DISTINCT rid FROM ranking_labels")?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            rows
-        };
-        if rid_diversity.len() < MIN_RID_DIVERSITY {
-            report.outcome = "insufficient_evidence".into();
-            report.detail = format!(
-                "rid diversity {} < {MIN_RID_DIVERSITY}",
-                rid_diversity.len()
-            );
-            return Ok(report);
-        }
-
         // Fresh-evidence watermark: require genuinely new episodes since
         // the last fit ATTEMPT (accepted or rejected) — the same
         // cumulative evidence must not drive repeated fitting.
@@ -474,6 +491,21 @@ impl YantrikDB {
             return Ok(report);
         }
         let (train, validation) = ordered.split_at(ordered.len() - val_count);
+
+        // Rid diversity is measured on the evidence a fit will actually
+        // train on, after the split: an episode-derived count taken before
+        // the cut would include rids that only appear in validation, and a
+        // store-wide `SELECT DISTINCT rid` count would include records
+        // that never form a pair (one polarity, or self-pairs only).
+        let train_rids = pair_rids(train);
+        if train_rids.len() < MIN_RID_DIVERSITY {
+            report.outcome = "insufficient_evidence".into();
+            report.detail = format!(
+                "rid diversity {} < {MIN_RID_DIVERSITY} (training pairs)",
+                train_rids.len()
+            );
+            return Ok(report);
+        }
 
         // Fit on train; clamp to the drift bound BEFORE evaluation.
         let max_delta = if has_explicit {
@@ -583,7 +615,7 @@ impl YantrikDB {
             None => LearnedWeights::default(),
         };
 
-        let episodes = self.load_preference_episodes()?;
+        let episodes = self.load_preference_episodes()?.episodes;
         let post_swap: Vec<&Episode> = episodes
             .iter()
             .filter(|e| e.newest_label > fitted_at)
@@ -628,8 +660,9 @@ impl YantrikDB {
     /// Load preference-bearing episodes: labeled impressions joined to
     /// their frozen serve-time features, grouped by episode, with pairs
     /// formed only between positive and negative labels of the SAME
-    /// episode and pair mass normalized per episode.
-    fn load_preference_episodes(&self) -> Result<Vec<Episode>> {
+    /// episode — and never between two labels of the same record.
+    /// Pair mass is normalized per episode.
+    fn load_preference_episodes(&self) -> Result<LoadedEvidence> {
         let conn = self.conn();
         // Impressions recorded before `ranking_feature_epoch` were frozen
         // under a DIFFERENT meaning of `f_decay` — "time since last read"
@@ -660,6 +693,7 @@ impl YantrikDB {
             .query_map(params![epoch], |r| {
                 Ok(LabeledImpression {
                     episode_id: r.get(0)?,
+                    rid: r.get(1)?,
                     first_seen: r.get(8)?,
                     f_similarity: r.get(2)?,
                     f_decay: r.get(3)?,
@@ -686,26 +720,44 @@ impl YantrikDB {
         }
 
         let mut episodes = Vec::new();
+        let mut conflicting_labels = 0usize;
         // Deterministic episode order (BTreeMap semantics via sort).
         let mut keys: Vec<String> = by_episode.keys().cloned().collect();
         keys.sort();
         for key in keys {
             let rows = by_episode.remove(&key).expect("key from map");
+            // A record labelled both ways in the same recall is a real
+            // disagreement between sources. Report it; keep both labels.
+            let mut rid_polarity: HashMap<&str, (bool, bool)> = HashMap::new();
+            for row in &rows {
+                let seen = rid_polarity
+                    .entry(row.rid.as_str())
+                    .or_insert((false, false));
+                if row.polarity > 0 {
+                    seen.0 = true;
+                } else if row.polarity < 0 {
+                    seen.1 = true;
+                }
+            }
+            conflicting_labels += rid_polarity.values().filter(|(p, n)| *p && *n).count();
+
             let pos: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].polarity > 0).collect();
             let neg: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].polarity < 0).collect();
             if pos.is_empty() || neg.is_empty() {
                 continue; // not preference-bearing
             }
-            let has_explicit = rows.iter().any(|r| r.source == "explicit");
-            let episode_scale = if has_explicit {
-                1.0
-            } else {
-                IMPLICIT_EPISODE_WEIGHT
-            };
             let mut pairs = Vec::with_capacity(pos.len() * neg.len());
             let mut mass = 0.0;
             for &p in &pos {
                 for &n in &neg {
+                    // Two labels for the same record carry identical frozen
+                    // features: the pair has z == 0 under every weight
+                    // vector, a constant ln-2 loss and zero gradient. It
+                    // would also count as "no worse" in validation by
+                    // construction. Never form it.
+                    if rows[p].rid == rows[n].rid {
+                        continue;
+                    }
                     let w = rows[p].label_weight * rows[n].label_weight;
                     mass += w;
                     pairs.push(PreferencePair {
@@ -715,6 +767,19 @@ impl YantrikDB {
                     });
                 }
             }
+            if pairs.is_empty() {
+                // Opposite labels exist, but only about the same record(s):
+                // no contrast to learn from, so the episode is not
+                // preference-bearing and must not fund the episode gates
+                // or a validation slot.
+                continue;
+            }
+            let has_explicit = rows.iter().any(|r| r.source == "explicit");
+            let episode_scale = if has_explicit {
+                1.0
+            } else {
+                IMPLICIT_EPISODE_WEIGHT
+            };
             // Normalize per episode so long lists cannot dominate.
             if mass > 0.0 {
                 for p in &mut pairs {
@@ -734,7 +799,10 @@ impl YantrikDB {
                 newest_label,
             });
         }
-        Ok(episodes)
+        Ok(LoadedEvidence {
+            episodes,
+            conflicting_labels,
+        })
     }
 
     /// Persist a fit attempt to history WITHOUT touching the live row.
@@ -1052,6 +1120,198 @@ mod tests {
             "second tick on identical evidence must abstain: {second:?}"
         );
         assert_eq!(db.load_learned_weights().unwrap().generation, 1);
+    }
+
+    /// Insert one frozen impression row for `(episode, rid)`.
+    fn inject_impression(db: &YantrikDB, episode: &str, rid: &str, rank: i64, ts: f64) {
+        db.conn()
+            .execute(
+                "INSERT INTO recall_impressions \
+                 (episode_id, rid, rank, f_similarity, f_decay, f_recency, \
+                  f_importance, f_valence, keyword_boosted, score, \
+                  weight_generation, namespace, query_hash, created_at) \
+                 VALUES (?1, ?2, ?3, 0.5, 0.0, 0.0, 0.0, 0.0, 0, 0.5, 0, 'default', ?4, ?5)",
+                params![episode, rid, rank, format!("q-{episode}"), ts],
+            )
+            .unwrap();
+    }
+
+    /// Insert one label for `(episode, rid, source)`. The table is unique on
+    /// that triple, so one call per source and polarity.
+    fn inject_label(
+        db: &YantrikDB,
+        episode: &str,
+        rid: &str,
+        source: &str,
+        polarity: i32,
+        ts: f64,
+    ) {
+        db.conn()
+            .execute(
+                "INSERT INTO ranking_labels \
+                 (label_id, episode_id, rid, source, polarity, weight, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1.0, ?6)",
+                params![
+                    format!("{episode}|{rid}|{source}"),
+                    episode,
+                    rid,
+                    source,
+                    polarity,
+                    ts
+                ],
+            )
+            .unwrap();
+    }
+
+    /// One genuinely contrasting episode over two fixed records.
+    fn inject_two_rid_episode(db: &YantrikDB, n: usize) {
+        let ep = format!("pair-{n:04}");
+        let ts = 1_000_000.0 + n as f64;
+        inject_impression(db, &ep, "rid-a", 0, ts);
+        inject_impression(db, &ep, "rid-b", 1, ts);
+        inject_label(db, &ep, "rid-a", "explicit", 1, ts);
+        inject_label(db, &ep, "rid-b", "explicit", -1, ts);
+    }
+
+    #[test]
+    fn rid_diversity_counts_only_rids_in_training_pairs() {
+        // Regression for the measured arm: 24 real episodes over two records,
+        // plus eight records that carry exactly one positive label and can
+        // therefore never form a pair. The store-wide `SELECT DISTINCT rid`
+        // counted those eight and carried two real records past a
+        // diversity bar of eight. The gate must see two.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..24 {
+            inject_two_rid_episode(&db, n);
+        }
+        for k in 0..8 {
+            let ep = format!("solo-{k}");
+            let rid = format!("solo-{k}");
+            let ts = 2_000_000.0 + k as f64;
+            inject_impression(&db, &ep, &rid, 0, ts);
+            inject_label(&db, &ep, &rid, "explicit", 1, ts);
+        }
+
+        let report = db.run_learning().unwrap();
+        assert_eq!(report.outcome, "insufficient_evidence", "{report:?}");
+        assert!(
+            report.detail.contains("rid diversity 2"),
+            "the label-only records must not count: {report:?}"
+        );
+        assert_eq!(db.load_learned_weights().unwrap().generation, 0);
+    }
+
+    #[test]
+    fn self_pair_only_episode_is_not_preference_bearing() {
+        // One record per episode, labelled relevant and irrelevant. The pair
+        // the old code formed had identical frozen features — z == 0 under
+        // every weight vector, constant ln-2 loss, zero gradient, and a
+        // free "no worse" vote in validation. The episode must not exist as
+        // preference evidence, and the disagreement must still be reported.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..25 {
+            let ep = format!("self-{n:04}");
+            let rid = format!("same-{n}");
+            let ts = 1_000_000.0 + n as f64;
+            inject_impression(&db, &ep, &rid, 0, ts);
+            inject_label(&db, &ep, &rid, "explicit", 1, ts);
+            inject_label(&db, &ep, &rid, "rejected_refine", -1, ts);
+        }
+
+        let report = db.run_learning().unwrap();
+        assert_eq!(report.distinct_episodes, 0, "{report:?}");
+        assert_eq!(report.outcome, "insufficient_evidence");
+        assert_eq!(
+            report.conflicting_labels, 25,
+            "one conflict per (episode, rid) pair"
+        );
+
+        // Both labels stay in storage: the disagreement is signal, not a
+        // duplicate to dedup away.
+        let stored: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM ranking_labels", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 50);
+    }
+
+    #[test]
+    fn diversity_set_is_exactly_the_rids_of_training_pairs() {
+        // The invariant the gate rests on: every rid it counts occurs in a
+        // training pair, and no rid outside the training pairs can enter it.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..24 {
+            inject_two_rid_episode(&db, n);
+        }
+        for k in 0..8 {
+            let ep = format!("solo-{k}");
+            let rid = format!("solo-{k}");
+            let ts = 2_000_000.0 + k as f64;
+            inject_impression(&db, &ep, &rid, 0, ts);
+            inject_label(&db, &ep, &rid, "explicit", 1, ts);
+        }
+        for n in 0..4 {
+            let ep = format!("self-{n:04}");
+            let rid = format!("same-{n}");
+            let ts = 3_000_000.0 + n as f64;
+            inject_impression(&db, &ep, &rid, 0, ts);
+            inject_label(&db, &ep, &rid, "explicit", 1, ts);
+            inject_label(&db, &ep, &rid, "rejected_refine", -1, ts);
+        }
+
+        let evidence = db.load_preference_episodes().unwrap();
+        assert_eq!(
+            evidence.episodes.len(),
+            24,
+            "label-only and self-pair-only episodes are not preference-bearing"
+        );
+        assert_eq!(evidence.conflicting_labels, 4);
+
+        let mut ordered: Vec<&Episode> = evidence.episodes.iter().collect();
+        ordered.sort_by(|a, b| {
+            a.first_seen
+                .total_cmp(&b.first_seen)
+                .then_with(|| a.rows[0].episode_id.cmp(&b.rows[0].episode_id))
+        });
+        let val_count = MIN_VALIDATION_EPISODES.max(ordered.len() / 4);
+        let (train, _validation) = ordered.split_at(ordered.len() - val_count);
+
+        let rids = pair_rids(train);
+        let expected: std::collections::HashSet<&str> = ["rid-a", "rid-b"].into_iter().collect();
+        assert_eq!(
+            rids, expected,
+            "the diversity population is the rid set of the training pairs"
+        );
+        assert!(!rids.contains("solo-0"));
+        assert!(!rids.contains("same-0"));
+    }
+
+    #[test]
+    fn conflicting_labels_are_reported_without_dropping_the_episode() {
+        // An episode can be genuinely contrastive and still contain one
+        // record its sources disagree about. The real pair must survive and
+        // the disagreement must be counted once.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let ep = "mixed";
+        let ts = 4_000_000.0;
+        inject_impression(&db, ep, "rid-a", 0, ts);
+        inject_impression(&db, ep, "rid-b", 1, ts);
+        inject_label(&db, ep, "rid-a", "explicit", 1, ts);
+        inject_label(&db, ep, "rid-a", "rejected_refine", -1, ts);
+        inject_label(&db, ep, "rid-b", "explicit", -1, ts);
+
+        let evidence = db.load_preference_episodes().unwrap();
+        assert_eq!(evidence.episodes.len(), 1);
+        let episode = &evidence.episodes[0];
+        assert_eq!(
+            episode.pairs.len(),
+            1,
+            "rid-a must not be paired against itself: {:?}",
+            episode.pairs
+        );
+        let pair = &episode.pairs[0];
+        assert_ne!(episode.rows[pair.pos].rid, episode.rows[pair.neg].rid);
+        assert_eq!(evidence.conflicting_labels, 1);
     }
 
     #[test]
