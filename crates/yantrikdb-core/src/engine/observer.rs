@@ -6,9 +6,10 @@
 use crate::error::Result;
 use crate::observer::{
     compute_derived_signals, detect_app_sequences, mark_flushed, needs_flush, observe_event,
-    query_events, summarize, CircadianHistogram, DerivedSignals, EventBuffer, EventFilter,
-    EventKind, ObserverConfig, ObserverState, ObserverSummary, SystemEvent,
+    query_events, summarize, DerivedSignals, EventBuffer, EventFilter, EventKind, ObserverConfig,
+    ObserverState, ObserverSummary, SystemEvent,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{now, YantrikDB};
 
@@ -18,6 +19,184 @@ const OBSERVER_STATE_META_KEY: &str = "event_observer_state";
 const OBSERVER_BUFFER_META_KEY: &str = "event_observer_buffer";
 /// Meta key for persisted observer config.
 const OBSERVER_CONFIG_META_KEY: &str = "event_observer_config";
+/// Meta key for the resident-scope registry (which scopes exist, when each was
+/// last written, how large its persisted buffer is).
+const OBSERVER_SCOPES_META_KEY: &str = "event_observer_scopes";
+
+/// The namespace that owns the legacy, unsuffixed keys.
+///
+/// Every key below is `base` for this scope and `base:{ns}` for any other, so a
+/// store that only ever used `default` is byte-identical to what older builds
+/// wrote and read.
+pub const DEFAULT_OBSERVER_NAMESPACE: &str = "default";
+
+/// The engine rule at the storage boundary: blank means `default`.
+///
+/// Applied on intake and on every reader, so `""`, `"  "` and a namespace with
+/// surrounding whitespace cannot become a second scope of their own.
+pub fn scoped_observer_namespace(namespace: &str) -> &str {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() {
+        DEFAULT_OBSERVER_NAMESPACE
+    } else {
+        trimmed
+    }
+}
+
+/// `default` keeps the legacy key; every other scope is suffixed.
+fn observer_key(base: &str, namespace: &str) -> String {
+    if scoped_observer_namespace(namespace) == DEFAULT_OBSERVER_NAMESPACE {
+        base.to_owned()
+    } else {
+        format!("{base}:{}", scoped_observer_namespace(namespace))
+    }
+}
+
+/// One scope in the residency registry.
+///
+/// This is the accounting the memory budget reads: how much a scope's persisted
+/// buffer holds and when it was last written. A scope is dropped from the
+/// registry ("evicted") when the budget is exhausted; its buffer and state stay
+/// in the store and are reloaded on the next write to that scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScopeEntry {
+    /// Epoch seconds of the last accepted write in this scope.
+    last_write_at: f64,
+    /// Events in the persisted buffer at that write.
+    buffer_len: usize,
+}
+
+/// The set of scopes currently counted against the memory budget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScopeRegistry {
+    #[serde(default)]
+    scopes: std::collections::BTreeMap<String, ScopeEntry>,
+}
+
+impl ScopeRegistry {
+    fn total_events(&self) -> usize {
+        self.scopes.values().map(|e| e.buffer_len).sum()
+    }
+
+    /// The scope written longest ago, excluding `keep`.
+    fn oldest_other(&self, keep: &str) -> Option<String> {
+        self.scopes
+            .iter()
+            .filter(|(ns, _)| ns.as_str() != keep)
+            .min_by(|a, b| a.1.last_write_at.total_cmp(&b.1.last_write_at))
+            .map(|(ns, _)| ns.clone())
+    }
+
+    fn touch(&mut self, namespace: &str, now: f64, buffer_len: usize) {
+        self.scopes.insert(
+            namespace.to_owned(),
+            ScopeEntry {
+                last_write_at: now,
+                buffer_len,
+            },
+        );
+    }
+}
+
+fn load_registry(conn: &rusqlite::Connection) -> Result<ScopeRegistry> {
+    match YantrikDB::get_meta(conn, OBSERVER_SCOPES_META_KEY)? {
+        Some(json) => serde_json::from_str(&json).map_err(meta_decode_error),
+        None => Ok(ScopeRegistry::default()),
+    }
+}
+
+/// The effective config of one namespace, using an already-held connection.
+///
+/// The `self.*` loaders take the connection lock themselves; calling one while
+/// a guard is held deadlocks. Everything inside the intake transaction uses this
+/// form.
+///
+/// `fallback` is the config embedded in the scope's state document. It matters
+/// for old stores, which carried their policy in the state blob and never wrote
+/// a config key: ignoring it would silently reset such a store to the compiled-in
+/// defaults on its next write.
+fn load_config_for_conn(conn: &rusqlite::Connection, namespace: &str) -> Result<ObserverConfig> {
+    load_config_for_conn_or(conn, namespace, None)
+}
+
+fn load_config_for_conn_or(
+    conn: &rusqlite::Connection,
+    namespace: &str,
+    fallback: Option<&ObserverConfig>,
+) -> Result<ObserverConfig> {
+    let namespace = scoped_observer_namespace(namespace);
+    if namespace != DEFAULT_OBSERVER_NAMESPACE {
+        let key = observer_key(OBSERVER_CONFIG_META_KEY, namespace);
+        if let Some(json) = YantrikDB::get_meta(conn, &key)? {
+            return serde_json::from_str(&json).map_err(meta_decode_error);
+        }
+    }
+    if let Some(json) = YantrikDB::get_meta(conn, OBSERVER_CONFIG_META_KEY)? {
+        return serde_json::from_str(&json).map_err(meta_decode_error);
+    }
+    Ok(fallback.cloned().unwrap_or_default())
+}
+
+fn save_registry(conn: &rusqlite::Connection, registry: &ScopeRegistry) -> Result<()> {
+    let json = serde_json::to_string(registry).map_err(meta_encode_error)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        rusqlite::params![OBSERVER_SCOPES_META_KEY, json],
+    )?;
+    Ok(())
+}
+
+/// Drop one scope from the residency registry and count that where it happened.
+///
+/// The scope's buffer and state keys are untouched: this is accounting, not
+/// deletion. The next write to that scope re-registers it and reloads its
+/// buffer, so an evicted scope loses nothing but its place in the budget.
+fn evict_scope(
+    conn: &rusqlite::Connection,
+    registry: &mut ScopeRegistry,
+    namespace: &str,
+) -> Result<()> {
+    let state_key = observer_key(OBSERVER_STATE_META_KEY, namespace);
+    if let Some(json) = YantrikDB::get_meta(conn, &state_key)? {
+        if let Ok(mut state) = serde_json::from_str::<ObserverState>(&json) {
+            state.evicted_scopes = state.evicted_scopes.saturating_add(1);
+            let out = serde_json::to_string(&state).map_err(meta_encode_error)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![state_key, out],
+            )?;
+        }
+    }
+    registry.scopes.remove(namespace);
+    Ok(())
+}
+
+/// Keep the residency registry inside the configured budgets.
+///
+/// Two ceilings: how many scopes may be registered, and how many events those
+/// scopes' persisted buffers hold together. Both evict the least-recently
+/// written scope other than the one being written right now, so a write never
+/// evicts itself.
+fn enforce_memory_budget(
+    conn: &rusqlite::Connection,
+    registry: &mut ScopeRegistry,
+    keep: &str,
+    config: &ObserverConfig,
+) -> Result<()> {
+    while registry.scopes.len() > config.max_namespaces.max(1) {
+        match registry.oldest_other(keep) {
+            Some(namespace) => evict_scope(conn, registry, &namespace)?,
+            None => break,
+        }
+    }
+    while registry.total_events() > config.max_buffer_events_total.max(1) {
+        match registry.oldest_other(keep) {
+            Some(namespace) => evict_scope(conn, registry, &namespace)?,
+            None => break,
+        }
+    }
+    Ok(())
+}
 
 /// A persisted observer document that no longer deserialises.
 ///
@@ -33,107 +212,132 @@ fn meta_encode_error(e: serde_json::Error) -> crate::error::YantrikDbError {
 
 impl YantrikDB {
     // ── Persistence ──
+    //
+    // Every document exists once per namespace. `default` keeps the legacy key
+    // so an existing store is read and written exactly as before; any other
+    // scope gets `{key}:{ns}`. The unsuffixed *config* key is different on
+    // purpose: it is the policy default for every scope, and `config:{ns}` is an
+    // override. Tuning `buffer_capacity` on an existing store must not silently
+    // tune only one namespace.
 
-    /// Load the observer state from the database.
+    /// Load the observer state of the `default` scope.
     pub fn load_observer_state(&self) -> Result<ObserverState> {
+        self.load_observer_state_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Load the observer state of one namespace.
+    ///
+    /// A scope without a state key starts empty: counters are not inherited
+    /// from another scope, because they are that scope's counts.
+    pub fn load_observer_state_for(&self, namespace: &str) -> Result<ObserverState> {
+        let key = observer_key(OBSERVER_STATE_META_KEY, namespace);
         // Scope the conn guard to the get_meta call so it drops before
         // the match body runs. Without this, arms that call self.*
         // methods (which re-acquire conn) will self-deadlock.
-        let meta = Self::get_meta(&self.conn(), OBSERVER_STATE_META_KEY)?;
+        let meta = Self::get_meta(&self.conn(), &key)?;
         match meta {
-            Some(json) => serde_json::from_str(&json).map_err(|e| {
-                crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                    Box::new(e),
-                ))
-            }),
+            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error),
             None => Ok(ObserverState::new()),
         }
     }
 
-    /// Persist the observer state.
+    /// Persist the observer state of the `default` scope.
     pub fn save_observer_state(&self, state: &ObserverState) -> Result<()> {
-        let json = serde_json::to_string(state).map_err(|e| {
-            crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                Box::new(e),
-            ))
-        })?;
+        self.save_observer_state_for(DEFAULT_OBSERVER_NAMESPACE, state)
+    }
+
+    /// Persist the observer state of one namespace.
+    pub fn save_observer_state_for(&self, namespace: &str, state: &ObserverState) -> Result<()> {
+        let key = observer_key(OBSERVER_STATE_META_KEY, namespace);
+        let json = serde_json::to_string(state).map_err(meta_encode_error)?;
         self.conn().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![OBSERVER_STATE_META_KEY, json],
+            rusqlite::params![key, json],
         )?;
         Ok(())
     }
 
-    /// Load the event buffer from the database.
+    /// Load the event buffer of the `default` scope.
     pub fn load_event_buffer(&self) -> Result<EventBuffer> {
+        self.load_event_buffer_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Load the event buffer of one namespace.
+    pub fn load_event_buffer_for(&self, namespace: &str) -> Result<EventBuffer> {
+        let key = observer_key(OBSERVER_BUFFER_META_KEY, namespace);
         // Scope the conn guard to the get_meta call so it drops before
         // the match body runs. Without this, arms that call self.*
         // methods (which re-acquire conn) will self-deadlock.
-        let meta = Self::get_meta(&self.conn(), OBSERVER_BUFFER_META_KEY)?;
+        let meta = Self::get_meta(&self.conn(), &key)?;
         match meta {
-            Some(json) => serde_json::from_str(&json).map_err(|e| {
-                crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                    Box::new(e),
-                ))
-            }),
-            None => Ok(EventBuffer::new(10_000)),
+            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error),
+            None => Ok(EventBuffer::new(self.observer_capacity_for(namespace))),
         }
     }
 
-    /// Persist the event buffer.
+    /// Persist the event buffer of the `default` scope.
     pub fn save_event_buffer(&self, buffer: &EventBuffer) -> Result<()> {
-        let json = serde_json::to_string(buffer).map_err(|e| {
-            crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                Box::new(e),
-            ))
-        })?;
+        self.save_event_buffer_for(DEFAULT_OBSERVER_NAMESPACE, buffer)
+    }
+
+    /// Persist the event buffer of one namespace.
+    pub fn save_event_buffer_for(&self, namespace: &str, buffer: &EventBuffer) -> Result<()> {
+        let key = observer_key(OBSERVER_BUFFER_META_KEY, namespace);
+        let json = serde_json::to_string(buffer).map_err(meta_encode_error)?;
         self.conn().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![OBSERVER_BUFFER_META_KEY, json],
+            rusqlite::params![key, json],
         )?;
         Ok(())
     }
 
-    /// Load the observer configuration.
+    /// Load the observer configuration with the namespace override applied.
+    ///
+    /// `config:{ns}` wins when present; otherwise every scope inherits the
+    /// unsuffixed policy key; otherwise the compiled-in default applies.
     pub fn load_observer_config(&self) -> Result<ObserverConfig> {
-        // Scope the conn guard to the get_meta call so it drops before
-        // the match body runs. Without this, arms that call self.*
-        // methods (which re-acquire conn) will self-deadlock.
-        let meta = Self::get_meta(&self.conn(), OBSERVER_CONFIG_META_KEY)?;
-        match meta {
-            Some(json) => serde_json::from_str(&json).map_err(|e| {
-                crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                    Box::new(e),
-                ))
-            }),
-            None => Ok(ObserverConfig::default()),
-        }
+        self.load_observer_config_for(DEFAULT_OBSERVER_NAMESPACE)
     }
 
-    /// Persist the observer configuration.
+    /// Load the effective configuration of one namespace.
+    pub fn load_observer_config_for(&self, namespace: &str) -> Result<ObserverConfig> {
+        load_config_for_conn(&self.conn(), namespace)
+    }
+
+    /// Persist the observer configuration of the `default` scope.
     pub fn save_observer_config(&self, config: &ObserverConfig) -> Result<()> {
-        let json = serde_json::to_string(config).map_err(|e| {
-            crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(
-                Box::new(e),
-            ))
-        })?;
+        self.save_observer_config_for(DEFAULT_OBSERVER_NAMESPACE, config)
+    }
+
+    /// Persist the configuration override for one namespace.
+    ///
+    /// Writing `default` writes the policy key, because that is what `default`
+    /// means for config: the value every other scope inherits.
+    pub fn save_observer_config_for(&self, namespace: &str, config: &ObserverConfig) -> Result<()> {
+        let key = observer_key(OBSERVER_CONFIG_META_KEY, namespace);
+        let json = serde_json::to_string(config).map_err(meta_encode_error)?;
         self.conn().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![OBSERVER_CONFIG_META_KEY, json],
+            rusqlite::params![key, json],
         )?;
         Ok(())
     }
 
     // ── Main API ──
 
-    /// Observe a system event.
+    /// Observe a system event in the `default` scope.
     ///
     /// Non-blocking from the caller's perspective. The event is validated,
     /// buffered, and tracked. Auto-flushes to disk when thresholds are met.
     ///
     /// Returns `true` if the event was accepted.
     pub fn observe(&self, event: SystemEvent) -> Result<bool> {
-        self.update_observer(|buffer, state| {
+        self.observe_in(DEFAULT_OBSERVER_NAMESPACE, event)
+    }
+
+    /// Observe a system event in one namespace.
+    pub fn observe_in(&self, namespace: &str, event: SystemEvent) -> Result<bool> {
+        self.update_observer_in(namespace, |buffer, state| {
             let accepted = observe_event(event, buffer, state);
             let ts = now();
             let flushed = needs_flush(state, ts);
@@ -141,14 +345,19 @@ impl YantrikDB {
                 mark_flushed(state, ts);
             }
             // Only save the buffer on a flush or with a pending batch: the
-            // state is a small document, the buffer is the 10K-event ring.
+            // state is a small document, the buffer is the ring.
             (accepted, flushed || state.pending_batch_count > 0)
         })
     }
 
-    /// Observe multiple events in a batch (more efficient than individual calls).
+    /// Observe multiple events in a batch in the `default` scope.
     pub fn observe_batch(&self, events: Vec<SystemEvent>) -> Result<u32> {
-        self.update_observer(|buffer, state| {
+        self.observe_batch_in(DEFAULT_OBSERVER_NAMESPACE, events)
+    }
+
+    /// Observe multiple events in a batch, in one namespace.
+    pub fn observe_batch_in(&self, namespace: &str, events: Vec<SystemEvent>) -> Result<u32> {
+        self.update_observer_in(namespace, |buffer, state| {
             let mut accepted = 0u32;
             for event in events {
                 if observe_event(event, buffer, state) {
@@ -160,7 +369,16 @@ impl YantrikDB {
         })
     }
 
-    /// One guarded read-modify-write over buffer and state.
+    /// The buffer capacity this namespace may use.
+    pub fn observer_capacity_for(&self, namespace: &str) -> usize {
+        let namespace = scoped_observer_namespace(namespace);
+        match self.load_observer_config_for(namespace) {
+            Ok(config) => config.capacity_for(namespace),
+            Err(_) => ObserverConfig::default().capacity_for(namespace),
+        }
+    }
+
+    /// One guarded read-modify-write over one namespace's buffer and state.
     ///
     /// Load and save used to take the connection lock separately, so two
     /// callers could both read the same state and the later write silently
@@ -169,12 +387,21 @@ impl YantrikDB {
     /// two writes land together: state and buffer cannot disagree about which
     /// events were counted.
     ///
+    /// Scoping is by key, so a write in `alpha` cannot overwrite `beta`'s state
+    /// at all. The residency registry and the memory budget are updated inside
+    /// the same transaction, so a crash cannot leave a buffer that the budget
+    /// does not know about.
+    ///
     /// The `save_*` methods re-acquire the lock and would deadlock here, so the
     /// writes go through this same guard.
-    fn update_observer<T>(
+    fn update_observer_in<T>(
         &self,
+        namespace: &str,
         apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
     ) -> Result<T> {
+        let namespace = scoped_observer_namespace(namespace).to_owned();
+        let state_key = observer_key(OBSERVER_STATE_META_KEY, &namespace);
+        let buffer_key = observer_key(OBSERVER_BUFFER_META_KEY, &namespace);
         let conn = self.conn();
 
         // The in-process guard serialises callers of *this* instance. A second
@@ -188,29 +415,48 @@ impl YantrikDB {
         let guard = super::savepoint::SavepointGuard::new(&conn, "observer_intake")?;
 
         let result = (|| -> Result<T> {
-            let mut buffer: EventBuffer = match Self::get_meta(&conn, OBSERVER_BUFFER_META_KEY)? {
+            let mut state: ObserverState = match Self::get_meta(&conn, &state_key)? {
                 Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
-                None => EventBuffer::new(10_000),
+                None => {
+                    // A new scope inherits the effective policy (config:{ns},
+                    // else the unsuffixed default) but starts with empty
+                    // counters: another scope's counts are not this scope's.
+                    let config = load_config_for_conn(&conn, &namespace)?;
+                    ObserverState::with_config(config)
+                }
             };
-            let mut state: ObserverState = match Self::get_meta(&conn, OBSERVER_STATE_META_KEY)? {
+            let mut buffer: EventBuffer = match Self::get_meta(&conn, &buffer_key)? {
                 Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
-                None => ObserverState::new(),
+                None => EventBuffer::new(state.config.capacity_for(&namespace)),
             };
+
+            // The policy lives in the config key (with the namespace override),
+            // not in the state document. The state's own copy stays as the
+            // fallback for stores written before the config key existed — and it
+            // is what `observer_disable_kind` writes, so a gate reads the same
+            // policy the caller set.
+            state.config = load_config_for_conn_or(&conn, &namespace, Some(&state.config))?;
 
             let (out, write_buffer) = apply(&mut buffer, &mut state);
 
             let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                rusqlite::params![OBSERVER_STATE_META_KEY, state_json],
+                rusqlite::params![state_key, state_json],
             )?;
             if write_buffer {
                 let buffer_json = serde_json::to_string(&buffer).map_err(meta_encode_error)?;
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                    rusqlite::params![OBSERVER_BUFFER_META_KEY, buffer_json],
+                    rusqlite::params![buffer_key, buffer_json],
                 )?;
             }
+
+            let mut registry = load_registry(&conn)?;
+            registry.touch(&namespace, now(), buffer.len());
+            enforce_memory_budget(&conn, &mut registry, &namespace, &state.config)?;
+            save_registry(&conn, &registry)?;
+
             Ok(out)
         })();
 
@@ -224,57 +470,113 @@ impl YantrikDB {
         }
     }
 
-    /// Start a new observer session (e.g., on login/boot).
+    /// Start a new observer session in the `default` scope.
     pub fn observer_start_session(&self) -> Result<()> {
-        let mut state = self.load_observer_state()?;
+        self.observer_start_session_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Start a new observer session in one namespace.
+    pub fn observer_start_session_for(&self, namespace: &str) -> Result<()> {
+        let namespace = scoped_observer_namespace(namespace);
+        let mut state = self.load_observer_state_for(namespace)?;
         state.session_start = now();
-        self.save_observer_state(&state)
+        self.save_observer_state_for(namespace, &state)
     }
 
     // ── Query API ──
 
-    /// Get recent events with optional filtering.
+    /// Get recent events of the `default` scope with optional filtering.
     pub fn observer_recent_events(
         &self,
         filter: &EventFilter,
         limit: usize,
     ) -> Result<Vec<SystemEvent>> {
-        let buffer = self.load_event_buffer()?;
+        self.observer_recent_events_for(DEFAULT_OBSERVER_NAMESPACE, filter, limit)
+    }
+
+    /// Get recent events of one namespace with optional filtering.
+    pub fn observer_recent_events_for(
+        &self,
+        namespace: &str,
+        filter: &EventFilter,
+        limit: usize,
+    ) -> Result<Vec<SystemEvent>> {
+        let buffer = self.load_event_buffer_for(namespace)?;
         Ok(query_events(&buffer, filter, limit)
             .into_iter()
             .cloned()
             .collect())
     }
 
-    /// Get the event rate (events/sec) for a specific kind.
+    /// Get the event rate (events/sec) for a specific kind in `default`.
     pub fn observer_event_rate(&self, kind: EventKind) -> Result<f64> {
-        let state = self.load_observer_state()?;
+        self.observer_event_rate_for(DEFAULT_OBSERVER_NAMESPACE, kind)
+    }
+
+    /// Get the event rate for a specific kind in one namespace.
+    pub fn observer_event_rate_for(&self, namespace: &str, kind: EventKind) -> Result<f64> {
+        let state = self.load_observer_state_for(namespace)?;
         Ok(state.counters.rate(kind, now()))
     }
 
-    /// Get the 24-hour circadian distribution for an event kind.
+    /// Get the 24-hour circadian distribution for an event kind in `default`.
     pub fn observer_circadian_distribution(&self, kind: EventKind) -> Result<[u32; 24]> {
-        let state = self.load_observer_state()?;
+        self.observer_circadian_distribution_for(DEFAULT_OBSERVER_NAMESPACE, kind)
+    }
+
+    /// Get the circadian distribution for an event kind in one namespace.
+    pub fn observer_circadian_distribution_for(
+        &self,
+        namespace: &str,
+        kind: EventKind,
+    ) -> Result<[u32; 24]> {
+        let state = self.load_observer_state_for(namespace)?;
         Ok(state.histogram.distribution(kind))
     }
 
-    /// Get a full observer summary.
+    /// Get a full observer summary of the `default` scope.
     pub fn observer_summary(&self) -> Result<ObserverSummary> {
-        let buffer = self.load_event_buffer()?;
-        let state = self.load_observer_state()?;
+        self.observer_summary_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Get a full observer summary of one namespace.
+    ///
+    /// Every figure in it belongs to that namespace alone: the counters, the
+    /// histogram and the drops are partitioned by key, not shared.
+    pub fn observer_summary_for(&self, namespace: &str) -> Result<ObserverSummary> {
+        let buffer = self.load_event_buffer_for(namespace)?;
+        let state = self.load_observer_state_for(namespace)?;
         Ok(summarize(&buffer, &state, now()))
     }
 
-    /// Compute derived signals from recent observations.
+    /// Compute derived signals from recent observations of `default`.
     pub fn observer_derived_signals(&self, window_secs: f64) -> Result<DerivedSignals> {
-        let buffer = self.load_event_buffer()?;
+        self.observer_derived_signals_for(DEFAULT_OBSERVER_NAMESPACE, window_secs)
+    }
+
+    /// Compute derived signals from recent observations of one namespace.
+    pub fn observer_derived_signals_for(
+        &self,
+        namespace: &str,
+        window_secs: f64,
+    ) -> Result<DerivedSignals> {
+        let buffer = self.load_event_buffer_for(namespace)?;
         let ts = now();
         Ok(compute_derived_signals(&buffer, ts - window_secs, ts))
     }
 
-    /// Detect app transition sequences from recent observations.
+    /// Detect app transition sequences from recent observations of `default`.
     pub fn observer_detect_app_sequences(&self, max_gap_ms: u64) -> Result<Vec<SystemEvent>> {
-        let buffer = self.load_event_buffer()?;
+        self.observer_detect_app_sequences_for(DEFAULT_OBSERVER_NAMESPACE, max_gap_ms)
+    }
+
+    /// Detect app transition sequences from recent observations of one namespace.
+    pub fn observer_detect_app_sequences_for(
+        &self,
+        namespace: &str,
+        max_gap_ms: u64,
+    ) -> Result<Vec<SystemEvent>> {
+        let buffer = self.load_event_buffer_for(namespace)?;
         let ts = now();
         Ok(detect_app_sequences(
             &buffer,
@@ -283,51 +585,83 @@ impl YantrikDB {
         ))
     }
 
-    /// Get the total event count for a specific kind (all-time).
+    /// Get the all-time count for a specific kind in `default`.
     pub fn observer_event_total(&self, kind: EventKind) -> Result<u64> {
-        let state = self.load_observer_state()?;
+        self.observer_event_total_for(DEFAULT_OBSERVER_NAMESPACE, kind)
+    }
+
+    /// Get the all-time count for a specific kind in one namespace.
+    pub fn observer_event_total_for(&self, namespace: &str, kind: EventKind) -> Result<u64> {
+        let state = self.load_observer_state_for(namespace)?;
         Ok(state.counters.total(kind))
     }
 
     // ── Maintenance ──
 
-    /// Prune events older than the configured retention period.
+    /// Prune events older than the configured retention period in `default`.
     pub fn observer_prune(&self) -> Result<usize> {
-        let mut buffer = self.load_event_buffer()?;
-        let state = self.load_observer_state()?;
+        self.observer_prune_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Prune events older than the configured retention period in one namespace.
+    pub fn observer_prune_for(&self, namespace: &str) -> Result<usize> {
+        let namespace = scoped_observer_namespace(namespace);
+        let mut buffer = self.load_event_buffer_for(namespace)?;
+        let state = self.load_observer_state_for(namespace)?;
         let cutoff = now() - state.config.retention_secs;
         let pruned = buffer.prune_before(cutoff);
         if pruned > 0 {
-            self.save_event_buffer(&buffer)?;
+            self.save_event_buffer_for(namespace, &buffer)?;
         }
         Ok(pruned)
     }
 
-    /// Disable an event kind (stops recording future events of this type).
+    /// Disable an event kind in `default`.
     pub fn observer_disable_kind(&self, kind: EventKind) -> Result<()> {
-        let mut state = self.load_observer_state()?;
-        if !state.config.disabled_kinds.contains(&kind) {
-            state.config.disabled_kinds.push(kind);
-            self.save_observer_state(&state)?;
+        self.observer_disable_kind_for(DEFAULT_OBSERVER_NAMESPACE, kind)
+    }
+
+    /// Disable an event kind in one namespace.
+    ///
+    /// Writes the namespace's config override, so silencing a kind in one scope
+    /// does not silence it everywhere.
+    pub fn observer_disable_kind_for(&self, namespace: &str, kind: EventKind) -> Result<()> {
+        let namespace = scoped_observer_namespace(namespace);
+        let mut config = self.load_observer_config_for(namespace)?;
+        if !config.disabled_kinds.contains(&kind) {
+            config.disabled_kinds.push(kind);
+            self.save_observer_config_for(namespace, &config)?;
         }
         Ok(())
     }
 
-    /// Enable an event kind.
+    /// Enable an event kind in `default`.
     pub fn observer_enable_kind(&self, kind: EventKind) -> Result<()> {
-        let mut state = self.load_observer_state()?;
-        state.config.disabled_kinds.retain(|&k| k != kind);
-        self.save_observer_state(&state)?;
+        self.observer_enable_kind_for(DEFAULT_OBSERVER_NAMESPACE, kind)
+    }
+
+    /// Enable an event kind in one namespace.
+    pub fn observer_enable_kind_for(&self, namespace: &str, kind: EventKind) -> Result<()> {
+        let namespace = scoped_observer_namespace(namespace);
+        let mut config = self.load_observer_config_for(namespace)?;
+        config.disabled_kinds.retain(|&k| k != kind);
+        self.save_observer_config_for(namespace, &config)?;
         Ok(())
     }
 
-    /// Reset the observer (clear buffer and counters). Irreversible.
+    /// Reset the observer in `default` (clear buffer and counters). Irreversible.
     pub fn observer_reset(&self) -> Result<()> {
-        let config = self.load_observer_config()?;
+        self.observer_reset_for(DEFAULT_OBSERVER_NAMESPACE)
+    }
+
+    /// Reset one namespace's observer (clear buffer and counters). Irreversible.
+    pub fn observer_reset_for(&self, namespace: &str) -> Result<()> {
+        let namespace = scoped_observer_namespace(namespace);
+        let config = self.load_observer_config_for(namespace)?;
         let state = ObserverState::with_config(config.clone());
-        let buffer = EventBuffer::new(config.buffer_capacity);
-        self.save_observer_state(&state)?;
-        self.save_event_buffer(&buffer)?;
+        let buffer = EventBuffer::new(config.capacity_for(namespace));
+        self.save_observer_state_for(namespace, &state)?;
+        self.save_event_buffer_for(namespace, &buffer)?;
         Ok(())
     }
 }
@@ -337,7 +671,7 @@ impl YantrikDB {
 #[cfg(test)]
 mod tests {
     use crate::engine::YantrikDB;
-    use crate::observer::{EventFilter, EventKind, SystemEvent, SystemEventData};
+    use crate::observer::{EventFilter, EventKind, ObserverConfig, SystemEvent, SystemEventData};
 
     fn test_db() -> YantrikDB {
         YantrikDB::new(":memory:", 8).unwrap()
@@ -424,6 +758,12 @@ mod tests {
 
     /// The guard is per instance. Two independently opened engines on the same
     /// file are two locks, so an in-process test proves nothing about them.
+    ///
+    /// Both instances are opened **before** the threads start. Opening a store
+    /// runs PRAGMAs that need the file lock, and two concurrent opens fail with
+    /// `database is locked` — a race in the test setup that says nothing about
+    /// the write path it is meant to measure. (Measured: this test failed at the
+    /// open, not at the batch, on the branch as it stood.)
     #[test]
     fn two_engine_instances_on_one_file_do_not_lose_batches() {
         const THREADS: usize = 2;
@@ -437,11 +777,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.db");
 
+        let engines: Vec<YantrikDB> = (0..THREADS)
+            .map(|_| YantrikDB::new(path.to_str().unwrap(), 8).unwrap())
+            .collect();
+
         let mut handles = Vec::new();
-        for _ in 0..THREADS {
-            let path = path.clone();
+        for db in engines {
             handles.push(std::thread::spawn(move || {
-                let db = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
                 for _ in 0..PER_THREAD {
                     db.observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: 1 })])
                         .unwrap();
@@ -566,5 +908,188 @@ mod tests {
             .observer_circadian_distribution(EventKind::AppOpened)
             .unwrap();
         assert_eq!(dist[12], 1);
+    }
+
+    // ── Namespacing ──
+
+    #[test]
+    fn two_namespaces_have_separate_counters_and_buffers() {
+        let db = test_db();
+
+        db.observe_batch_in(
+            "alpha",
+            vec![
+                make_event(SystemEventData::AppOpened { app_id: 1 }),
+                make_event(SystemEventData::AppOpened { app_id: 2 }),
+            ],
+        )
+        .unwrap();
+        db.observe_batch_in(
+            "beta",
+            vec![make_event(SystemEventData::UserTyping {
+                app_id: 1,
+                duration_ms: 10,
+                characters: 5,
+            })],
+        )
+        .unwrap();
+
+        let alpha = db.observer_summary_for("alpha").unwrap();
+        let beta = db.observer_summary_for("beta").unwrap();
+        assert_eq!(alpha.total_events, 2);
+        assert_eq!(alpha.buffer_size, 2);
+        assert_eq!(beta.total_events, 1);
+        assert_eq!(beta.buffer_size, 1);
+        assert_eq!(
+            alpha.kind_totals,
+            vec![(EventKind::AppOpened, 2)],
+            "alpha must not see beta's events: {alpha:?}"
+        );
+
+        // The default scope never saw either.
+        assert_eq!(db.observer_summary().unwrap().total_events, 0);
+    }
+
+    #[test]
+    fn default_keeps_the_legacy_unsuffixed_keys() {
+        let db = test_db();
+        db.observe(make_event(SystemEventData::AppOpened { app_id: 1 }))
+            .unwrap();
+
+        // A store written only through `default` must be readable by an older
+        // build, which knows nothing about `:namespace` suffixes.
+        assert!(db
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'event_observer_state'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .is_ok());
+        assert!(db
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key LIKE 'event_observer_state:%'",
+                [],
+                |_| Ok(())
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn blank_and_padded_namespaces_land_in_default() {
+        let db = test_db();
+        db.observe_in("", make_event(SystemEventData::AppOpened { app_id: 1 }))
+            .unwrap();
+        db.observe_in("   ", make_event(SystemEventData::AppOpened { app_id: 2 }))
+            .unwrap();
+        db.observe_in(
+            " default ",
+            make_event(SystemEventData::AppOpened { app_id: 3 }),
+        )
+        .unwrap();
+
+        let default = db.observer_summary().unwrap();
+        assert_eq!(default.total_events, 3);
+    }
+
+    #[test]
+    fn config_override_applies_to_one_namespace_only() {
+        let db = test_db();
+
+        let mut alpha = db.load_observer_config_for("alpha").unwrap();
+        alpha.max_events_per_sec = 1.0;
+        db.save_observer_config_for("alpha", &alpha).unwrap();
+
+        assert_eq!(
+            db.load_observer_config_for("alpha")
+                .unwrap()
+                .max_events_per_sec,
+            1.0
+        );
+        assert_eq!(
+            db.load_observer_config_for("beta")
+                .unwrap()
+                .max_events_per_sec,
+            ObserverConfig::default().max_events_per_sec,
+            "an override in one scope must not tune another"
+        );
+        assert_eq!(
+            db.load_observer_config().unwrap().max_events_per_sec,
+            ObserverConfig::default().max_events_per_sec
+        );
+    }
+
+    #[test]
+    fn disabled_kind_is_scoped() {
+        let db = test_db();
+        db.observer_disable_kind_for("alpha", EventKind::UserTyping)
+            .unwrap();
+
+        let typing = || {
+            make_event(SystemEventData::UserTyping {
+                app_id: 1,
+                duration_ms: 1,
+                characters: 1,
+            })
+        };
+        assert!(!db.observe_in("alpha", typing()).unwrap());
+        assert!(
+            db.observe_in("beta", typing()).unwrap(),
+            "silencing a kind in alpha must not silence it in beta"
+        );
+    }
+
+    #[test]
+    fn memory_budget_evicts_the_oldest_scope_without_deleting_its_data() {
+        let db = test_db();
+
+        let mut config = db.load_observer_config().unwrap();
+        config.max_namespaces = 2;
+        db.save_observer_config(&config).unwrap();
+
+        for ns in ["alpha", "beta", "gamma"] {
+            db.observe_batch_in(
+                ns,
+                vec![make_event(SystemEventData::AppOpened { app_id: 1 })],
+            )
+            .unwrap();
+        }
+
+        // One scope had to leave the registry: the least recently written.
+        let gamma = db.observer_summary_for("gamma").unwrap();
+        assert_eq!(gamma.total_events, 1, "the current scope is never evicted");
+
+        let registry_json: String = db
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'event_observer_scopes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            registry_json.matches("\"buffer_len\"").count(),
+            2,
+            "the registry must hold exactly max_namespaces scopes: {registry_json}"
+        );
+
+        // Eviction is residency, not deletion: the evicted scope kept its
+        // events, and the eviction is counted in that scope's own state.
+        let evicted: Vec<&str> = ["alpha", "beta"]
+            .iter()
+            .copied()
+            .filter(|ns| db.observer_summary_for(ns).unwrap().evicted_scopes > 0)
+            .collect();
+        assert_eq!(
+            evicted.len(),
+            1,
+            "exactly one scope was evicted: {evicted:?}"
+        );
+        assert_eq!(
+            db.observer_summary_for(evicted[0]).unwrap().total_events,
+            1,
+            "an evicted scope keeps its data"
+        );
     }
 }

@@ -574,8 +574,9 @@ RELEASES = {
     "maintenance_debt": lambda db, c: db.maintenance_debt(),
     # observer + autonomous beliefs (#376). All three go through `detached`;
     # observe_batch always writes state and buffer, so it is seen even with an
-    # empty batch, and both readers load a meta blob.
-    "observe_batch": lambda db, c: db.observe_batch("[]"),
+    # empty batch, and both readers load a meta blob. The input is a list of
+    # dicts — an empty list is the smallest legal batch.
+    "observe_batch": lambda db, c: db.observe_batch([]),
     "observer_summary": lambda db, c: db.observer_summary(),
     "autonomous_beliefs": lambda db, c: db.autonomous_beliefs(),
     "session_digest": lambda db, c: db.session_digest(),

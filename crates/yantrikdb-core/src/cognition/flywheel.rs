@@ -234,6 +234,16 @@ impl AutonomousBelief {
         self.stage = confidence_to_stage(self.confidence);
     }
 
+    /// Set confidence and keep the lifecycle stage in step with it.
+    ///
+    /// Assigning `confidence` directly leaves `stage` stale, and the two then
+    /// disagree about whether the belief is established — the reader and
+    /// `is_established()` would answer differently for the same belief.
+    pub fn set_confidence(&mut self, confidence: f64) {
+        self.confidence = confidence.clamp(0.0, 1.0);
+        self.update_stage();
+    }
+
     /// Whether this belief is established enough for reasoning.
     pub fn is_established(&self) -> bool {
         matches!(self.stage, BeliefStage::Established | BeliefStage::Certain)
@@ -346,9 +356,17 @@ impl BeliefStore {
             .collect()
     }
 
-    /// Get all established beliefs (confidence >= 0.7).
+    /// Get all established beliefs.
+    ///
+    /// One definition of "established": the lifecycle stage, through
+    /// `AutonomousBelief::is_established`. The confidence threshold this used to
+    /// apply was a second rule that could disagree with the stage — a belief at
+    /// 0.83 with stage `Hypothesis` read as established here and not there.
     pub fn established(&self) -> Vec<&AutonomousBelief> {
-        self.beliefs_above(0.7)
+        self.beliefs
+            .values()
+            .filter(|b| b.is_established())
+            .collect()
     }
 
     /// Get all belief candidates (hypothesis + emerging, not yet established).

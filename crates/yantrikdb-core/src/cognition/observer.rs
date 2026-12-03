@@ -307,10 +307,33 @@ pub struct ObserverConfig {
     pub batch_persist_threshold: usize,
     /// Batch persistence interval — persist after this many seconds.
     pub batch_persist_interval_secs: f64,
-    /// Maximum events per second across all kinds (rate limiting).
+    /// Maximum events per second **per namespace** (rate limiting).
+    ///
+    /// Scoped, not global: one noisy namespace must not spend another
+    /// namespace's budget and have its drops attributed elsewhere.
     pub max_events_per_sec: f64,
     /// Sliding window size for rate calculations (seconds).
     pub rate_window_secs: f64,
+    /// How many namespaces may hold observer state at once.
+    ///
+    /// A first guess, not a measurement. Exceeding it evicts the
+    /// least-recently-written scope from the registry — its buffer and state
+    /// stay in the store, so this is residency, never deletion.
+    #[serde(default = "ObserverConfig::default_max_namespaces")]
+    pub max_namespaces: usize,
+    /// Events held across all registered namespaces.
+    ///
+    /// The global resource ceiling: a namespace explosion cannot grow the
+    /// observer without bound. Same eviction rule as `max_namespaces`.
+    #[serde(default = "ObserverConfig::default_max_buffer_events_total")]
+    pub max_buffer_events_total: usize,
+    /// Buffer capacity for any namespace other than `default`.
+    ///
+    /// `default` keeps `buffer_capacity` (10,000) for compatibility; a second
+    /// scope starts smaller. The effective value is the smaller of this and
+    /// `buffer_capacity`.
+    #[serde(default = "ObserverConfig::default_non_default_buffer_capacity")]
+    pub non_default_buffer_capacity: usize,
 }
 
 impl Default for ObserverConfig {
@@ -323,14 +346,38 @@ impl Default for ObserverConfig {
             batch_persist_interval_secs: 60.0,
             max_events_per_sec: 100.0,
             rate_window_secs: 300.0, // 5-minute window
+            max_namespaces: Self::default_max_namespaces(),
+            max_buffer_events_total: Self::default_max_buffer_events_total(),
+            non_default_buffer_capacity: Self::default_non_default_buffer_capacity(),
         }
     }
 }
 
 impl ObserverConfig {
+    fn default_max_namespaces() -> usize {
+        32
+    }
+
+    fn default_max_buffer_events_total() -> usize {
+        50_000
+    }
+
+    fn default_non_default_buffer_capacity() -> usize {
+        2_000
+    }
+
     /// Check whether an event kind is enabled.
     pub fn is_enabled(&self, kind: EventKind) -> bool {
         !self.disabled_kinds.contains(&kind)
+    }
+
+    /// The buffer capacity this namespace may use.
+    pub fn capacity_for(&self, namespace: &str) -> usize {
+        if namespace == "default" {
+            self.buffer_capacity
+        } else {
+            self.buffer_capacity.min(self.non_default_buffer_capacity)
+        }
     }
 }
 
@@ -649,6 +696,14 @@ pub struct ObserverState {
     pub pending_batch_count: usize,
     /// Timestamp of last persistence flush.
     pub last_flush_at: f64,
+    /// How often this scope was dropped from the residency registry because a
+    /// memory budget was exhausted.
+    ///
+    /// Counted in the evicted scope rather than globally, so the event is
+    /// attributable: a scope whose growth pushed another out is not the scope
+    /// that reports the eviction.
+    #[serde(default)]
+    pub evicted_scopes: u64,
 }
 
 impl ObserverState {
@@ -660,6 +715,7 @@ impl ObserverState {
             session_start: 0.0,
             pending_batch_count: 0,
             last_flush_at: 0.0,
+            evicted_scopes: 0,
         }
     }
 
@@ -672,6 +728,7 @@ impl ObserverState {
             session_start: 0.0,
             pending_batch_count: 0,
             last_flush_at: 0.0,
+            evicted_scopes: 0,
         }
     }
 }
@@ -871,6 +928,8 @@ pub struct ObserverSummary {
     pub session_duration_secs: f64,
     /// Events pending persistence.
     pub pending_batch_count: usize,
+    /// How often this scope was dropped from the residency registry.
+    pub evicted_scopes: u64,
 }
 
 /// Generate an observer summary.
@@ -891,6 +950,7 @@ pub fn summarize(buffer: &EventBuffer, state: &ObserverState, now: f64) -> Obser
             0.0
         },
         pending_batch_count: state.pending_batch_count,
+        evicted_scopes: state.evicted_scopes,
     }
 }
 

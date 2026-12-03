@@ -57,6 +57,192 @@ fn scoped_namespace(namespace: &str) -> &str {
     }
 }
 
+/// The accepted fields per event kind, and the serde variant that consumes them.
+///
+/// `kind` and the field names are the `as_str` wire names a host writes. The
+/// variant name is only used to build the document serde parses; it is never
+/// part of the contract. The table exists so an unknown key is rejected **by
+/// name** instead of vanishing silently — `SystemEventData` has no
+/// `deny_unknown_fields`.
+const EVENT_FIELDS: &[(&str, &str, &[&str])] = &[
+    ("app_opened", "AppOpened", &["app_id"]),
+    ("app_closed", "AppClosed", &["app_id", "duration_ms"]),
+    (
+        "app_sequence",
+        "AppSequence",
+        &["from_app", "to_app", "gap_ms"],
+    ),
+    (
+        "notification_received",
+        "NotificationReceived",
+        &["notif_type", "source"],
+    ),
+    (
+        "notification_dismissed",
+        "NotificationDismissed",
+        &["notif_type", "time_to_dismiss_ms"],
+    ),
+    (
+        "notification_acted_on",
+        "NotificationActedOn",
+        &["notif_type", "action_taken"],
+    ),
+    (
+        "suggestion_accepted",
+        "SuggestionAccepted",
+        &["suggestion_id", "action_kind", "latency_ms"],
+    ),
+    (
+        "suggestion_rejected",
+        "SuggestionRejected",
+        &["suggestion_id", "action_kind"],
+    ),
+    (
+        "suggestion_ignored",
+        "SuggestionIgnored",
+        &["suggestion_id", "action_kind", "timeout_ms"],
+    ),
+    (
+        "suggestion_modified",
+        "SuggestionModified",
+        &["suggestion_id", "original_hash", "modified_hash"],
+    ),
+    ("query_repeated", "QueryRepeated", &["query_hash", "count"]),
+    (
+        "user_typing",
+        "UserTyping",
+        &["app_id", "duration_ms", "characters"],
+    ),
+    ("user_idle", "UserIdle", &["duration_ms"]),
+    (
+        "tool_call_completed",
+        "ToolCallCompleted",
+        &["tool_name", "success", "duration_ms"],
+    ),
+    (
+        "llm_called",
+        "LlmCalled",
+        &["reason", "tokens_used", "latency_ms"],
+    ),
+    ("error_occurred", "ErrorOccurred", &["app_id", "error_type"]),
+];
+
+/// Parse the Python dict list into events, validating the whole batch first.
+///
+/// All-or-nothing: nothing is handed to the engine unless every element is
+/// well-formed, so a bad element mid-list cannot leave the observer half
+/// updated.
+fn events_from_py(events: &Bound<'_, PyAny>) -> PyResult<Vec<yantrikdb_core::SystemEvent>> {
+    let items = events
+        .try_iter()
+        .map_err(|_| PyValueError::new_err("events: expected a list of dicts"))?;
+    let mut out = Vec::new();
+    let mut checked = 0usize;
+    for (i, item) in items.enumerate() {
+        let item = item?;
+        let dict = item.downcast::<PyDict>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "events[{i}]: expected a dict, got {}",
+                item.get_type()
+                    .name()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|_| "<unknown>".to_string())
+            ))
+        })?;
+
+        let kind_obj = dict
+            .get_item("kind")?
+            .ok_or_else(|| PyValueError::new_err(format!("events[{i}]: missing 'kind'")))?;
+        let kind: String = kind_obj
+            .extract()
+            .map_err(|_| PyValueError::new_err(format!("events[{i}]: 'kind' must be a string")))?;
+
+        let (variant, allowed) = match EVENT_FIELDS.iter().find(|(name, _, _)| *name == kind) {
+            Some((_, variant, allowed)) => (*variant, *allowed),
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "events[{i}]: unknown event kind {kind:?}"
+                )))
+            }
+        };
+
+        let ts_obj = dict
+            .get_item("timestamp")?
+            .ok_or_else(|| PyValueError::new_err(format!("events[{i}]: missing 'timestamp'")))?;
+        let timestamp: f64 = ts_obj.extract().map_err(|_| {
+            PyValueError::new_err(format!("events[{i}]: 'timestamp' must be a number"))
+        })?;
+        if !timestamp.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "events[{i}]: 'timestamp' must be finite"
+            )));
+        }
+
+        let mut payload = serde_json::Map::new();
+        for (key, value) in dict.iter() {
+            let key: String = key
+                .extract()
+                .map_err(|_| PyValueError::new_err(format!("events[{i}]: key must be a string")))?;
+            if key == "kind" || key == "timestamp" {
+                continue;
+            }
+            if !allowed.contains(&key.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "events[{i}]: unknown field {key:?} for kind {kind:?} (allowed: {allowed:?})"
+                )));
+            }
+            payload.insert(
+                key.clone(),
+                py_scalar_to_json(&value).map_err(|e| {
+                    PyValueError::new_err(format!("events[{i}]: field {key:?}: {e}"))
+                })?,
+            );
+        }
+
+        let doc = serde_json::json!({
+            "timestamp": timestamp,
+            "data": { variant: serde_json::Value::Object(payload) },
+        });
+        let event: yantrikdb_core::SystemEvent = serde_json::from_value(doc)
+            .map_err(|e| PyValueError::new_err(format!("events[{i}]: {e}")))?;
+        // The document is built from `as_str` names, but assert the round trip
+        // anyway: a mismatch here would mean the table above disagrees with the
+        // engine's own naming.
+        debug_assert_eq!(event.kind().as_str(), kind);
+        out.push(event);
+        checked += 1;
+    }
+    debug_assert_eq!(checked, out.len());
+    Ok(out)
+}
+
+/// A Python scalar as JSON, for the event payload.
+///
+/// Deliberately not `py_types::py_to_json`: that one accepts nested containers
+/// and returns a `PyResult`, while an event field is a scalar and a bad one
+/// should name its field and index here.
+fn py_scalar_to_json(value: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
+    if value.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(b) = value.extract::<bool>() {
+        return Ok(serde_json::Value::Bool(b));
+    }
+    if let Ok(i) = value.extract::<i64>() {
+        return Ok(serde_json::Value::Number(i.into()));
+    }
+    if let Ok(f) = value.extract::<f64>() {
+        return serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "non-finite number".to_string());
+    }
+    if let Ok(s) = value.extract::<String>() {
+        return Ok(serde_json::Value::String(s));
+    }
+    Err("expected a string, number, bool or None".to_string())
+}
+
+///
 /// One autonomous belief as a typed dict.
 ///
 /// Field names are the contract, not the struct's serde layout: renaming a
@@ -529,27 +715,53 @@ impl PyYantrikDB {
         Ok(dict.into())
     }
 
-    /// Feed observed system events into the passive observer.
+    /// Feed observed system events into the passive observer of one namespace.
     ///
-    /// `events_json` is a JSON array of `SystemEvent`. Returns how many were
-    /// accepted. Intake only: events are recorded and the observer's counters
-    /// move; nothing is inferred from them here and no belief is formed.
+    /// `events` is a list of plain dicts:
+    /// `{"kind": "app_opened", "timestamp": 1.7e9, "app_id": 7}`. The kind and
+    /// field names are the `as_str` wire names, never the serde variant names,
+    /// so a Rust rename cannot silently break a host.
     ///
-    /// The observer had no producer surface from Python at all, so its buffer
-    /// stayed empty and every event-driven detector read nothing. This is the
-    /// missing intake, not a new mechanism.
-    fn observe_batch(slf: &Bound<'_, Self>, events_json: &str) -> PyResult<u32> {
-        let events: Vec<yantrikdb_core::SystemEvent> = serde_json::from_str(events_json)
-            .map_err(|e| PyValueError::new_err(format!("events json: {e}")))?;
-        Self::detached(slf, |db| db.observe_batch(events))
+    /// Validation is all-or-nothing: an unknown kind, an unknown field, a
+    /// missing or non-finite timestamp, or a non-dict element raises
+    /// `ValueError` naming the index, and nothing is written.
+    ///
+    /// `namespace` defaults to `default`; a blank namespace means `default`, and
+    /// surrounding whitespace is stripped.
+    #[pyo3(signature = (events, namespace = "default"))]
+    fn observe_batch(
+        slf: &Bound<'_, Self>,
+        events: &Bound<'_, PyAny>,
+        namespace: &str,
+    ) -> PyResult<u32> {
+        let events = events_from_py(events)?;
+        let namespace = scoped_namespace(namespace).to_string();
+        Self::detached(slf, move |db| db.observe_batch_in(&namespace, events))
     }
 
-    /// The observer's state as a dict: totals, drops, current rate, the most
-    /// active event kind, session duration, and the per-kind breakdown.
-    fn observer_summary(slf: &Bound<'_, Self>) -> PyResult<PyObject> {
+    /// Start a new observer session in one namespace.
+    ///
+    /// Without this the Python surface could never set `session_start`, so
+    /// `observer_summary` reported `session_duration_secs == 0.0` on every
+    /// store — a field that looked measured and was always zero.
+    #[pyo3(signature = (namespace = "default"))]
+    fn observer_start_session(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<()> {
+        let namespace = scoped_namespace(namespace).to_string();
+        Self::detached(slf, move |db| db.observer_start_session_for(&namespace))
+    }
+
+    /// The observer's state for one namespace as a dict.
+    ///
+    /// Every figure belongs to that namespace alone. `namespace` is echoed
+    /// normalised, so a caller that passed `""` can see it landed in `default`.
+    #[pyo3(signature = (namespace = "default"))]
+    fn observer_summary(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<PyObject> {
         let py = slf.py();
-        let summary = Self::detached(slf, |db| db.observer_summary())?;
+        let namespace = scoped_namespace(namespace).to_string();
+        let requested = namespace.clone();
+        let summary = Self::detached(slf, move |db| db.observer_summary_for(&requested))?;
         let dict = PyDict::new(py);
+        dict.set_item("namespace", namespace)?;
         dict.set_item("total_events", summary.total_events)?;
         dict.set_item("buffer_size", summary.buffer_size)?;
         dict.set_item("total_dropped", summary.total_dropped)?;
@@ -560,6 +772,7 @@ impl PyYantrikDB {
         )?;
         dict.set_item("session_duration_secs", summary.session_duration_secs)?;
         dict.set_item("pending_batch_count", summary.pending_batch_count)?;
+        dict.set_item("evicted_scopes", summary.evicted_scopes)?;
         // `{kind: count}` — the counter stays an int. A tuple of
         // (name, str(count)) made a numeric value a string, the kind of shape a
         // host parses once and then has to coerce everywhere it uses it.

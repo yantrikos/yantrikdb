@@ -1,7 +1,8 @@
 # Observer namespacing — design note (belief chain, slice 1)
 
-Status: proposal for review. No code in this note is merged; the intake API
-follows only after the open decisions below are settled.
+Status: **accepted** (review 6169879249) and implemented in this PR, except
+where §9 lists a decision that belongs to the maintainers. §10.2–4 describe what
+is now in the tree; slice 2 (formation) is still not started.
 
 Scope: how the passive observer's buffer, state and configuration become
 namespace-scoped end to end, so that belief formation can later fill

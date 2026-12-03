@@ -406,7 +406,10 @@ mod namespace_reader_tests {
             1000.0,
         )
         .in_namespace(namespace);
-        b.confidence = confidence;
+        // Through the setter: assigning `confidence` alone leaves the stage at
+        // `Hypothesis`, and a test on such a belief asserts on a state the
+        // engine itself would not produce.
+        b.set_confidence(confidence);
         b
     }
 
