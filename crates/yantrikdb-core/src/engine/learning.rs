@@ -774,7 +774,16 @@ impl YantrikDB {
                 // or a validation slot.
                 continue;
             }
-            let has_explicit = rows.iter().any(|r| r.source == "explicit");
+            // Only labels that appear in a pair the fit can actually train on
+            // count as explicit. An explicit label that only ever meets the
+            // same record is dropped as a self-pair (above) and contributes no
+            // gradient; counting it would lower the episode gate to 20, raise
+            // the episode weight to 1.0, loosen the drift bound to MAX_DELTA
+            // and let the episode trigger `explicit_regressed` — all on
+            // evidence the fit never sees.
+            let has_explicit = pairs.iter().any(|pair| {
+                rows[pair.pos].source == "explicit" || rows[pair.neg].source == "explicit"
+            });
             let episode_scale = if has_explicit {
                 1.0
             } else {
@@ -1199,6 +1208,178 @@ mod tests {
             "the label-only records must not count: {report:?}"
         );
         assert_eq!(db.load_learned_weights().unwrap().generation, 0);
+    }
+
+    /// One episode whose positive and negative labels sit on two different
+    /// records, so its pair is trainable.
+    fn inject_paired_episode(
+        db: &YantrikDB,
+        episode: &str,
+        rid_pos: &str,
+        rid_neg: &str,
+        source_pos: &str,
+        source_neg: &str,
+        ts: f64,
+    ) {
+        inject_impression(db, episode, rid_pos, 0, ts);
+        inject_impression(db, episode, rid_neg, 1, ts);
+        inject_label(db, episode, rid_pos, source_pos, 1, ts);
+        inject_label(db, episode, rid_neg, source_neg, -1, ts);
+    }
+
+    #[test]
+    fn diversity_is_counted_on_the_training_slice_after_the_split() {
+        // Reviewer's case: the training slice covers 5 records, validation
+        // brings 3 more, so a store-wide count reaches the bar of 8 while the
+        // fit can only train on 5. The gate must abstain — otherwise the fit
+        // is evaluated on records it was trained on.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..10 {
+            let ep = format!("train-{n:02}");
+            let pos = format!("t{}", n % 5);
+            let neg = format!("t{}", (n + 2) % 5);
+            inject_paired_episode(
+                &db,
+                &ep,
+                &pos,
+                &neg,
+                "explicit",
+                "explicit",
+                1_000_000.0 + n as f64,
+            );
+        }
+        for n in 0..10 {
+            let ep = format!("val-{n:02}");
+            let pos = format!("v{}", n % 3);
+            let neg = format!("v{}", (n + 1) % 3);
+            inject_paired_episode(
+                &db,
+                &ep,
+                &pos,
+                &neg,
+                "explicit",
+                "explicit",
+                2_000_000.0 + n as f64,
+            );
+        }
+        let store_wide: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(DISTINCT rid) FROM recall_impressions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(store_wide, 8, "the fixture must reach the bar store-wide");
+
+        let report = db.run_learning().unwrap();
+        assert_eq!(report.outcome, "insufficient_evidence", "{report:?}");
+        assert!(
+            report.detail.contains("rid diversity 5"),
+            "the gate must count the training slice: {report:?}"
+        );
+        assert_eq!(db.load_learned_weights().unwrap().generation, 0);
+    }
+
+    #[test]
+    fn eight_training_records_still_pass_the_diversity_gate() {
+        // Positive control for the test above: identical 20-episode shape, but
+        // the training slice itself covers 8 records. The fit has to get past
+        // the diversity gate (it may still be rejected on merit).
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..10 {
+            let ep = format!("train-{n:02}");
+            let pos = format!("t{}", n % 8);
+            let neg = format!("t{}", (n + 3) % 8);
+            inject_paired_episode(
+                &db,
+                &ep,
+                &pos,
+                &neg,
+                "explicit",
+                "explicit",
+                1_000_000.0 + n as f64,
+            );
+        }
+        for n in 0..10 {
+            let ep = format!("val-{n:02}");
+            let pos = format!("v{}", n % 3);
+            let neg = format!("v{}", (n + 1) % 3);
+            inject_paired_episode(
+                &db,
+                &ep,
+                &pos,
+                &neg,
+                "explicit",
+                "explicit",
+                2_000_000.0 + n as f64,
+            );
+        }
+
+        let report = db.run_learning().unwrap();
+        assert_ne!(report.outcome, "insufficient_evidence", "{report:?}");
+        assert!(
+            !report.detail.contains("rid diversity"),
+            "eight training records must clear the gate: {report:?}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_label_outside_the_used_pair_does_not_lower_the_episode_gate() {
+        // Reviewer's example: rid `a` gets an explicit +1 and a
+        // rejected_refine −1, rid `b` gets caller_used +1. The only usable
+        // pair is b+ against a−, which uses no explicit label. Twenty such
+        // episodes must not pass the explicit gate (20): they are
+        // implicit-only and need fifty.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for n in 0..20 {
+            let ep = format!("outside-{n:02}");
+            let ts = 1_000_000.0 + n as f64;
+            inject_impression(&db, &ep, "rid-a", 0, ts);
+            inject_impression(&db, &ep, "rid-b", 1, ts);
+            inject_label(&db, &ep, "rid-a", "explicit", 1, ts);
+            inject_label(&db, &ep, "rid-a", "rejected_refine", -1, ts);
+            inject_label(&db, &ep, "rid-b", "caller_used", 1, ts);
+        }
+
+        let report = db.run_learning().unwrap();
+        assert_eq!(report.outcome, "insufficient_evidence", "{report:?}");
+        assert!(
+            report.detail.contains("implicit-only path"),
+            "the episode is not explicit: {report:?}"
+        );
+        assert!(
+            report
+                .detail
+                .contains("20 preference-bearing episodes < 50"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn has_explicit_counts_only_labels_inside_used_pairs() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        // The explicit label only ever meets its own record, so its pair is
+        // dropped as a self-pair and the label is never trained on.
+        inject_impression(&db, "outside", "rid-a", 0, 1_000.0);
+        inject_impression(&db, "outside", "rid-b", 1, 1_000.0);
+        inject_label(&db, "outside", "rid-a", "explicit", 1, 1_000.0);
+        inject_label(&db, "outside", "rid-a", "rejected_refine", -1, 1_000.0);
+        inject_label(&db, "outside", "rid-b", "caller_used", 1, 1_000.0);
+        // Control: the explicit label is one side of a trainable pair.
+        inject_impression(&db, "inside", "rid-c", 0, 1_001.0);
+        inject_impression(&db, "inside", "rid-d", 1, 1_001.0);
+        inject_label(&db, "inside", "rid-c", "explicit", 1, 1_001.0);
+        inject_label(&db, "inside", "rid-d", "caller_used", -1, 1_001.0);
+
+        let loaded = db.load_preference_episodes().unwrap();
+        let by_id: HashMap<&str, &Episode> = loaded
+            .episodes
+            .iter()
+            .map(|e| (e.rows[0].episode_id.as_str(), e))
+            .collect();
+        assert!(!by_id["outside"].has_explicit);
+        assert!(by_id["inside"].has_explicit);
     }
 
     #[test]
