@@ -1427,7 +1427,19 @@ fn sentence_with<'a>(text: &'a str, token: &str) -> &'a str {
     let needle = token.to_lowercase();
     let mut start = 0usize;
     for (i, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | '\n') {
+        let boundary = match ch {
+            '!' | '?' | '\n' => true,
+            // A dot ends a sentence only when whitespace (or the text) follows.
+            // Inside a token it is part of the value: "gpt-4.1", "0.5". Splitting
+            // there lost the needle, the frame fell back to the whole document,
+            // and two unrelated surrounding sentences then hid the conflict.
+            '.' => text[i + 1..]
+                .chars()
+                .next()
+                .map_or(true, char::is_whitespace),
+            _ => false,
+        };
+        if boundary {
             let end = i + ch.len_utf8();
             let sentence = &text[start..end];
             if tokenize_words(sentence).contains(&needle) {
@@ -1445,7 +1457,25 @@ fn sentence_with<'a>(text: &'a str, token: &str) -> &'a str {
 
 /// Words that turn a value into a statement about a value *not* being there.
 const NEGATIONS: &[&str] = &[
-    "nicht", "kein", "keine", "keinen", "keiner", "ohne", "never", "not", "no",
+    "nicht", "kein", "keine", "keinen", "keiner", "ohne", "without", "never", "not", "no",
+];
+
+/// Negations that can stand *after* the value and still be about it.
+///
+/// `no`/`kein`/`ohne` are excluded here on purpose: after a value they quantify
+/// the noun behind them ("uses postgresql with no downtime"), they do not deny
+/// the value. `no longer` is handled as a phrase.
+const NEGATIONS_AFTER: &[&str] = &["nicht", "not", "never"];
+
+/// Function words that may stand between a value and a negation that applies to
+/// it ("google wird hier nicht genannt"). A content word or a preposition ends
+/// the scan, because from there the negation belongs to something else.
+const NEGATION_AUX: &[&str] = &[
+    "ist", "sind", "war", "waren", "wird", "werden", "wurde", "wurden", "hat", "haben", "hatte",
+    "hatten", "kann", "können", "konnte", "soll", "sollen", "sollte", "muss", "müssen", "darf",
+    "dürfen", "hier", "dort", "mehr", "länger", "bisher", "noch", "is", "are", "was", "were",
+    "will", "would", "has", "have", "had", "can", "could", "shall", "should", "may", "might",
+    "here", "there", "longer", "anymore", "yet",
 ];
 
 /// Whether the sentence that carries `token` negates it.
@@ -1461,16 +1491,39 @@ fn negates_the_value(text: &str, token: &str) -> bool {
             w.trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase()
         })
+        .filter(|w| !w.is_empty())
         .collect();
     let Some(pos) = words.iter().position(|w| *w == needle) else {
         return false;
     };
-    let after = &words[(pos + 1).min(words.len())..(pos + 5).min(words.len())];
-    let before = &words[pos.saturating_sub(2)..pos];
-    after
+
+    // "nicht postgresql", "no postgresql"
+    if words[pos.saturating_sub(2)..pos]
         .iter()
-        .chain(before.iter())
         .any(|w| NEGATIONS.contains(&w.as_str()))
+    {
+        return true;
+    }
+
+    // "… wird hier nicht genannt", "… is no longer used". Only function words
+    // may stand in between; the first content word or preposition ends the
+    // sentence's applicability to this value.
+    let mut i = pos + 1;
+    let end = (pos + 5).min(words.len());
+    while i < end {
+        let word = words[i].as_str();
+        if NEGATIONS_AFTER.contains(&word) {
+            return true;
+        }
+        if word == "no" && words.get(i + 1).map(String::as_str) == Some("longer") {
+            return true;
+        }
+        if !NEGATION_AUX.contains(&word) {
+            return false;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// How much the two sentences agree once the substituted values are removed.
@@ -2892,6 +2945,60 @@ mod namespace_scope_tests {
         assert!(
             is_substitution_conflict(&pairs, a, b),
             "one sentence of a longer memo is a claim; the rest is not part of its frame"
+        );
+    }
+
+    /// A negation behind a noun belongs to that noun. "… uses postgresql with
+    /// no downtime" says nothing about the database being absent, and must not
+    /// be excused as a negative statement.
+    #[test]
+    fn a_negation_that_modifies_another_noun_does_not_excuse_the_value() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "The billing service uses postgresql with no downtime.",
+                "The billing service uses mysql with no downtime."
+            ),
+            "`no` modifies downtime, not the database"
+        );
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "Der Dienst nutzt postgresql ohne Ausfallzeiten.",
+                "Der Dienst nutzt mysql ohne Ausfallzeiten."
+            ),
+            "`ohne` belongs to Ausfallzeiten, not to the database"
+        );
+    }
+
+    /// The value's sentence is found even when it ends without a terminator, and
+    /// even when the value itself contains a dot.
+    #[test]
+    fn the_frame_survives_an_unterminated_last_sentence_and_dotted_values() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "We cache widgets in redis and rebuild them nightly. The billing database is postgresql",
+                "We cache widgets in redis and rebuild them nightly. The billing database is mysql"
+            ),
+            "an unterminated last sentence must still be the frame"
+        );
+
+        // `gpt-4.1` must not be split at its own dot: the split loses the
+        // needle, the frame falls back to the whole document, and two different
+        // surrounding sentences then hide the conflict.
+        let pairs = category_pairs(&["gpt-4.1", "claude-3.5"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "The dashboard shows yesterday's numbers and the cache is warm. \
+                 The extraction model is gpt-4.1",
+                "The report lists open tickets and the deploy is green. \
+                 The extraction model is claude-3.5"
+            ),
+            "a dotted value belongs to one sentence"
         );
     }
 
