@@ -548,10 +548,12 @@ impl PyYantrikDB {
         )?;
         dict.set_item("session_duration_secs", summary.session_duration_secs)?;
         dict.set_item("pending_batch_count", summary.pending_batch_count)?;
-        let mut totals = Vec::with_capacity(summary.kind_totals.len());
+        // `{kind: count}` — the counter stays an int. A tuple of
+        // (name, str(count)) made a numeric value a string, the kind of shape a
+        // host parses once and then has to coerce everywhere it uses it.
+        let totals = PyDict::new(py);
         for (kind, n) in &summary.kind_totals {
-            let pair = pyo3::types::PyTuple::new(py, [event_kind_name(kind), n.to_string()])?;
-            totals.push(pair.into_any().unbind());
+            totals.set_item(event_kind_name(kind), *n)?;
         }
         dict.set_item("kind_totals", totals)?;
         Ok(dict.into())
