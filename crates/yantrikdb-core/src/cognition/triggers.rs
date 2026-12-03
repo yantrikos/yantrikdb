@@ -1323,73 +1323,165 @@ fn check_substitution_category_pair(
         .collect();
     hits.sort();
     for (ta, tb, cat_name) in hits {
-        // Two gates, because a shared vocabulary alone is only a context
-        // indicator: "postgresql as the index" and "mysql for the tests" share
-        // plenty of words while asserting different things. The frame check is
-        // the order-independent remainder of the sentence.
-        if shared_context_terms(prose_a, ta, prose_b, tb) >= MIN_SHARED_CONTEXT
-            && frame_similarity(prose_a, ta, prose_b, tb) >= MIN_FRAME_SIMILARITY
-        {
+        // A value inside a negated statement is not an assertion that this
+        // value is the one in use. Two documents that each say a provider is
+        // not named here are not contradicting each other; the shape turned up
+        // in the four-shape reproducer and would otherwise pass the frame
+        // check, because the sentence is identical apart from the value.
+        if negates_the_value(prose_a, ta) && negates_the_value(prose_b, tb) {
+            continue;
+        }
+        // One gate on the sentence that carries the value. The shared-word
+        // count that used to stand beside it read the same words as the frame:
+        // once both are scoped to one sentence, the count can only reach two
+        // when the ratio is already high, so it added no decision — and it
+        // rejected short memories ("the car is red today") that do state one
+        // claim with one value swapped.
+        if frame_similarity(prose_a, ta, prose_b, tb) >= MIN_FRAME_SIMILARITY {
             return Some((cat_name.clone(), ta.clone(), tb.clone()));
         }
     }
     None
 }
 
-/// How many content words around the two substituted tokens must agree before a
-/// category pair counts as a contradiction.
+/// Minimum containment of the two sentence frames once the substituted values
+/// are removed.
 ///
-/// Measured on 45 open conflicts (2026-11-25): with 2, none of the 45 passes and
-/// all three positive controls do. With 1 the rule stops discriminating.
-const MIN_SHARED_CONTEXT: usize = 2;
-
-/// Tokens examined on each side of the substituted term.
-const CONTEXT_WINDOW: usize = 10;
-
-/// Minimum Jaccard overlap of the two frames once the substituted values are
-/// removed. Measured on the pairs below: a reordered or clause-final variant of
-/// the same claim scores 1.0, the "same subject, different predicate" negative
-/// scores 0.44. 0.7 sits between them with margin on both sides.
+/// Measured, not chosen: a reordered or clause-final variant of the same claim
+/// scores 1.0, "Billing service database is postgresql." against the same
+/// sentence with an explanation added also scores 1.0, and the hard negative
+/// ("postgresql as the index" / "mysql for the tests") scores 0.67. 0.7 sits
+/// between them.
 const MIN_FRAME_SIMILARITY: f64 = 0.7;
 
 /// Remove fenced blocks and inline code spans. A token that only appears inside
 /// code is not a statement about the subject.
+///
+/// Three shapes that used to swallow prose: a stray backtick dropped the rest
+/// of its line, an unclosed fence dropped the rest of the document, and `~~~`
+/// fences were not recognised at all. Inline spans are only stripped when a
+/// closing backtick exists on the same line; a fence only when it closes, so a
+/// lone marker stays literal text.
 fn strip_code_context(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
+    let mut fence: Option<char> = None;
+    let mut pending = String::new();
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            out.push('\n');
-            continue;
-        }
-        if in_fence {
-            out.push('\n');
-            continue;
-        }
-        let mut in_inline = false;
-        for ch in line.chars() {
-            match ch {
-                '`' => in_inline = !in_inline,
-                _ if !in_inline => out.push(ch),
-                _ => {}
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        if let (Some(m), true) = (
+            marker,
+            trimmed.chars().take_while(|c| Some(*c) == marker).count() >= 3,
+        ) {
+            match fence {
+                None => {
+                    fence = Some(m);
+                    pending.clear();
+                }
+                Some(open) if open == m => {
+                    fence = None;
+                    pending.clear();
+                }
+                Some(_) => {
+                    // A different fence character inside a fence is code.
+                    pending.push_str(line);
+                    pending.push('\n');
+                }
             }
+            out.push('\n');
+            continue;
         }
+        if fence.is_some() {
+            pending.push_str(line);
+            pending.push('\n');
+            out.push('\n');
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else {
+                break;
+            };
+            out.push_str(&rest[..open]);
+            rest = &after[close + 1..];
+        }
+        out.push_str(rest);
         out.push('\n');
+    }
+    if fence.is_some() {
+        // An unclosed fence is not a code block: put its lines back as prose.
+        out.push_str(&pending);
     }
     out
 }
 
+/// The sentence that carries `token`, or the whole text when the token cannot
+/// be found in one. `.`, `!`, `?` and a newline end a sentence.
+///
+/// The frame has to be read on this slice, not on the whole document: one extra
+/// sentence of explanation was enough to push a real contradiction under the
+/// similarity bar, because two thirds of the compared vocabulary belonged to a
+/// statement that made no claim about the substituted value.
+fn sentence_with<'a>(text: &'a str, token: &str) -> &'a str {
+    let needle = token.to_lowercase();
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?' | '\n') {
+            let end = i + ch.len_utf8();
+            let sentence = &text[start..end];
+            if tokenize_words(sentence).contains(&needle) {
+                return sentence;
+            }
+            start = end;
+        }
+    }
+    let tail = &text[start..];
+    if tokenize_words(tail).contains(&needle) {
+        return tail;
+    }
+    text
+}
+
+/// Words that turn a value into a statement about a value *not* being there.
+const NEGATIONS: &[&str] = &[
+    "nicht", "kein", "keine", "keinen", "keiner", "ohne", "never", "not", "no",
+];
+
+/// Whether the sentence that carries `token` negates it.
+///
+/// Close to the value only: "Der Anbieter google wird hier nicht genannt" is
+/// about the naming, not about the provider being in use. A negation two
+/// clauses away says nothing about this value.
+fn negates_the_value(text: &str, token: &str) -> bool {
+    let needle = token.to_lowercase();
+    let words: Vec<String> = sentence_with(text, token)
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let Some(pos) = words.iter().position(|w| *w == needle) else {
+        return false;
+    };
+    let after = &words[(pos + 1).min(words.len())..(pos + 5).min(words.len())];
+    let before = &words[pos.saturating_sub(2)..pos];
+    after
+        .iter()
+        .chain(before.iter())
+        .any(|w| NEGATIONS.contains(&w.as_str()))
+}
+
 /// How much the two sentences agree once the substituted values are removed.
 ///
-/// The predecessor of this check compared the exact tokens that FOLLOW the
-/// value, which is positional: reordering the clause ("X runs on postgresql" /
-/// "on mysql runs X") or putting the value at the end of the sentence left
-/// nothing to compare and the conflict was silently dropped. Comparing the
-/// remaining frame is order-independent and still separates the hard negative
-/// ("postgresql as the index" / "mysql for the tests"): those two share the
-/// subject and the verb but differ in the object, which drags the Jaccard score
-/// under the threshold.
+/// The predecessor compared the content words of the whole text with Jaccard,
+/// so any extra sentence halved the score even when the two claims were the
+/// same. This compares the sentence that carries the value and measures how
+/// much of the shorter frame the longer one contains: added wording on one side
+/// ("… was migrated to mysql last week") no longer counts against the match,
+/// while a different predicate ("as the index" / "for the tests") still loses
+/// a third of the frame.
 fn frame_similarity(text_a: &str, token_a: &str, text_b: &str, token_b: &str) -> f64 {
     fn content(text: &str, token: &str) -> std::collections::HashSet<String> {
         text.split_whitespace()
@@ -1400,44 +1492,14 @@ fn frame_similarity(text_a: &str, token_a: &str, text_b: &str, token_b: &str) ->
             .filter(|w| w.len() >= 4 && w != token)
             .collect()
     }
-    let a = content(text_a, token_a);
-    let b = content(text_b, token_b);
+    let a = content(sentence_with(text_a, token_a), token_a);
+    let b = content(sentence_with(text_b, token_b), token_b);
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
     let inter = a.intersection(&b).count() as f64;
-    let union = a.union(&b).count() as f64;
-    inter / union
-}
-
-/// Count content words shared by the two token neighbourhoods.
-fn shared_context_terms(text_a: &str, token_a: &str, text_b: &str, token_b: &str) -> usize {
-    let ctx = |text: &str, token: &str| -> std::collections::HashSet<String> {
-        let words: Vec<String> = text
-            .split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .collect();
-        let mut out = std::collections::HashSet::new();
-        for (i, w) in words.iter().enumerate() {
-            if w != token {
-                continue;
-            }
-            let lo = i.saturating_sub(CONTEXT_WINDOW);
-            let hi = (i + 1 + CONTEXT_WINDOW).min(words.len());
-            for w2 in &words[lo..hi] {
-                if w2.len() >= 4 && w2 != token {
-                    out.insert(w2.clone());
-                }
-            }
-        }
-        out
-    };
-    ctx(text_a, token_a)
-        .intersection(&ctx(text_b, token_b))
-        .count()
+    let smaller = a.len().min(b.len()) as f64;
+    inter / smaller
 }
 
 #[cfg(test)]
@@ -2566,8 +2628,12 @@ mod substitution_semantics_tests {
             load_substitution_pairs(&*conn).unwrap()
         };
 
-        let text_a = "the car is red today and drives fast on the road";
-        let text_b = "the car is crimson today and drives fast on the road";
+        // The original texts. They were lengthened while the whole-document
+        // frame was in place, because a two-word frame could not clear the
+        // count gate; with the frame scoped to the sentence they pass as
+        // written, and a short memory is not excluded by accident.
+        let text_a = "the car is red today";
+        let text_b = "the car is crimson today";
         let a = tokenize_words(text_a);
         let b = tokenize_words(text_b);
         let hit = check_substitution_category_pair(&pairs, &a, &b, text_a, text_b);
@@ -2783,6 +2849,155 @@ mod namespace_scope_tests {
         );
     }
 
+    /// The three rows that the whole-document frame dropped: a real
+    /// contradiction with one clause of extra wording on a side.
+    #[test]
+    fn frame_survives_extra_wording_in_the_same_sentence() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        for (a, b) in [
+            (
+                "Billing service database is postgresql.",
+                "Billing service database is mysql. The migration was planned for the winter release.",
+            ),
+            (
+                "The primary database for the billing service is postgresql.",
+                "The primary database for the billing service was migrated to mysql last week.",
+            ),
+            (
+                "User prefers postgresql for new projects.",
+                "User now prefers mysql for all new projects going forward.",
+            ),
+            (
+                "Production database: mysql (main cluster).",
+                "Production database: postgresql (main cluster).",
+            ),
+        ] {
+            assert!(
+                is_substitution_conflict(&pairs, a, b),
+                "the same claim with extra wording must still be a conflict: {a} / {b}"
+            );
+        }
+    }
+
+    /// The window is the sentence, not the document: two memos whose other
+    /// sentences are about entirely different things still contradict each
+    /// other in the one sentence that names the value.
+    #[test]
+    fn the_frame_is_read_on_the_sentence_not_the_document() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        let a = "Billing database is postgresql. The dashboard is cached in redis \
+                 and rebuilt nightly by the report worker.";
+        let b = "Billing database is mysql. The search index is refreshed by the \
+                 ingestion job every morning.";
+        assert!(
+            is_substitution_conflict(&pairs, a, b),
+            "one sentence of a longer memo is a claim; the rest is not part of its frame"
+        );
+    }
+
+    /// The 12-02 reproducer, verbatim: four unrelated shapes in two documents
+    /// used to collapse into one contradiction, because the category lookup
+    /// pairs any two values of a slot regardless of what the sentences say.
+    #[test]
+    fn repro_four_unrelated_shapes_are_not_a_contradiction() {
+        let mut pairs = std::collections::HashMap::new();
+        pairs.insert(
+            ("meta".to_string(), "openai".to_string()),
+            "llm_providers".to_string(),
+        );
+        pairs.insert(
+            ("data".to_string(), "backend".to_string()),
+            "roles".to_string(),
+        );
+        pairs.insert(
+            ("doi".to_string(), "arxiv".to_string()),
+            "reference_hosts".to_string(),
+        );
+        pairs.insert(
+            ("google".to_string(), "deepseek".to_string()),
+            "llm_providers".to_string(),
+        );
+
+        let a = "Die Spalte meta speichert Abmessungen. Ein Beispiel zeigt curl --data \
+                 im Handbuch. Der Artikel ist unter doi registriert. Der Anbieter google \
+                 wird hier nicht genannt.";
+        let b = "Der Anbieter openai rechnet die Zusammenfassung. Der Backend-Dienst \
+                 laeuft lokal. Das Preprint liegt bei arxiv. Der Anbieter deepseek wird \
+                 hier nicht genannt.";
+
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "four unrelated shapes collapsed into one contradiction"
+        );
+    }
+
+    /// A value inside a negated statement is not an assertion about which value
+    /// is in use. Without this, the reproducer's last sentence pair passes the
+    /// frame check, because the sentence is identical apart from the value.
+    #[test]
+    fn a_negated_value_is_not_a_claim() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(!is_substitution_conflict(
+            &pairs,
+            "Der Anbieter postgresql wird hier nicht genannt.",
+            "Der Anbieter mysql wird hier nicht genannt."
+        ));
+        // Control: the same sentences as assertions are a contradiction.
+        assert!(is_substitution_conflict(
+            &pairs,
+            "Der Anbieter postgresql wird hier genannt.",
+            "Der Anbieter mysql wird hier genannt."
+        ));
+    }
+
+    /// `meta` the column and `meta` the company are the same token and not the
+    /// same subject.
+    #[test]
+    fn a_field_name_that_is_also_a_product_name_is_not_a_subject_match() {
+        let pairs = category_pairs(&["meta", "google"]);
+        let a = "Die Spalte meta speichert die Abmessungen eines Datensatzes und ist indiziert.";
+        let b = "Die Firma meta kauft google und stellt Brillen her.";
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "a column name is not the company that shares its spelling"
+        );
+    }
+
+    /// Two chunks of the same document: different vocabulary, same source.
+    #[test]
+    fn two_chunks_of_one_document_are_not_a_contradiction() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        let a =
+            "Abschnitt eins beschreibt den Aufbau des Berichts und nennt postgresql als Ablage.";
+        let b = "Abschnitt zwei beschreibt die Migration des Berichts auf mysql und die Rollback-Regeln.";
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "two sections of one file are not two claims about one slot"
+        );
+    }
+
+    /// Production code-stripping is load-bearing: with the code span left in,
+    /// this pair passes both the frame and the category check.
+    #[test]
+    fn code_stripping_is_what_keeps_this_pair_apart() {
+        let pairs = category_pairs(&["backend", "data"]);
+        let a = "Der Client schickt die Nutzlast im backend und wartet auf die Antwort.";
+        let b = "Der Client schickt die Nutzlast im `--data` und wartet auf die Antwort.";
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "the token exists only inside a code span"
+        );
+
+        // Without stripping, the same pair is a conflict — that is the guard
+        // this test exists for.
+        let raw_a = tokenize_words(a);
+        let raw_b = tokenize_words(b);
+        assert!(
+            check_substitution_category_pair(&pairs, &raw_a, &raw_b, a, b).is_some(),
+            "the fixture must actually exercise the category pair"
+        );
+    }
+
     /// A token that only exists inside code is a value of the implementation,
     /// not a statement about the subject.
     #[test]
@@ -2801,6 +3016,31 @@ mod namespace_scope_tests {
         assert!(out.contains("tail"));
         assert!(!out.contains("python"), "fenced block kept: {out}");
         assert!(!out.contains("inline"), "inline span kept: {out}");
+    }
+
+    /// Three shapes that used to swallow prose: a stray backtick, an unclosed
+    /// fence, and a `~~~` fence.
+    #[test]
+    fn strip_code_context_keeps_prose_it_cannot_classify() {
+        let stray = strip_code_context("prose `unclosed rest of line\nnext line");
+        assert!(
+            stray.contains("rest of line"),
+            "stray backtick ate the line: {stray}"
+        );
+        assert!(stray.contains("next line"));
+
+        let unclosed = strip_code_context("before\n```\nstill prose\nafter");
+        assert!(
+            unclosed.contains("still prose"),
+            "unclosed fence ate the document: {unclosed}"
+        );
+
+        let tilde = strip_code_context("alpha\n~~~\nfenced code\n~~~\nbeta");
+        assert!(
+            !tilde.contains("fenced code"),
+            "~~~ fence not recognised: {tilde}"
+        );
+        assert!(tilde.contains("alpha") && tilde.contains("beta"));
     }
 
     /// The rule matrix, as one table: every row is a decision the gate makes.
