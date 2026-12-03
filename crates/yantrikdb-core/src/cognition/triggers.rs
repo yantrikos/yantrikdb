@@ -360,11 +360,14 @@ fn check_redundancy_in_namespace(
         load_substitution_pairs(&*conn)?
     };
 
-    // Tokenise each row ONCE. The pair loop used to do this per pair: two ADR
-    // documents carry ~2,500 distinct tokens each, and 435 pairs tokenised the
-    // same 30 texts 29 times over.
+    // Prose only: a token inside a code fence or an inline span is a value of
+    // the implementation, not a statement about the subject. `--data` is not a
+    // claim about a data layer, and a selector like `[data-provider=basic]` is
+    // not a preference. Both the token sets and the frame checks below work on
+    // the stripped text.
+    let prose: Vec<String> = rows.iter().map(|r| strip_code_context(&r.1)).collect();
     let word_sets: Vec<std::collections::HashSet<String>> =
-        rows.iter().map(|r| tokenize_words(&r.1)).collect();
+        prose.iter().map(|p| tokenize_words(p)).collect();
 
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
@@ -451,6 +454,8 @@ fn check_redundancy_in_namespace(
                     &substitution_pairs,
                     &word_sets[i],
                     &word_sets[j],
+                    &prose[i],
+                    &prose[j],
                 ) {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
@@ -526,6 +531,8 @@ fn check_redundancy_in_namespace(
                     &substitution_pairs,
                     &word_sets[i],
                     &word_sets[j],
+                    &prose[i],
+                    &prose[j],
                 ) {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -1274,10 +1281,19 @@ fn load_substitution_pairs(
 
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
+///
+/// The category lookup alone answers "do both texts name a value of the same
+/// exclusive slot". That is necessary and not sufficient: two documents that
+/// each merely mention a provider are two documents, not one contradiction.
+/// A substitution counts only when the two occurrences agree on their
+/// surroundings — shared context vocabulary *and* a shared frame once the
+/// substituted values are removed.
 fn check_substitution_category_pair(
     pairs: &std::collections::HashMap<(String, String), String>,
     words_a: &std::collections::HashSet<String>,
     words_b: &std::collections::HashSet<String>,
+    prose_a: &str,
+    prose_b: &str,
 ) -> Option<(String, String, String)> {
     // Iterate the substitution pairs, not the token cross-product.
     //
@@ -1306,10 +1322,122 @@ fn check_substitution_category_pair(
         .map(|((ta, tb), cat)| (ta, tb, cat))
         .collect();
     hits.sort();
-    if let Some((ta, tb, cat_name)) = hits.into_iter().next() {
-        return Some((cat_name.clone(), ta.clone(), tb.clone()));
+    for (ta, tb, cat_name) in hits {
+        // Two gates, because a shared vocabulary alone is only a context
+        // indicator: "postgresql as the index" and "mysql for the tests" share
+        // plenty of words while asserting different things. The frame check is
+        // the order-independent remainder of the sentence.
+        if shared_context_terms(prose_a, ta, prose_b, tb) >= MIN_SHARED_CONTEXT
+            && frame_similarity(prose_a, ta, prose_b, tb) >= MIN_FRAME_SIMILARITY
+        {
+            return Some((cat_name.clone(), ta.clone(), tb.clone()));
+        }
     }
     None
+}
+
+/// How many content words around the two substituted tokens must agree before a
+/// category pair counts as a contradiction.
+///
+/// Measured on 45 open conflicts (2026-11-25): with 2, none of the 45 passes and
+/// all three positive controls do. With 1 the rule stops discriminating.
+const MIN_SHARED_CONTEXT: usize = 2;
+
+/// Tokens examined on each side of the substituted term.
+const CONTEXT_WINDOW: usize = 10;
+
+/// Minimum Jaccard overlap of the two frames once the substituted values are
+/// removed. Measured on the pairs below: a reordered or clause-final variant of
+/// the same claim scores 1.0, the "same subject, different predicate" negative
+/// scores 0.44. 0.7 sits between them with margin on both sides.
+const MIN_FRAME_SIMILARITY: f64 = 0.7;
+
+/// Remove fenced blocks and inline code spans. A token that only appears inside
+/// code is not a statement about the subject.
+fn strip_code_context(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if in_fence {
+            out.push('\n');
+            continue;
+        }
+        let mut in_inline = false;
+        for ch in line.chars() {
+            match ch {
+                '`' => in_inline = !in_inline,
+                _ if !in_inline => out.push(ch),
+                _ => {}
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// How much the two sentences agree once the substituted values are removed.
+///
+/// The predecessor of this check compared the exact tokens that FOLLOW the
+/// value, which is positional: reordering the clause ("X runs on postgresql" /
+/// "on mysql runs X") or putting the value at the end of the sentence left
+/// nothing to compare and the conflict was silently dropped. Comparing the
+/// remaining frame is order-independent and still separates the hard negative
+/// ("postgresql as the index" / "mysql for the tests"): those two share the
+/// subject and the verb but differ in the object, which drags the Jaccard score
+/// under the threshold.
+fn frame_similarity(text_a: &str, token_a: &str, text_b: &str, token_b: &str) -> f64 {
+    fn content(text: &str, token: &str) -> std::collections::HashSet<String> {
+        text.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| w.len() >= 4 && w != token)
+            .collect()
+    }
+    let a = content(text_a, token_a);
+    let b = content(text_b, token_b);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(&b).count() as f64;
+    let union = a.union(&b).count() as f64;
+    inter / union
+}
+
+/// Count content words shared by the two token neighbourhoods.
+fn shared_context_terms(text_a: &str, token_a: &str, text_b: &str, token_b: &str) -> usize {
+    let ctx = |text: &str, token: &str| -> std::collections::HashSet<String> {
+        let words: Vec<String> = text
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .collect();
+        let mut out = std::collections::HashSet::new();
+        for (i, w) in words.iter().enumerate() {
+            if w != token {
+                continue;
+            }
+            let lo = i.saturating_sub(CONTEXT_WINDOW);
+            let hi = (i + 1 + CONTEXT_WINDOW).min(words.len());
+            for w2 in &words[lo..hi] {
+                if w2.len() >= 4 && w2 != token {
+                    out.insert(w2.clone());
+                }
+            }
+        }
+        out
+    };
+    ctx(text_a, token_a)
+        .intersection(&ctx(text_b, token_b))
+        .count()
 }
 
 #[cfg(test)]
@@ -2438,17 +2566,21 @@ mod substitution_semantics_tests {
             load_substitution_pairs(&*conn).unwrap()
         };
 
-        let a = tokenize_words("the car is red today");
-        let b = tokenize_words("the car is crimson today");
-        let hit = check_substitution_category_pair(&pairs, &a, &b);
+        let text_a = "the car is red today and drives fast on the road";
+        let text_b = "the car is crimson today and drives fast on the road";
+        let a = tokenize_words(text_a);
+        let b = tokenize_words(text_b);
+        let hit = check_substitution_category_pair(&pairs, &a, &b, text_a, text_b);
         assert!(hit.is_some(), "red vs crimson is a substitution");
         assert_eq!(hit.unwrap().0, "colour");
 
         // Both texts carry both tokens: nothing differs, no substitution.
-        let a2 = tokenize_words("red and crimson");
-        let b2 = tokenize_words("crimson and red");
+        let both_a = "red and crimson both describe the car today";
+        let both_b = "crimson and red both describe the car today";
+        let a2 = tokenize_words(both_a);
+        let b2 = tokenize_words(both_b);
         assert!(
-            check_substitution_category_pair(&pairs, &a2, &b2).is_none(),
+            check_substitution_category_pair(&pairs, &a2, &b2, both_a, both_b).is_none(),
             "shared tokens must not match"
         );
     }
@@ -2557,5 +2689,189 @@ mod namespace_scope_tests {
             vec!["alpha".to_string(), "beta".to_string()],
             "each namespace gets its own trigger, labelled"
         );
+    }
+
+    // ── Substitution gate: subject/frame ──────────────────────────────────
+    //
+    // The category lookup alone pairs any two documents that each name a value
+    // of the same exclusive slot. These tests pin the predicate that has to
+    // hold on top of it: share the surroundings, and share the frame once the
+    // substituted values are removed.
+
+    /// An in-memory pair table for one exclusive category.
+    fn category_pairs(members: &[&str]) -> std::collections::HashMap<(String, String), String> {
+        let mut out = std::collections::HashMap::new();
+        for a in members {
+            for b in members {
+                if a != b {
+                    out.insert(((*a).to_string(), (*b).to_string()), "slot".to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// The production call path: strip code, tokenise, then judge.
+    fn is_substitution_conflict(
+        pairs: &std::collections::HashMap<(String, String), String>,
+        a: &str,
+        b: &str,
+    ) -> bool {
+        let prose_a = strip_code_context(a);
+        let prose_b = strip_code_context(b);
+        check_substitution_category_pair(
+            pairs,
+            &tokenize_words(&prose_a),
+            &tokenize_words(&prose_b),
+            &prose_a,
+            &prose_b,
+        )
+        .is_some()
+    }
+
+    /// Recall control: the same statement with one value swapped is a conflict,
+    /// wherever the value sits in the sentence.
+    #[test]
+    fn same_frame_different_value_is_a_conflict() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        for (a, b) in [
+            (
+                "Der Datenbank-Provider fuer den Index ist postgresql und laeuft auf demselben Host wie der Agent.",
+                "Der Datenbank-Provider fuer den Index ist mysql und laeuft auf demselben Host wie der Agent.",
+            ),
+            (
+                "Postgresql dient als Index fuer die Suche.",
+                "Mysql dient als Index fuer die Suche.",
+            ),
+            (
+                "Der Index laeuft auf postgresql und wird naechtlich neu gebaut.",
+                "Auf mysql laeuft der Index und wird naechtlich neu gebaut.",
+            ),
+            (
+                "Fuer den Suchindex im Nachtlauf verwenden wir seit dem Umbau postgresql.",
+                "Fuer den Suchindex im Nachtlauf verwenden wir seit dem Umbau mysql.",
+            ),
+        ] {
+            assert!(
+                is_substitution_conflict(&pairs, a, b),
+                "same frame, one value swapped must be a conflict: {a} / {b}"
+            );
+        }
+    }
+
+    /// Precision control: both documents name a value of the slot, but they are
+    /// about different subjects. This is the 45/45 false-positive class the
+    /// category lookup produced on its own.
+    #[test]
+    fn same_category_different_subject_is_not_a_conflict() {
+        let pairs = category_pairs(&["openai", "google"]);
+        let a = "Die Pruefschicht klassifiziert Freigaben und nutzt dafuer openai als Modell.";
+        let b =
+            "Der Routenplaner zeigt Karten; google liefert die Daten und wird dafuer angefragt.";
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "two documents that each merely name a provider are two documents"
+        );
+
+        // And the difference is the predicate, not the subject.
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        let a = "Die Engine nutzt postgresql als Index und laeuft auf demselben Host.";
+        let b = "Die Engine nutzt mysql fuer die Tests und laeuft auf einem anderen Host.";
+        assert!(
+            !is_substitution_conflict(&pairs, a, b),
+            "same subject, different predicate is not a substitution"
+        );
+    }
+
+    /// A token that only exists inside code is a value of the implementation,
+    /// not a statement about the subject.
+    #[test]
+    fn code_only_token_is_not_a_substitution() {
+        let pairs = category_pairs(&["backend", "data"]);
+        let a = "Ein Backend, mehrere KI-Clients: die Produktform ist ein MCP-Server.";
+        let b = "Der vorbereitete Skill ruft `curl --data @payload.json` auf und wird als hostile bewertet.";
+        assert!(!is_substitution_conflict(&pairs, a, b));
+    }
+
+    #[test]
+    fn strip_code_context_drops_fences_and_inline_spans() {
+        let text = "prose one\n```\npython = 1\n```\nprose `inline` tail";
+        let out = strip_code_context(text);
+        assert!(out.contains("prose one"));
+        assert!(out.contains("tail"));
+        assert!(!out.contains("python"), "fenced block kept: {out}");
+        assert!(!out.contains("inline"), "inline span kept: {out}");
+    }
+
+    /// The rule matrix, as one table: every row is a decision the gate makes.
+    /// A false negative loses a real contradiction; a false positive brings
+    /// back the false alarms this change exists to remove.
+    #[test]
+    fn substitution_rule_matrix() {
+        let pairs = category_pairs(&[
+            "postgresql",
+            "mysql",
+            "bge-m3",
+            "e5-large",
+            "python",
+            "rust",
+            "openai",
+            "google",
+        ]);
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "Der Datenbank-Provider fuer den Index ist postgresql und laeuft lokal.",
+                "Der Datenbank-Provider fuer den Index ist mysql und laeuft lokal.",
+                true,
+            ),
+            (
+                "Als Embedding-Modell nutzt der Agent bge-m3 mit 1024 Dimensionen.",
+                "Als Embedding-Modell nutzt der Agent e5-large mit 1024 Dimensionen.",
+                true,
+            ),
+            (
+                "Die Engine ist in python geschrieben und wird als Wheel verteilt.",
+                "Die Engine ist in rust geschrieben und wird als Wheel verteilt.",
+                true,
+            ),
+            (
+                "Als Fallback fuer das Summary-Modell ist openai konfiguriert worden.",
+                "Als Fallback fuer das Summary-Modell ist google konfiguriert worden.",
+                true,
+            ),
+            (
+                "Das Regelwerk zur Freigabe: die Pruefschicht sitzt vor jeder Agentenaktion.",
+                "Google liefert die Karten fuer den Routenplaner und wird dafuer angefragt.",
+                false,
+            ),
+            (
+                "Ein Backend, mehrere KI-Clients: die Produktform ist ein MCP-Server.",
+                "Der vorbereitete Skill ruft `curl --data @payload.json` auf.",
+                false,
+            ),
+            (
+                "Der Swap ist voll, obwohl die Prozesse wenig Speicher erklaeren.",
+                "Google raet allgemein zur Kombination aus Datei-Gedaechtnis und Plugin.",
+                false,
+            ),
+            (
+                "Die Engine nutzt postgresql als Index und laeuft auf demselben Host.",
+                "Die Engine nutzt mysql fuer die Tests und laeuft auf einem anderen Host.",
+                false,
+            ),
+            (
+                "Der Bericht beschreibt das Vorgehen und die Messung im Detail.",
+                "Im Skript steht ```python\nimport rust_helper\n``` fuer den Aufruf.",
+                false,
+            ),
+        ];
+        let mut misses = Vec::new();
+        for (a, b, expected) in cases {
+            let hit = is_substitution_conflict(&pairs, a, b);
+            if hit != *expected {
+                misses.push(format!("expected {expected}: {a} / {b}"));
+            }
+        }
+        assert!(misses.is_empty(), "rule matrix failures: {misses:#?}");
     }
 }
