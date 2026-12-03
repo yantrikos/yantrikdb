@@ -113,6 +113,11 @@ impl YantrikDB {
         &self,
         namespace: &str,
     ) -> Result<Vec<AutonomousBelief>> {
+        // The engine rule at both ends of the reader: blank means `default`,
+        // and a whitespace scope is not a scope of its own. Without this a
+        // caller that passed "" got an empty list from a store that holds the
+        // beliefs under `default`.
+        let namespace = super::record::normalize_namespace(namespace);
         let store = self.load_belief_store()?;
         Ok(store
             .established()
@@ -124,6 +129,7 @@ impl YantrikDB {
 
     /// The same reader for every stage, still scoped to one namespace.
     pub fn get_autonomous_beliefs(&self, namespace: &str) -> Result<Vec<AutonomousBelief>> {
+        let namespace = super::record::normalize_namespace(namespace);
         let store = self.load_belief_store()?;
         Ok(store
             .iter()
@@ -244,6 +250,41 @@ mod tests {
         // Verify persistence
         let (total, _, _) = db.belief_store_stats().unwrap();
         assert!(total > 0);
+    }
+
+    /// The engine rule is that blank means `default` (`normalize_namespace`).
+    /// The reader compared the raw string, so a host that passed "" got an
+    /// empty list from a store whose beliefs live under `default` — a scoped
+    /// reader that answers "nothing here" for its own scope.
+    #[test]
+    fn a_blank_namespace_reads_the_default_scope() {
+        let db = test_db();
+        let events: Vec<SystemEvent> = (0..10)
+            .map(|i| {
+                SystemEvent::new(
+                    ts(i as f64),
+                    SystemEventData::AppSequence {
+                        from_app: 14,
+                        to_app: 20,
+                        gap_ms: 3000,
+                    },
+                )
+            })
+            .collect();
+        db.observe_batch(events).unwrap();
+        db.form_autonomous_beliefs().unwrap();
+
+        let default_hits = db.get_autonomous_beliefs("default").unwrap();
+        assert!(!default_hits.is_empty(), "the fixture must form beliefs");
+        assert_eq!(
+            db.get_autonomous_beliefs("").unwrap().len(),
+            default_hits.len()
+        );
+        assert_eq!(
+            db.get_autonomous_beliefs("   ").unwrap().len(),
+            default_hits.len(),
+            "whitespace is not a namespace of its own"
+        );
     }
 
     #[test]

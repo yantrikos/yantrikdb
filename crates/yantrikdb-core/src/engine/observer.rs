@@ -19,6 +19,18 @@ const OBSERVER_BUFFER_META_KEY: &str = "event_observer_buffer";
 /// Meta key for persisted observer config.
 const OBSERVER_CONFIG_META_KEY: &str = "event_observer_config";
 
+/// A persisted observer document that no longer deserialises.
+///
+/// Same variant the loaders used before the guard was held across the write,
+/// so callers that matched on it keep matching.
+fn meta_decode_error(e: serde_json::Error) -> crate::error::YantrikDbError {
+    crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn meta_encode_error(e: serde_json::Error) -> crate::error::YantrikDbError {
+    crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
 impl YantrikDB {
     // ── Persistence ──
 
@@ -121,46 +133,73 @@ impl YantrikDB {
     ///
     /// Returns `true` if the event was accepted.
     pub fn observe(&self, event: SystemEvent) -> Result<bool> {
-        let mut buffer = self.load_event_buffer()?;
-        let mut state = self.load_observer_state()?;
-
-        let accepted = observe_event(event, &mut buffer, &mut state);
-
-        // Auto-flush if thresholds met
-        let ts = now();
-        if needs_flush(&state, ts) {
-            mark_flushed(&mut state, ts);
-            self.save_event_buffer(&buffer)?;
-        }
-
-        self.save_observer_state(&state)?;
-
-        // Only save buffer if we didn't just flush (avoid double-write)
-        if state.pending_batch_count > 0 {
-            self.save_event_buffer(&buffer)?;
-        }
-
-        Ok(accepted)
+        self.update_observer(|buffer, state| {
+            let accepted = observe_event(event, buffer, state);
+            let ts = now();
+            let flushed = needs_flush(state, ts);
+            if flushed {
+                mark_flushed(state, ts);
+            }
+            // Only save the buffer on a flush or with a pending batch: the
+            // state is a small document, the buffer is the 10K-event ring.
+            (accepted, flushed || state.pending_batch_count > 0)
+        })
     }
 
     /// Observe multiple events in a batch (more efficient than individual calls).
     pub fn observe_batch(&self, events: Vec<SystemEvent>) -> Result<u32> {
-        let mut buffer = self.load_event_buffer()?;
-        let mut state = self.load_observer_state()?;
-
-        let mut accepted = 0u32;
-        for event in events {
-            if observe_event(event, &mut buffer, &mut state) {
-                accepted += 1;
+        self.update_observer(|buffer, state| {
+            let mut accepted = 0u32;
+            for event in events {
+                if observe_event(event, buffer, state) {
+                    accepted += 1;
+                }
             }
+            mark_flushed(state, now());
+            (accepted, true)
+        })
+    }
+
+    /// One guarded read-modify-write over buffer and state.
+    ///
+    /// Load and save used to take the connection lock separately, so two
+    /// callers could both read the same state and the later write silently
+    /// dropped the earlier batch — a lost update with no error and no trace.
+    /// The guard is now held across the whole operation, which also makes the
+    /// two writes land together: state and buffer cannot disagree about which
+    /// events were counted.
+    ///
+    /// The `save_*` methods re-acquire the lock and would deadlock here, so the
+    /// writes go through this same guard.
+    fn update_observer<T>(
+        &self,
+        apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
+    ) -> Result<T> {
+        let conn = self.conn();
+        let mut buffer: EventBuffer = match Self::get_meta(&conn, OBSERVER_BUFFER_META_KEY)? {
+            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
+            None => EventBuffer::new(10_000),
+        };
+        let mut state: ObserverState = match Self::get_meta(&conn, OBSERVER_STATE_META_KEY)? {
+            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
+            None => ObserverState::new(),
+        };
+
+        let (out, write_buffer) = apply(&mut buffer, &mut state);
+
+        let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![OBSERVER_STATE_META_KEY, state_json],
+        )?;
+        if write_buffer {
+            let buffer_json = serde_json::to_string(&buffer).map_err(meta_encode_error)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![OBSERVER_BUFFER_META_KEY, buffer_json],
+            )?;
         }
-
-        let ts = now();
-        mark_flushed(&mut state, ts);
-        self.save_observer_state(&state)?;
-        self.save_event_buffer(&buffer)?;
-
-        Ok(accepted)
+        Ok(out)
     }
 
     /// Start a new observer session (e.g., on login/boot).
@@ -316,6 +355,49 @@ mod tests {
         let state = db.load_observer_state().unwrap();
         assert_eq!(state.counters.total(EventKind::AppOpened), 2);
         assert_eq!(state.counters.total(EventKind::AppClosed), 1);
+    }
+
+    /// Regression: load/mutate/save took the connection lock three times, so
+    /// two concurrent batches could read the same state and the later write
+    /// dropped the earlier one — silently, with the counters short by exactly
+    /// one batch and no error anywhere.
+    #[test]
+    fn concurrent_batches_do_not_lose_events() {
+        use std::sync::Arc;
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 25;
+
+        let db = Arc::new(test_db());
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..PER_THREAD {
+                    db.observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: 1 })])
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let summary = db.observer_summary().unwrap();
+        assert_eq!(
+            summary.total_events,
+            (THREADS * PER_THREAD) as u64,
+            "an accepted batch must be in the state document"
+        );
+        assert_eq!(
+            summary.buffer_size,
+            THREADS * PER_THREAD,
+            "state and buffer must not disagree about which events were counted"
+        );
+        let state = db.load_observer_state().unwrap();
+        assert_eq!(
+            state.counters.total(EventKind::AppOpened),
+            (THREADS * PER_THREAD) as u64
+        );
     }
 
     #[test]

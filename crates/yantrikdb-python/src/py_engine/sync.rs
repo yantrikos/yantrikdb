@@ -26,24 +26,35 @@ fn task_to_dict(py: Python<'_>, t: &yantrikdb_core::Task) -> PyResult<PyObject> 
 /// Written per type rather than generically: `serde` itself is not a direct
 /// dependency of this crate, and a `T: serde::Serialize` bound would need it.
 fn event_kind_name(k: &yantrikdb_core::EventKind) -> String {
-    serde_json::to_value(k)
-        .ok()
-        .and_then(|j| j.as_str().map(str::to_string))
-        .unwrap_or_default()
+    k.as_str().to_string()
 }
 
 fn belief_category_name(c: &yantrikdb_core::BeliefCategory) -> String {
-    serde_json::to_value(c)
-        .ok()
-        .and_then(|j| j.as_str().map(str::to_string))
-        .unwrap_or_default()
+    c.as_str().to_string()
 }
 
+/// Stage names are spelled out rather than derived from the serde layout: the
+/// wire names are `hypothesis`/`emerging`/…, and a variant rename in Rust must
+/// not rename a key a host parses.
 fn belief_stage_name(s: &yantrikdb_core::BeliefStage) -> String {
-    serde_json::to_value(s)
-        .ok()
-        .and_then(|j| j.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{s:?}"))
+    use yantrikdb_core::BeliefStage::*;
+    match s {
+        Hypothesis => "hypothesis",
+        Emerging => "emerging",
+        Established => "established",
+        Certain => "certain",
+        Dying => "dying",
+    }
+    .to_string()
+}
+
+/// The engine's rule, at the boundary: blank means `default`.
+fn scoped_namespace(namespace: &str) -> &str {
+    if namespace.trim().is_empty() {
+        "default"
+    } else {
+        namespace.trim()
+    }
 }
 
 /// One autonomous belief as a typed dict.
@@ -64,7 +75,8 @@ fn autonomous_belief_to_dict(
     d.set_item("contradicting_observations", b.contradicting_observations)?;
     d.set_item("formed_at", b.formed_at)?;
     d.set_item("last_updated", b.last_updated)?;
-    d.set_item("dedup_key", &b.dedup_key)?;
+    // `dedup_key` is deliberately not exported: it is the store's internal
+    // identity, and a prefix-based one at that. Identity is (namespace, key).
     Ok(d.into())
 }
 #[pymethods]
@@ -569,7 +581,10 @@ impl PyYantrikDB {
     #[pyo3(signature = (namespace = "default"))]
     fn autonomous_beliefs(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<Vec<PyObject>> {
         let py = slf.py();
-        let beliefs = Self::detached(slf, |db| db.get_established_autonomous_beliefs(namespace))?;
+        let namespace = scoped_namespace(namespace).to_string();
+        let beliefs = Self::detached(slf, move |db| {
+            db.get_established_autonomous_beliefs(&namespace)
+        })?;
         beliefs
             .iter()
             .map(|b| autonomous_belief_to_dict(py, b))
