@@ -113,8 +113,21 @@ pub struct AutonomousBelief {
     pub last_updated: f64,
     /// The dedup key — prevents duplicate beliefs about the same pattern.
     pub dedup_key: String,
+    /// The namespace this belief belongs to.
+    ///
+    /// The store is one JSON blob, so without a per-belief namespace the
+    /// reader would hand an agent beliefs formed in someone else's scope.
+    /// `default` is the value an older blob deserialises to, which keeps
+    /// existing stores readable and keeps their beliefs in one scope.
+    #[serde(default = "default_belief_namespace")]
+    pub namespace: String,
     /// Quantitative evidence (category-specific).
     pub evidence: BeliefEvidence,
+}
+
+/// Namespace assigned to beliefs stored before the field existed.
+pub fn default_belief_namespace() -> String {
+    "default".to_string()
 }
 
 /// Category-specific evidence backing a belief.
@@ -178,8 +191,21 @@ impl AutonomousBelief {
             formed_at: now,
             last_updated: now,
             dedup_key,
+            namespace: default_belief_namespace(),
             evidence,
         }
+    }
+
+    /// Place this belief in a namespace. The dedup key is namespaced too, so a
+    /// pattern seen in two scopes yields two beliefs rather than one that
+    /// silently belongs to whichever scope wrote last.
+    pub fn in_namespace(mut self, namespace: &str) -> Self {
+        if !namespace.is_empty() && namespace != self.namespace {
+            self.dedup_key = format!("{namespace}:{}", self.dedup_key);
+            self.id = compute_belief_id(&self.dedup_key);
+            self.namespace = namespace.to_string();
+        }
+        self
     }
 
     /// Update confidence with a confirming observation.

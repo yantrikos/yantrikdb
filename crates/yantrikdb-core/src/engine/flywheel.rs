@@ -103,6 +103,35 @@ impl YantrikDB {
         Ok(store.established().into_iter().cloned().collect())
     }
 
+    /// Established autonomous beliefs **in one namespace** (confidence >= 0.7).
+    ///
+    /// The store is a single JSON blob, so the namespace is a property of each
+    /// belief, not of the key. A reader that ignored it would hand an agent
+    /// beliefs formed in another scope — the same defect the lesson reader had
+    /// when it selected `domain = 'experience'` across the whole store.
+    pub fn get_established_autonomous_beliefs(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<AutonomousBelief>> {
+        let store = self.load_belief_store()?;
+        Ok(store
+            .established()
+            .into_iter()
+            .filter(|b| b.namespace == namespace)
+            .cloned()
+            .collect())
+    }
+
+    /// The same reader for every stage, still scoped to one namespace.
+    pub fn get_autonomous_beliefs(&self, namespace: &str) -> Result<Vec<AutonomousBelief>> {
+        let store = self.load_belief_store()?;
+        Ok(store
+            .iter()
+            .filter(|b| b.namespace == namespace)
+            .cloned()
+            .collect())
+    }
+
     /// Get all belief candidates (still learning).
     pub fn get_belief_candidates(&self) -> Result<Vec<AutonomousBelief>> {
         let store = self.load_belief_store()?;
@@ -315,5 +344,152 @@ mod tests {
         let result = db.form_autonomous_beliefs().unwrap();
         assert!(result.new_beliefs.is_empty());
         assert_eq!(result.confirmed, 0);
+    }
+}
+
+#[cfg(test)]
+mod namespace_reader_tests {
+    use super::*;
+    use crate::flywheel::{AutonomousBelief, BeliefCategory, BeliefEvidence};
+
+    fn belief(namespace: &str, key: &str, confidence: f64) -> AutonomousBelief {
+        let mut b = AutonomousBelief::new(
+            format!("belief {key}"),
+            BeliefCategory::System,
+            key.to_string(),
+            BeliefEvidence::System {
+                component: key.to_string(),
+                success_rate: confidence,
+                sample_size: 20,
+            },
+            1000.0,
+        )
+        .in_namespace(namespace);
+        b.confidence = confidence;
+        b
+    }
+
+    /// The reader the flywheel was missing: a belief nothing can read is a row,
+    /// not knowledge — and a reader without a namespace hands an agent beliefs
+    /// formed in someone else's scope.
+    #[test]
+    fn established_reader_is_namespace_scoped() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut store = db.load_belief_store().unwrap();
+        store.upsert(belief("alpha", "p:bridge", 0.83));
+        store.upsert(belief("beta", "p:bridge", 0.83));
+        store.upsert(belief("alpha", "p:weak", 0.30));
+        db.save_belief_store(&store).unwrap();
+
+        let alpha = db.get_established_autonomous_beliefs("alpha").unwrap();
+        assert_eq!(alpha.len(), 1, "only the established one: {alpha:?}");
+        assert_eq!(alpha[0].namespace, "alpha");
+        assert_eq!(alpha[0].dedup_key, "alpha:p:bridge");
+        assert_eq!(alpha[0].confirming_observations, 1);
+
+        assert_eq!(
+            db.get_established_autonomous_beliefs("beta").unwrap().len(),
+            1,
+            "the same pattern in another scope is its own belief"
+        );
+        assert!(db
+            .get_established_autonomous_beliefs("gamma")
+            .unwrap()
+            .is_empty());
+
+        // Every stage, still scoped: the candidate stays out of the
+        // established reader but is visible here.
+        assert_eq!(db.get_autonomous_beliefs("alpha").unwrap().len(), 2);
+    }
+
+    /// A blob written before the field existed must stay readable, and its
+    /// beliefs belong to one scope — not to none.
+    #[test]
+    fn store_without_namespace_loads_into_default() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut store = db.load_belief_store().unwrap();
+        store.upsert(belief("default", "p:old", 0.83));
+        db.save_belief_store(&store).unwrap();
+
+        // Strip the field from the persisted JSON, the way an older build
+        // wrote it.
+        fn strip(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    map.remove("namespace");
+                    for (_, child) in map.iter_mut() {
+                        strip(child);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        strip(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let raw: String = {
+            let conn = db.conn();
+            let mut raw: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    rusqlite::params![BELIEF_STORE_META_KEY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            strip(&mut v);
+            raw = v.to_string();
+            raw
+        };
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![BELIEF_STORE_META_KEY, raw],
+            )
+            .unwrap();
+
+        let loaded = db.load_belief_store().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded.iter().all(|b| b.namespace == "default"),
+            "a missing namespace defaults, it does not become empty"
+        );
+        assert_eq!(
+            db.get_established_autonomous_beliefs("default")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The intake half: events fed in from a host are what the observer's
+    /// summary reads. Without it the buffer stays empty and every detector
+    /// downstream reads nothing.
+    #[test]
+    fn observe_batch_moves_the_observer_summary() {
+        use crate::observer::{SystemEvent, SystemEventData};
+
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let events = vec![
+            SystemEvent {
+                timestamp: 10.0,
+                data: SystemEventData::AppOpened { app_id: 1 },
+            },
+            SystemEvent {
+                timestamp: 11.0,
+                data: SystemEventData::AppClosed {
+                    app_id: 1,
+                    duration_ms: 500,
+                },
+            },
+        ];
+        let accepted = db.observe_batch(events).unwrap();
+        assert_eq!(accepted, 2, "both events accepted");
+
+        let summary = db.observer_summary().unwrap();
+        assert_eq!(summary.total_events, 2);
+        assert!(summary.buffer_size <= 2);
     }
 }

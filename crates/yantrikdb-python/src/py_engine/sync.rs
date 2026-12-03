@@ -21,6 +21,52 @@ fn task_to_dict(py: Python<'_>, t: &yantrikdb_core::Task) -> PyResult<PyObject> 
     Ok(d.into())
 }
 
+/// A unit-variant enum's wire name, without pinning the serde layout.
+///
+/// Written per type rather than generically: `serde` itself is not a direct
+/// dependency of this crate, and a `T: serde::Serialize` bound would need it.
+fn event_kind_name(k: &yantrikdb_core::EventKind) -> String {
+    serde_json::to_value(k)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn belief_category_name(c: &yantrikdb_core::BeliefCategory) -> String {
+    serde_json::to_value(c)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn belief_stage_name(s: &yantrikdb_core::BeliefStage) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{s:?}"))
+}
+
+/// One autonomous belief as a typed dict.
+///
+/// Field names are the contract, not the struct's serde layout: renaming a
+/// Rust field must not silently rename a key a host parses.
+fn autonomous_belief_to_dict(
+    py: Python<'_>,
+    b: &yantrikdb_core::AutonomousBelief,
+) -> PyResult<PyObject> {
+    let d = PyDict::new(py);
+    d.set_item("namespace", &b.namespace)?;
+    d.set_item("description", &b.description)?;
+    d.set_item("category", belief_category_name(&b.category))?;
+    d.set_item("stage", belief_stage_name(&b.stage))?;
+    d.set_item("confidence", b.confidence)?;
+    d.set_item("confirming_observations", b.confirming_observations)?;
+    d.set_item("contradicting_observations", b.contradicting_observations)?;
+    d.set_item("formed_at", b.formed_at)?;
+    d.set_item("last_updated", b.last_updated)?;
+    d.set_item("dedup_key", &b.dedup_key)?;
+    Ok(d.into())
+}
 #[pymethods]
 impl PyYantrikDB {
     // ── Storage tier operations ──
@@ -469,6 +515,63 @@ impl PyYantrikDB {
         dict.set_item("open_conflicts", debt.open_conflicts)?;
         dict.set_item("pending_triggers", debt.pending_triggers)?;
         Ok(dict.into())
+    }
+
+    /// Feed observed system events into the passive observer.
+    ///
+    /// `events_json` is a JSON array of `SystemEvent`. Returns how many were
+    /// accepted. Intake only: events are recorded and the observer's counters
+    /// move; nothing is inferred from them here and no belief is formed.
+    ///
+    /// The observer had no producer surface from Python at all, so its buffer
+    /// stayed empty and every event-driven detector read nothing. This is the
+    /// missing intake, not a new mechanism.
+    fn observe_batch(slf: &Bound<'_, Self>, events_json: &str) -> PyResult<u32> {
+        let events: Vec<yantrikdb_core::SystemEvent> = serde_json::from_str(events_json)
+            .map_err(|e| PyValueError::new_err(format!("events json: {e}")))?;
+        Self::detached(slf, |db| db.observe_batch(events))
+    }
+
+    /// The observer's state as a dict: totals, drops, current rate, the most
+    /// active event kind, session duration, and the per-kind breakdown.
+    fn observer_summary(slf: &Bound<'_, Self>) -> PyResult<PyObject> {
+        let py = slf.py();
+        let summary = Self::detached(slf, |db| db.observer_summary())?;
+        let dict = PyDict::new(py);
+        dict.set_item("total_events", summary.total_events)?;
+        dict.set_item("buffer_size", summary.buffer_size)?;
+        dict.set_item("total_dropped", summary.total_dropped)?;
+        dict.set_item("current_rate", summary.current_rate)?;
+        dict.set_item(
+            "most_active_kind",
+            summary.most_active_kind.map(|k| event_kind_name(&k)),
+        )?;
+        dict.set_item("session_duration_secs", summary.session_duration_secs)?;
+        dict.set_item("pending_batch_count", summary.pending_batch_count)?;
+        let mut totals = Vec::with_capacity(summary.kind_totals.len());
+        for (kind, n) in &summary.kind_totals {
+            let pair = pyo3::types::PyTuple::new(py, [event_kind_name(kind), n.to_string()])?;
+            totals.push(pair.into_any().unbind());
+        }
+        dict.set_item("kind_totals", totals)?;
+        Ok(dict.into())
+    }
+
+    /// Established autonomous beliefs in `namespace`, as a list of dicts.
+    ///
+    /// Deliberately **not** named `beliefs`: `engine/belief.rs` already owns
+    /// that word for the CognitiveNode belief graph. This returns the other
+    /// line — beliefs the flywheel derived from observation — with an
+    /// unambiguous name, and each entry is a typed dict rather than a
+    /// serialised struct, so the serde layout is not the wire contract.
+    #[pyo3(signature = (namespace = "default"))]
+    fn autonomous_beliefs(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<Vec<PyObject>> {
+        let py = slf.py();
+        let beliefs = Self::detached(slf, |db| db.get_established_autonomous_beliefs(namespace))?;
+        beliefs
+            .iter()
+            .map(|b| autonomous_belief_to_dict(py, b))
+            .collect()
     }
 
     /// Materialize the session-start digest (task 38) — narrative chain head,
