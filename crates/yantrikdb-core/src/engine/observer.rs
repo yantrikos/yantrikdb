@@ -176,30 +176,52 @@ impl YantrikDB {
         apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
     ) -> Result<T> {
         let conn = self.conn();
-        let mut buffer: EventBuffer = match Self::get_meta(&conn, OBSERVER_BUFFER_META_KEY)? {
-            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
-            None => EventBuffer::new(10_000),
-        };
-        let mut state: ObserverState = match Self::get_meta(&conn, OBSERVER_STATE_META_KEY)? {
-            Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
-            None => ObserverState::new(),
-        };
 
-        let (out, write_buffer) = apply(&mut buffer, &mut state);
+        // The in-process guard serialises callers of *this* instance. A second
+        // engine opened on the same file has its own guard, so read and write
+        // also have to be one transaction: measured, two instances lost 4 of 50
+        // batches with the guard alone. `SavepointGuard` opens `BEGIN
+        // IMMEDIATE` on an autocommit connection (so the write lock is taken
+        // before the read and the busy timeout applies) and nests as a savepoint
+        // when a transaction is already open, where that transaction already
+        // provides the atomicity.
+        let guard = super::savepoint::SavepointGuard::new(&conn, "observer_intake")?;
 
-        let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![OBSERVER_STATE_META_KEY, state_json],
-        )?;
-        if write_buffer {
-            let buffer_json = serde_json::to_string(&buffer).map_err(meta_encode_error)?;
+        let result = (|| -> Result<T> {
+            let mut buffer: EventBuffer = match Self::get_meta(&conn, OBSERVER_BUFFER_META_KEY)? {
+                Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
+                None => EventBuffer::new(10_000),
+            };
+            let mut state: ObserverState = match Self::get_meta(&conn, OBSERVER_STATE_META_KEY)? {
+                Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
+                None => ObserverState::new(),
+            };
+
+            let (out, write_buffer) = apply(&mut buffer, &mut state);
+
+            let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                rusqlite::params![OBSERVER_BUFFER_META_KEY, buffer_json],
+                rusqlite::params![OBSERVER_STATE_META_KEY, state_json],
             )?;
+            if write_buffer {
+                let buffer_json = serde_json::to_string(&buffer).map_err(meta_encode_error)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![OBSERVER_BUFFER_META_KEY, buffer_json],
+                )?;
+            }
+            Ok(out)
+        })();
+
+        match result {
+            Ok(out) => {
+                guard.release()?;
+                Ok(out)
+            }
+            // Dropping the unreleased guard rolls the frame back.
+            Err(e) => Err(e),
         }
-        Ok(out)
     }
 
     /// Start a new observer session (e.g., on login/boot).
@@ -397,6 +419,45 @@ mod tests {
         assert_eq!(
             state.counters.total(EventKind::AppOpened),
             (THREADS * PER_THREAD) as u64
+        );
+    }
+
+    /// The guard is per instance. Two independently opened engines on the same
+    /// file are two locks, so an in-process test proves nothing about them.
+    #[test]
+    fn two_engine_instances_on_one_file_do_not_lose_batches() {
+        const THREADS: usize = 2;
+        const PER_THREAD: usize = 25;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ydb-observer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let db = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+                for _ in 0..PER_THREAD {
+                    db.observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: 1 })])
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reader = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+        let summary = reader.observer_summary().unwrap();
+        assert_eq!(
+            summary.total_events,
+            (THREADS * PER_THREAD) as u64,
+            "two instances on one file lost batches: each instance serialises only itself"
         );
     }
 

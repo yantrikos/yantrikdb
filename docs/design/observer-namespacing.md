@@ -90,9 +90,17 @@ Two threads lose one of the two batches.
 
 The rule for the scoped version:
 
-1. **One transaction per call.** `BEGIN IMMEDIATE`, read the scoped keys, apply
-   the whole batch in memory, write the scoped keys, commit. No load/save pair
-   across a lock boundary, no `detached` around a read-modify-write.
+1. **One transaction per call.** `BEGIN IMMEDIATE` (via `SavepointGuard`, which
+   nests as a savepoint when a transaction is already open), read the scoped
+   keys, apply the whole batch in memory, write the scoped keys, commit. No
+   load/save pair across a lock boundary, no `detached` around a
+   read-modify-write.
+   **Measured, not assumed:** an in-process guard alone lost **4 of 50** batches
+   when two engines were opened on the same file, because each instance
+   serialises only its own callers. With the transaction, the multi-instance
+   regression test passes. Single-instance concurrency was never the whole
+   contract, and a thread test inside one instance would have proved nothing
+   about it.
 2. **The batch is all-or-nothing.** A rejected element leaves the observer
    exactly as it was, including counters (already true and tested).
 3. **No last-writer-wins across scopes.** Because the keys are per scope, a
@@ -193,13 +201,15 @@ build can still read a store that only ever used `default`.
 
 ## 9. Open decisions (for you, not for me to pre-empt)
 
-1. **`max_events_per_sec`: per scope or store-wide with fair shares?** My
-   recommendation: per scope (isolation is the point), with the store-wide total
-   as the protection against a namespace explosion. A fair-share limiter is a
-   different mechanism and belongs in its own change.
-2. **Do non-default scopes need their own `disabled_kinds`?** My recommendation:
-   yes as an override, because a kind that is noise for one scope is signal for
-   another — but it is policy, so it lives in `config:{ns}`, not in the buffer.
+1. **`max_events_per_sec`: per scope or store-wide with fair shares?**
+   **Direction agreed (Hugo):** per-namespace rate limits **plus** an additional
+   global resource limit — a scope cannot spend another scope's budget, and the
+   global ceiling protects the store against a namespace explosion. A fair-share
+   limiter is still a different mechanism and stays out of this change.
+2. **Do non-default scopes need their own `disabled_kinds`?**
+   **Direction agreed (Hugo):** global config defaults with per-namespace
+   overrides, which is what §2 already proposes — `config:{ns}` overrides the
+   unsuffixed policy key.
 3. **The three cap values** (`max_namespaces` 32, `max_buffer_events_total`
    50,000, non-default capacity 2,000) are first guesses, not measurements. Your
    call; they are config, so changing them later is not a breaking change.
