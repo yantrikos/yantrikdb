@@ -8,6 +8,8 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.26.0 — 2026-12-02
+
 ### Added
 
 - **Opt-in rerank stage for recall.** Attach a reranker (a cross-encoder, or
