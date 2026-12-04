@@ -66,6 +66,7 @@ pub use engine::thread::{
 pub use engine::ChainGateMode;
 pub use engine::ForeignSqliteMode;
 pub use engine::YantrikDB;
+pub use engine::RERANK_MAX_SCORED;
 pub use error::YantrikDbError;
 pub use patterns::mine_patterns;
 pub use personality::{derive_personality, get_personality, set_personality_trait};

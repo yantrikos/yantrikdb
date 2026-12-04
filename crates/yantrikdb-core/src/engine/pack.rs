@@ -117,6 +117,16 @@ impl PackTrust {
         }
     }
 
+    /// The inverse of [`Self::as_str`]; `None` for any other word.
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "signed" => Some(PackTrust::Signed),
+            "unsigned" => Some(PackTrust::Unsigned),
+            "unverified" => Some(PackTrust::Unverified),
+            _ => None,
+        }
+    }
+
     pub fn tier_multiplier(self) -> f64 {
         match self {
             PackTrust::Signed => PACK_TIER_SIGNED,

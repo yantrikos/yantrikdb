@@ -615,6 +615,20 @@ pub enum YantrikDbError {
          visible topic synthesis row in this namespace"
     )]
     InvalidThreadTopic { topic_rid: String },
+
+    /// A per-namespace pass failed inside one namespace.
+    ///
+    /// The pass iterates namespaces one at a time, so "the scan failed" used to
+    /// name nothing: the caller could not tell which scope broke, and a store
+    /// with one unreadable namespace looked like a broken scan. The original
+    /// error is kept as the source (and stays downcastable), the namespace is
+    /// added as context.
+    #[error("scan failed in namespace '{namespace}': {source}")]
+    NamespaceScanFailed {
+        namespace: String,
+        #[source]
+        source: Box<YantrikDbError>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, YantrikDbError>;
