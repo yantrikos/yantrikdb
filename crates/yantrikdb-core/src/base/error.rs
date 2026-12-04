@@ -67,8 +67,9 @@ pub enum YantrikDbError {
     /// `ObserverConfig::max_namespaces`, read from the store-wide (unsuffixed)
     /// config.
     #[error(
-        "observer namespace limit reached: {namespace:?} is a new scope and the store \
-         already holds {max_namespaces} (ObserverConfig::max_namespaces); nothing was written"
+        "observer namespace limit reached: {namespace:?} is a new scope and the store has \
+         reached its limit of {max_namespaces} observer scopes (ObserverConfig::max_namespaces, \
+         and that limit includes the slot reserved for `default`); nothing was written"
     )]
     ObserverNamespaceLimit {
         namespace: String,

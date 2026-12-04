@@ -749,6 +749,13 @@ impl PyYantrikDB {
     /// Without this the Python surface could never set `session_start`, so
     /// `observer_summary` reported `session_duration_secs == 0.0` on every
     /// store — a field that looked measured and was always zero.
+    ///
+    /// **This creates a scope.** A session start persists a state document, so
+    /// it registers the namespace and takes a slot; a namespace that names
+    /// itself for the first time beyond `max_namespaces` raises
+    /// `yantrikdb.ObserverNamespaceLimit` and writes nothing. `default` is
+    /// never refused. Python has no `observer_reset` yet, so a host at the cap
+    /// has to raise the ceiling from the store-wide config.
     #[pyo3(signature = (namespace = "default"))]
     fn observer_start_session(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<()> {
         let namespace = scoped_namespace(namespace).to_string();

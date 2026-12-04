@@ -330,9 +330,11 @@ pub struct ObserverConfig {
     ///
     /// `default` keeps `buffer_capacity` (10,000) for compatibility; a second
     /// scope starts smaller. The effective value is the smaller of this and
-    /// `buffer_capacity`, so the whole store holds at most
+    /// `buffer_capacity` — **under the store-wide config**. A per-scope
+    /// `config:{ns}` override of `buffer_capacity` or of this field raises that
+    /// scope's capacity, so the store-wide figure
     /// `buffer_capacity + (max_namespaces - 1) × non_default_buffer_capacity`
-    /// events across all scopes.
+    /// holds only while no scope carries such an override.
     #[serde(default = "ObserverConfig::default_non_default_buffer_capacity")]
     pub non_default_buffer_capacity: usize,
 }

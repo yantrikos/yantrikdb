@@ -82,6 +82,18 @@ impl ScopeRegistry {
             },
         );
     }
+
+    /// Register a scope that owns storage but has no buffer yet (a config
+    /// document). An existing entry keeps its `buffer_len`: a config write says
+    /// nothing about how many events the scope holds.
+    fn register(&mut self, namespace: &str, now: f64) {
+        self.scopes
+            .entry(namespace.to_owned())
+            .or_insert(ScopeEntry {
+                last_write_at: now,
+                buffer_len: 0,
+            });
+    }
 }
 
 fn load_registry(conn: &rusqlite::Connection) -> Result<ScopeRegistry> {
@@ -174,6 +186,17 @@ fn admit_scope(registry: &ScopeRegistry, namespace: &str, max_namespaces: usize)
     Ok(())
 }
 
+/// Whether a guarded write may bring a namespace into existence.
+///
+/// `Create` is the intake path: a namespace without storage becomes a scope,
+/// which admission must allow. `ExistingOnly` is the maintenance path: a
+/// namespace that owns nothing returns "nothing to do" and stays unregistered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeAccess {
+    Create,
+    ExistingOnly,
+}
+
 /// A persisted observer document that no longer deserialises.
 ///
 /// Same variant the loaders used before the guard was held across the write,
@@ -218,19 +241,17 @@ impl YantrikDB {
     }
 
     /// Persist the observer state of the `default` scope.
+    ///
+    /// Through the guarded intake path, like every other write: `default` is
+    /// always admitted, and the call leaves the registry entry the ceiling
+    /// counts. A saver that wrote the key directly would be a scope that exists
+    /// without an entry.
     pub fn save_observer_state(&self, state: &ObserverState) -> Result<()> {
-        self.save_observer_state_for(DEFAULT_OBSERVER_NAMESPACE, state)
-    }
-
-    /// Persist the observer state of one namespace.
-    pub fn save_observer_state_for(&self, namespace: &str, state: &ObserverState) -> Result<()> {
-        let key = observer_key(OBSERVER_STATE_META_KEY, namespace);
-        let json = serde_json::to_string(state).map_err(meta_encode_error)?;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key, json],
-        )?;
-        Ok(())
+        let state = state.clone();
+        self.update_observer_in(DEFAULT_OBSERVER_NAMESPACE, move |_buffer, current| {
+            *current = state;
+            ((), false)
+        })
     }
 
     /// Load the event buffer of the `default` scope.
@@ -252,19 +273,15 @@ impl YantrikDB {
     }
 
     /// Persist the event buffer of the `default` scope.
+    ///
+    /// Same guarded path as the state: the buffer document and the registry's
+    /// `buffer_len` cannot disagree afterwards.
     pub fn save_event_buffer(&self, buffer: &EventBuffer) -> Result<()> {
-        self.save_event_buffer_for(DEFAULT_OBSERVER_NAMESPACE, buffer)
-    }
-
-    /// Persist the event buffer of one namespace.
-    pub fn save_event_buffer_for(&self, namespace: &str, buffer: &EventBuffer) -> Result<()> {
-        let key = observer_key(OBSERVER_BUFFER_META_KEY, namespace);
-        let json = serde_json::to_string(buffer).map_err(meta_encode_error)?;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key, json],
-        )?;
-        Ok(())
+        let buffer = buffer.clone();
+        self.update_observer_in(DEFAULT_OBSERVER_NAMESPACE, move |current, _state| {
+            *current = buffer;
+            ((), true)
+        })
     }
 
     /// Load the observer configuration with the namespace override applied.
@@ -289,14 +306,61 @@ impl YantrikDB {
     ///
     /// Writing `default` writes the policy key, because that is what `default`
     /// means for config: the value every other scope inherits.
+    ///
+    /// A config document is stored data, so this is bound by the same rule as
+    /// the intake: the scope is admitted first (a new scope beyond the ceiling
+    /// is refused before anything is written) and it appears in the registry
+    /// afterwards. A host that sets a per-scope knob in a loop used to leave one
+    /// config row per namespace under a cap of two.
     pub fn save_observer_config_for(&self, namespace: &str, config: &ObserverConfig) -> Result<()> {
-        let key = observer_key(OBSERVER_CONFIG_META_KEY, namespace);
-        let json = serde_json::to_string(config).map_err(meta_encode_error)?;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key, json],
-        )?;
-        Ok(())
+        self.update_observer_config_in(namespace, |current| {
+            *current = config.clone();
+            true
+        })
+    }
+
+    /// One guarded write over a scope's config document.
+    ///
+    /// `apply` returns whether the document changed; the enable/disable paths
+    /// return `false` for a no-op, so re-silencing an already silent kind costs
+    /// neither a row nor a registry touch.
+    fn update_observer_config_in(
+        &self,
+        namespace: &str,
+        apply: impl FnOnce(&mut ObserverConfig) -> bool,
+    ) -> Result<()> {
+        let namespace = scoped_observer_namespace(namespace).to_owned();
+        let key = observer_key(OBSERVER_CONFIG_META_KEY, &namespace);
+        let conn = self.conn();
+        let guard = super::savepoint::SavepointGuard::new(&conn, "observer_config")?;
+        let result = (|| -> Result<()> {
+            let mut registry = load_registry(&conn)?;
+            admit_scope(
+                &registry,
+                &namespace,
+                load_global_config(&conn)?.max_namespaces,
+            )?;
+            let mut config = load_config_for_conn(&conn, &namespace)?;
+            if !apply(&mut config) {
+                return Ok(());
+            }
+            let json = serde_json::to_string(&config).map_err(meta_encode_error)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![key, json],
+            )?;
+            registry.register(&namespace, now());
+            save_registry(&conn, &registry)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                guard.release()?;
+                Ok(())
+            }
+            // Dropping the unreleased guard rolls the frame back.
+            Err(e) => Err(e),
+        }
     }
 
     // ── Main API ──
@@ -375,6 +439,22 @@ impl YantrikDB {
         namespace: &str,
         apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
     ) -> Result<T> {
+        self.update_observer_in_scoped(namespace, ScopeAccess::Create, apply)
+            .map(|out| out.expect("a creating write always produces a value"))
+    }
+
+    /// The same guarded write, for callers that must not create the scope.
+    ///
+    /// `ExistingOnly` returns `Ok(None)` when the namespace owns neither a state
+    /// document nor a buffer, **before** anything is written. Prune is its only
+    /// caller: a host that prunes from a stale list of namespaces used to
+    /// register each one and could fill every slot with scopes that hold nothing.
+    fn update_observer_in_scoped<T>(
+        &self,
+        namespace: &str,
+        access: ScopeAccess,
+        apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
+    ) -> Result<Option<T>> {
         let namespace = scoped_observer_namespace(namespace).to_owned();
         let state_key = observer_key(OBSERVER_STATE_META_KEY, &namespace);
         let buffer_key = observer_key(OBSERVER_BUFFER_META_KEY, &namespace);
@@ -390,18 +470,32 @@ impl YantrikDB {
         // provides the atomicity.
         let guard = super::savepoint::SavepointGuard::new(&conn, "observer_intake")?;
 
-        let result = (|| -> Result<T> {
-            // Admission first: a new scope beyond the ceiling is refused before
-            // anything is written, and the ceiling comes from the unsuffixed
-            // config only.
+        let result = (|| -> Result<Option<T>> {
+            // The registry is loaded once: admission reads it and the write
+            // below touches it, so a second load only created a second value
+            // that shadowed the first.
             let mut registry = load_registry(&conn)?;
-            admit_scope(
-                &registry,
-                &namespace,
-                load_global_config(&conn)?.max_namespaces,
-            )?;
+            if matches!(access, ScopeAccess::Create) {
+                // Admission first: a new scope beyond the ceiling is refused
+                // before anything is written, and the ceiling comes from the
+                // unsuffixed config only.
+                admit_scope(
+                    &registry,
+                    &namespace,
+                    load_global_config(&conn)?.max_namespaces,
+                )?;
+            }
 
-            let mut state: ObserverState = match Self::get_meta(&conn, &state_key)? {
+            let state_meta = Self::get_meta(&conn, &state_key)?;
+            let buffer_meta = Self::get_meta(&conn, &buffer_key)?;
+            if matches!(access, ScopeAccess::ExistingOnly)
+                && state_meta.is_none()
+                && buffer_meta.is_none()
+            {
+                return Ok(None);
+            }
+
+            let mut state: ObserverState = match state_meta {
                 Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
                 None => {
                     // A new scope inherits the effective policy (config:{ns},
@@ -411,7 +505,7 @@ impl YantrikDB {
                     ObserverState::with_config(config)
                 }
             };
-            let mut buffer: EventBuffer = match Self::get_meta(&conn, &buffer_key)? {
+            let mut buffer: EventBuffer = match buffer_meta {
                 Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
                 None => EventBuffer::new(state.config.capacity_for(&namespace)),
             };
@@ -438,11 +532,10 @@ impl YantrikDB {
                 )?;
             }
 
-            let mut registry = load_registry(&conn)?;
             registry.touch(&namespace, now(), buffer.len());
             save_registry(&conn, &registry)?;
 
-            Ok(out)
+            Ok(Some(out))
         })();
 
         match result {
@@ -596,13 +689,22 @@ impl YantrikDB {
     /// Prune events older than the configured retention period in one namespace.
     ///
     /// Same guarded path as the intake, so the registry's `buffer_len` follows
-    /// the buffer it describes.
+    /// the buffer it describes — but a namespace that owns no storage is not
+    /// created by the question. Prune used to go through the creating path,
+    /// which registered every name it was asked about: with `max_namespaces=2`,
+    /// two prunes of unknown scopes filled the store, and a host that prunes
+    /// from a stale list could not write at all afterwards.
     pub fn observer_prune_for(&self, namespace: &str) -> Result<usize> {
-        self.update_observer_in(namespace, |buffer, state| {
-            let cutoff = now() - state.config.retention_secs;
-            let pruned = buffer.prune_before(cutoff);
-            (pruned, pruned > 0)
-        })
+        let pruned = self.update_observer_in_scoped(
+            namespace,
+            ScopeAccess::ExistingOnly,
+            |buffer, state| {
+                let cutoff = now() - state.config.retention_secs;
+                let pruned = buffer.prune_before(cutoff);
+                (pruned, pruned > 0)
+            },
+        )?;
+        Ok(pruned.unwrap_or(0))
     }
 
     /// Disable an event kind in `default`.
@@ -613,15 +715,17 @@ impl YantrikDB {
     /// Disable an event kind in one namespace.
     ///
     /// Writes the namespace's config override, so silencing a kind in one scope
-    /// does not silence it everywhere.
+    /// does not silence it everywhere. The write is a stored document, so it is
+    /// admitted like any other: a scope beyond the ceiling is refused instead of
+    /// leaving a config row outside the registry.
     pub fn observer_disable_kind_for(&self, namespace: &str, kind: EventKind) -> Result<()> {
-        let namespace = scoped_observer_namespace(namespace);
-        let mut config = self.load_observer_config_for(namespace)?;
-        if !config.disabled_kinds.contains(&kind) {
+        self.update_observer_config_in(namespace, |config| {
+            if config.disabled_kinds.contains(&kind) {
+                return false;
+            }
             config.disabled_kinds.push(kind);
-            self.save_observer_config_for(namespace, &config)?;
-        }
-        Ok(())
+            true
+        })
     }
 
     /// Enable an event kind in `default`.
@@ -631,11 +735,11 @@ impl YantrikDB {
 
     /// Enable an event kind in one namespace.
     pub fn observer_enable_kind_for(&self, namespace: &str, kind: EventKind) -> Result<()> {
-        let namespace = scoped_observer_namespace(namespace);
-        let mut config = self.load_observer_config_for(namespace)?;
-        config.disabled_kinds.retain(|&k| k != kind);
-        self.save_observer_config_for(namespace, &config)?;
-        Ok(())
+        self.update_observer_config_in(namespace, |config| {
+            let before = config.disabled_kinds.len();
+            config.disabled_kinds.retain(|&k| k != kind);
+            config.disabled_kinds.len() != before
+        })
     }
 
     /// Reset the observer in `default` (clear buffer and counters). Irreversible.
@@ -1092,6 +1196,24 @@ mod tests {
         db.save_observer_config(&config).unwrap();
     }
 
+    /// Give a scope a config override without going through the admitted writer.
+    ///
+    /// Reaches one level under the public API on purpose: the state under test
+    /// is "an unregistered scope carries an override", and since the config
+    /// writer is admitted there is no public path to build it at the cap.
+    fn write_scope_config_override(db: &YantrikDB, namespace: &str, config: &ObserverConfig) {
+        let json = serde_json::to_string(config).unwrap();
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![
+                    format!("{}:{namespace}", super::OBSERVER_CONFIG_META_KEY),
+                    json
+                ],
+            )
+            .unwrap();
+    }
+
     fn registry_json(db: &YantrikDB) -> String {
         db.conn()
             .query_row(
@@ -1184,12 +1306,20 @@ mod tests {
         let db = test_db();
         set_max_namespaces(&db, 2);
 
+        // Fill the one non-default slot first, so the refused writer is the
+        // scope whose own config says 99. The previous fixture set the override
+        // on alpha but let **beta** do the refused write, so admission could
+        // read the writer's own config and still pass.
+        db.observe_in("beta", opened()).unwrap();
+
         let mut per_scope = db.load_observer_config_for("alpha").unwrap();
         per_scope.max_namespaces = 99;
-        db.save_observer_config_for("alpha", &per_scope).unwrap();
+        // Written directly, because the public config writer is itself admitted
+        // and would refuse an unregistered scope at the cap. This test is about
+        // where the ceiling is read from, not about how the override got there.
+        write_scope_config_override(&db, "alpha", &per_scope);
 
-        db.observe_in("alpha", opened()).unwrap();
-        match db.observe_in("beta", opened()).unwrap_err() {
+        match db.observe_in("alpha", opened()).unwrap_err() {
             crate::error::YantrikDbError::ObserverNamespaceLimit { max_namespaces, .. } => {
                 assert_eq!(
                     max_namespaces, 2,
@@ -1268,13 +1398,99 @@ mod tests {
         // It used the one non-default slot.
         assert!(db.observe_in("beta", opened()).is_err());
 
-        // A prune leaves the scope registered and its size truthful.
-        assert_eq!(db.observer_prune_for("alpha").unwrap(), 0);
+        // The old fixture pruned an empty scope, which the load/save path also
+        // passed: nothing was removed, so `buffer_len: 0` was never a
+        // consequence of the prune. Events first, then prune, then read the
+        // registry: without the touch it still says 2 while the buffer is empty.
+        db.observe_batch_in("alpha", vec![opened(), opened()])
+            .unwrap();
+        assert_eq!(db.observer_summary_for("alpha").unwrap().buffer_size, 2);
         let registry = registry_json(&db);
-        assert!(registry.contains("alpha"));
+        assert!(
+            registry.contains("\"buffer_len\":2"),
+            "the registry follows the buffer it describes: {registry}"
+        );
+
+        assert_eq!(db.observer_prune_for("alpha").unwrap(), 2);
+        let registry = registry_json(&db);
+        assert!(
+            registry.contains("alpha"),
+            "a prune must not unregister the scope: {registry}"
+        );
         assert!(
             registry.contains("\"buffer_len\":0"),
             "the registry follows the buffer it describes: {registry}"
+        );
+    }
+
+    /// A prune is a question about a namespace, not a write that creates it.
+    ///
+    /// The creating path registered every name it was asked about, so a host
+    /// that prunes from a stale list filled the store: two prunes of unknown
+    /// scopes under `max_namespaces=2` and no write could succeed afterwards.
+    #[test]
+    fn prune_does_not_create_a_scope() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        let before = meta_snapshot(&db);
+        assert_eq!(db.observer_prune_for("never_written").unwrap(), 0);
+        assert_eq!(db.observer_prune_for("also_never_written").unwrap(), 0);
+        assert_eq!(
+            meta_snapshot(&db),
+            before,
+            "pruning a namespace without storage must write nothing at all"
+        );
+
+        // Both slots are still available for real work.
+        db.observe_in("real", opened()).unwrap();
+        assert!(db.observe_in("another", opened()).is_err());
+
+        // An existing scope is still pruned, and its entry survives.
+        assert_eq!(db.observer_prune_for("real").unwrap(), 1);
+        assert!(registry_json(&db).contains("real"));
+    }
+
+    /// A config document is stored data: it must not create a scope outside the
+    /// ceiling, and a scope that only has one must appear in the registry.
+    #[test]
+    fn a_config_write_is_admitted_and_registered() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        // A scope beyond the ceiling is refused, and the refusal leaves no row.
+        db.observe_in("beta", opened()).unwrap();
+        let mut alpha = db.load_observer_config_for("alpha").unwrap();
+        alpha.retention_secs = 60.0;
+        let before = meta_snapshot(&db);
+        assert!(matches!(
+            db.save_observer_config_for("alpha", &alpha).unwrap_err(),
+            crate::error::YantrikDbError::ObserverNamespaceLimit { .. }
+        ));
+        assert_eq!(
+            meta_snapshot(&db),
+            before,
+            "a refused config write must leave nothing behind"
+        );
+        assert!(db
+            .observer_disable_kind_for("gamma", EventKind::AppOpened)
+            .is_err());
+
+        // A scope that only holds a config document is registered and takes its
+        // slot, because it now owns storage.
+        let fresh = test_db();
+        set_max_namespaces(&fresh, 2);
+        assert!(!registry_json(&fresh).contains("\"alpha\""));
+        let mut alpha = fresh.load_observer_config_for("alpha").unwrap();
+        alpha.max_events_per_sec = 1.0;
+        fresh.save_observer_config_for("alpha", &alpha).unwrap();
+        assert!(
+            registry_json(&fresh).contains("\"alpha\""),
+            "a config document is storage, so the registry has to name it"
+        );
+        assert!(
+            fresh.observe_in("beta", opened()).is_err(),
+            "the registered scope used the only non-default slot"
         );
     }
 }

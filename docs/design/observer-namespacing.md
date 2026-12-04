@@ -71,8 +71,15 @@ section as follow-ups.
   the count**, so at most `max_namespaces - 1` other scopes can exist.
 - Per-scope capacity keeps its meaning: `default` keeps **10,000** events
   (unchanged), any other scope gets **2,000** (`min(buffer_capacity,
-  non_default_buffer_capacity)`). The store-wide bound is therefore exact:
-  `10,000 + (max_namespaces - 1) × 2,000` events across all scopes.
+  non_default_buffer_capacity)`). The store-wide figure is therefore
+  `10,000 + (max_namespaces - 1) × 2,000` events **under the store-wide
+  config**. It is not a bound on a store that carries per-scope overrides: a
+  `config:{ns}` override of `buffer_capacity` or `non_default_buffer_capacity`
+  raises that scope's capacity (`observer_capacity_for("cfg1") == 100000` with
+  an override of 100,000), because capacity is a per-scope knob by design.
+  Clamping per-scope capacity to the store-wide config would make the figure
+  exact again; that decision is open and is with the maintainer, so this note
+  states the condition instead of claiming a bound the code does not enforce.
 - `max_buffer_events_total` is **removed**. Under refusal it could only work by
   letting one scope's fullness block another scope's writes, and it was never
   implemented as written: the note claimed the effective capacity was
@@ -91,11 +98,20 @@ non-default scope removes that scope's buffer and state keys and unregisters it,
 freeing its slot; on `default` it clears what the scope holds and keeps its
 slot. Nothing else in this surface removes a scope.
 
+**A reset leaves `config:{ns}` behind.** The document survives, so a scope that
+is created again inherits the disabled kinds of its previous life. That is the
+behaviour today, not a claim that it is the right one: removing the override
+together with the rest of the scope is the alternative, and it is the
+maintainer's call.
+
 **The registry is the truth about which scopes exist.** Intake, session start,
-prune and reset all go through the same guarded transaction, so a scope cannot
-exist in the store without an entry — or be counted without storage. The
-store-wide ceiling is read from the unsuffixed config only; a `config:{ns}`
-override must not change a global limit depending on who is writing.
+prune, reset and the config writers go through the same guarded transaction, so
+a scope cannot be created without an entry — or be counted without storage. A
+prune of a namespace that owns nothing writes nothing and registers nothing, and
+a config write for a new scope is admitted like any other write. The one
+document outside a scope's lifetime is the reset case above. The store-wide
+ceiling is read from the unsuffixed config only; a `config:{ns}` override must
+not change a global limit depending on who is writing.
 
 Precision, because these four numbers are not interchangeable and have been
 mistaken for each other:
