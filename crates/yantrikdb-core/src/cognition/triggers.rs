@@ -1285,9 +1285,10 @@ fn load_substitution_pairs(
 /// The category lookup alone answers "do both texts name a value of the same
 /// exclusive slot". That is necessary and not sufficient: two documents that
 /// each merely mention a provider are two documents, not one contradiction.
-/// A substitution counts only when the two occurrences agree on their
-/// surroundings — shared context vocabulary *and* a shared frame once the
-/// substituted values are removed.
+/// A substitution counts only when the two occurrences agree on their frame —
+/// their surroundings once the substituted values are removed. A negated
+/// occurrence is not an assertion, and the frame comparison drops a pair only
+/// when **both** occurrences deny their value.
 fn check_substitution_category_pair(
     pairs: &std::collections::HashMap<(String, String), String>,
     words_a: &std::collections::HashSet<String>,
@@ -1323,20 +1324,17 @@ fn check_substitution_category_pair(
         .collect();
     hits.sort();
     for (ta, tb, cat_name) in hits {
-        // A value inside a negated statement is not an assertion that this
-        // value is the one in use. Two documents that each say a provider is
-        // not named here are not contradicting each other; the shape turned up
-        // in the four-shape reproducer and would otherwise pass the frame
-        // check, because the sentence is identical apart from the value.
-        if negates_the_value(prose_a, ta) && negates_the_value(prose_b, tb) {
-            continue;
-        }
-        // One gate on the sentence that carries the value. The shared-word
-        // count that used to stand beside it read the same words as the frame:
-        // once both are scoped to one sentence, the count can only reach two
-        // when the ratio is already high, so it added no decision — and it
-        // rejected short memories ("the car is red today") that do state one
-        // claim with one value swapped.
+        // One gate on the frames that carry the value, at every occurrence.
+        // The shared-word count that used to stand beside it read the same
+        // words as the frame: once both are scoped to one sentence, the count
+        // can only reach two when the ratio is already high, so it added no
+        // decision — and it rejected short memories ("the car is red today")
+        // that do state one claim with one value swapped.
+        //
+        // The negation test used to sit here, per text. It reads only the first
+        // occurrence, so "Postgresql is not used for analytics. The billing
+        // database is postgresql." counted as negated on both sides and the
+        // pair was skipped. It is now judged per frame, inside.
         if frame_similarity(prose_a, ta, prose_b, tb) >= MIN_FRAME_SIMILARITY {
             return Some((cat_name.clone(), ta.clone(), tb.clone()));
         }
@@ -1422,30 +1420,41 @@ fn strip_code_context(text: &str) -> String {
     out
 }
 
-/// The sentence that carries `token`, or the whole text when the token cannot
-/// be found in one. `.`, `!`, `?` and a newline end a sentence.
-///
-/// The frame has to be read on this slice, not on the whole document: one extra
-/// sentence of explanation was enough to push a real contradiction under the
-/// similarity bar, because two thirds of the compared vocabulary belonged to a
-/// statement that made no claim about the substituted value.
-/// Abbreviations whose trailing dot does not end a sentence.
+/// Abbreviations whose trailing dot does not end a sentence — and the initials
+/// rule, which is separate.
 ///
 /// `e.g.` split the sentence in two, so the frame lost "refunds and receipts"
-/// and the real contradiction fell under the threshold. One-letter initials
-/// (`J. Smith`) are handled by length.
+/// and the real contradiction fell under the threshold.
+///
+/// `etc.` is deliberately **not** here. It usually ends a sentence, and listing
+/// it as an abbreviation glued the next claim into this one's frame:
+/// "We cache sessions, tokens etc. The billing database is postgresql." scored
+/// 0.571 against "The billing database is mysql." and the pair was missed.
 const ABBREVIATIONS: &[&str] = &[
-    "e.g", "i.e", "etc", "vs", "z.b", "d.h", "u.a", "bzw", "ca", "dr", "mr", "mrs", "ms", "prof",
+    "e.g", "i.e", "vs", "z.b", "d.h", "u.a", "bzw", "ca", "dr", "mr", "mrs", "ms", "prof",
     "approx", "no", "nr", "fig", "abb",
 ];
 
+/// Whether the dot at byte offset `dot` closes an initial or an abbreviation
+/// instead of a sentence.
+///
+/// Only a single **letter** is an initial. A one-character token that is a
+/// digit is not: "Billing moved to version 2. The billing database is
+/// postgresql." used to keep both sentences in one window because `2` counted
+/// as an initial, and the pair scored 0.667 against "The billing database is
+/// mysql." instead of conflicting.
 fn is_abbreviation(text: &str, dot: usize) -> bool {
     let word = text[..dot]
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\''))
         .next()
         .unwrap_or("")
         .to_lowercase();
-    ABBREVIATIONS.contains(&word.as_str()) || word.chars().count() == 1
+    let mut chars = word.chars();
+    let single_letter = match (chars.next(), chars.next()) {
+        (Some(c), None) => c.is_alphabetic(),
+        _ => false,
+    };
+    single_letter || ABBREVIATIONS.contains(&word.as_str())
 }
 
 /// Sentence windows, as byte ranges. Line breaks are boundaries too, so a list
@@ -1482,9 +1491,13 @@ fn windows(text: &str) -> Vec<(usize, usize)> {
 /// Three shapes needed this: a list item ("Billing database:\n- postgresql")
 /// has no predicate, a claim split over two sentences ("… in a relational
 /// database. It is postgresql.") has its subject in the first, and a value that
-/// occurs twice has two candidate frames. When the token's own window carries
-/// fewer than two content words, the previous window is prepended; when it
-/// occurs more than once, every occurrence is scored and the best one wins.
+/// occurs twice has two candidate frames.
+///
+/// The short window stays a candidate **and** the previous sentence is offered
+/// beside it, never instead of it. Substituting hid a contradiction: "Billing is
+/// handled by the payments team. Logs go to postgresql." against "Logs go to
+/// mysql." scored 0.333 on the two-sentence window and was missed, while the
+/// value's own sentence scores 1.0.
 fn frames_with<'a>(text: &'a str, token: &str) -> Vec<&'a str> {
     let needle = token.to_lowercase();
     let wins = windows(text);
@@ -1494,11 +1507,10 @@ fn frames_with<'a>(text: &'a str, token: &str) -> Vec<&'a str> {
         if !tokenize_words(window).contains(&needle) {
             continue;
         }
+        out.push(window);
         if content_words(window, token).len() < 2 && idx > 0 {
             let (prev_start, _) = wins[idx - 1];
             out.push(&text[prev_start..end]);
-        } else {
-            out.push(window);
         }
     }
     if out.is_empty() {
@@ -1507,6 +1519,13 @@ fn frames_with<'a>(text: &'a str, token: &str) -> Vec<&'a str> {
     out
 }
 
+/// The sentence that carries `token`, or the whole text when the token cannot
+/// be found in one. `.`, `!`, `?` and a newline end a sentence.
+///
+/// The frame has to be read on this slice, not on the whole document: one extra
+/// sentence of explanation was enough to push a real contradiction under the
+/// similarity bar, because two thirds of the compared vocabulary belonged to a
+/// statement that made no claim about the substituted value.
 fn sentence_with<'a>(text: &'a str, token: &str) -> &'a str {
     frames_with(text, token).into_iter().next().unwrap_or(text)
 }
@@ -1522,18 +1541,19 @@ const NEGATIONS: &[&str] = &[
 /// the noun behind them ("uses postgresql with no downtime"), they do not deny
 /// the value. `no longer` is handled as a phrase.
 ///
-/// `never` is excluded too: after a value it negates the predicate that follows
-/// ("has never failed", "never got a complaint"), not the value. Treating it as
-/// a value negation hid a real contradiction — "Billing on postgresql has never
-/// failed." against "Billing on mysql has never failed." states two different
-/// databases and must conflict.
+/// `never` is handled separately, by position: "Postgresql was never used for
+/// billing" denies the value, while "Billing on postgresql has never failed"
+/// negates the predicate that follows it.
 const NEGATIONS_AFTER: &[&str] = &["nicht", "not"];
 
 /// Articles that hand a following negation to the noun phrase behind it.
 ///
-/// "The billing database postgresql is not the bottleneck." denies that it is
-/// the bottleneck; it does not deny that postgresql is in use, so the value is
-/// still asserted and the pair still conflicts.
+/// Whether that denies the value depends on where the value stands. Behind a
+/// role noun phrase — "The billing database postgresql is not the bottleneck" —
+/// the value fills the role and the negation is about a different predicate, so
+/// the pair still conflicts. With the value as the subject — "Postgresql is not
+/// the billing database" — the negation denies the predication itself, and
+/// neither side asserts the value.
 const DETERMINERS: &[&str] = &[
     "the", "a", "an", "der", "die", "das", "den", "dem", "ein", "eine", "einen", "einem", "einer",
 ];
@@ -1549,11 +1569,23 @@ const NEGATION_AUX: &[&str] = &[
     "here", "there", "longer", "anymore", "yet",
 ];
 
+/// A word that carries meaning, as opposed to a shell like "the", "is", "we".
+fn is_content_word(word: &str) -> bool {
+    word.len() >= 4
+}
+
 /// Whether the sentence that carries `token` negates it.
 ///
 /// Close to the value only: "Der Anbieter google wird hier nicht genannt" is
 /// about the naming, not about the provider being in use. A negation two
 /// clauses away says nothing about this value.
+///
+/// The value's position decides one case that reads the same otherwise. With
+/// the value as its clause's subject ("Postgresql is not the billing database",
+/// "Postgresql was never used for billing") the negation denies the value. With
+/// a role noun phrase in front of it ("The billing database postgresql is not
+/// the bottleneck") the value fills the role and the negation denies a property
+/// of it, so the value is still asserted.
 fn negates_the_value(text: &str, token: &str) -> bool {
     let needle = token.to_lowercase();
     let words: Vec<String> = sentence_with(text, token)
@@ -1567,6 +1599,7 @@ fn negates_the_value(text: &str, token: &str) -> bool {
     let Some(pos) = words.iter().position(|w| *w == needle) else {
         return false;
     };
+    let subject = !words[..pos].iter().any(|w| is_content_word(w));
 
     // "nicht postgresql", "no postgresql"
     if words[pos.saturating_sub(2)..pos]
@@ -1586,9 +1619,12 @@ fn negates_the_value(text: &str, token: &str) -> bool {
         if NEGATIONS_AFTER.contains(&word) {
             let next = words.get(i + 1).map(String::as_str).unwrap_or("");
             if DETERMINERS.contains(&next) {
-                return false;
+                return subject;
             }
             return true;
+        }
+        if word == "never" {
+            return subject;
         }
         if word == "no" && words.get(i + 1).map(String::as_str) == Some("longer") {
             return true;
@@ -1607,23 +1643,25 @@ fn negates_the_value(text: &str, token: &str) -> bool {
 /// handled by `all_words` below rather than by lowering it (lowering it made
 /// "the car is red" match "the car is blue" through "the"/"car"/"is").
 fn content_words(text: &str, token: &str) -> std::collections::HashSet<String> {
+    let needle = token.to_lowercase();
     text.split_whitespace()
         .map(|w| {
             w.trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase()
         })
-        .filter(|w| w.len() >= 4 && w != token)
+        .filter(|w| is_content_word(w) && *w != needle)
         .collect()
 }
 
 /// Every word of a window except the value, at any length.
 fn all_words(text: &str, token: &str) -> std::collections::HashSet<String> {
+    let needle = token.to_lowercase();
     text.split_whitespace()
         .map(|w| {
             w.trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase()
         })
-        .filter(|w| !w.is_empty() && w != token)
+        .filter(|w| !w.is_empty() && *w != needle)
         .collect()
 }
 
@@ -1634,20 +1672,25 @@ fn all_words(text: &str, token: &str) -> std::collections::HashSet<String> {
 /// frames were "invoices, live" against "invoices, live" *plus* two example
 /// words, and a real contradiction fell to 0.67 — the same score as the hard
 /// negative it has to stay above.
+///
+/// Returns lowercase: the only consumer is the frame comparison, which
+/// lowercases every word anyway. The previous form lowercased the remaining
+/// tail at every character, which is quadratic and was most of the time a
+/// 300-occurrence pair spent here.
 fn strip_enumerations(text: &str) -> String {
     const MARKERS: &[&str] = &["e.g.", "i.e.", "such as", "z.b.", "d.h."];
-    let mut out = String::with_capacity(text.len());
+    let lower = text.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
     let mut i = 0usize;
-    while i < text.len() {
-        let tail = &text[i..];
-        let lower = tail.to_lowercase();
-        if let Some(marker) = MARKERS.iter().find(|m| lower.starts_with(**m)) {
+    while i < lower.len() {
+        let tail = &lower[i..];
+        if let Some(marker) = MARKERS.iter().find(|m| tail.starts_with(**m)) {
             let after = i + marker.len();
-            let end = text[after..]
+            let end = lower[after..]
                 .char_indices()
                 .find(|(_, c)| matches!(c, ',' | ')' | ';'))
                 .map(|(idx, _)| after + idx + 1)
-                .unwrap_or(text.len());
+                .unwrap_or(lower.len());
             out.push(',');
             out.push(' ');
             i = end;
@@ -1668,6 +1711,64 @@ fn dice(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<Str
     2.0 * inter / (a.len() + b.len()) as f64
 }
 
+/// Intersection over the smaller set: does the shorter frame sit inside the
+/// longer one. Only used where at least one side has no predicate at all, where
+/// Dice would charge for a word that only names the subject.
+fn containment(
+    a: &std::collections::HashSet<String>,
+    b: &std::collections::HashSet<String>,
+) -> f64 {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.is_empty() {
+        return 0.0;
+    }
+    small.intersection(large).count() as f64 / small.len() as f64
+}
+
+/// One candidate frame, prepared once.
+///
+/// `strip_enumerations` and the two word sets used to run inside the frame-pair
+/// loop. One pair of memories with 300 one-line occurrences each spent 1.28 s
+/// there on a debug build, and this check runs on every pair above the
+/// similarity threshold.
+struct PreparedFrame {
+    /// Content words, value removed. Empty for a label or a bare copula.
+    words: std::collections::HashSet<String>,
+    /// Every word at any length, value removed.
+    shell: std::collections::HashSet<String>,
+    /// Whether this occurrence denies the value instead of asserting it.
+    negated: bool,
+}
+
+impl PreparedFrame {
+    fn new(text: &str, token: &str) -> Self {
+        let stripped = strip_enumerations(text);
+        let needle = token.to_lowercase();
+        Self {
+            words: content_words(&stripped, &needle),
+            shell: all_words(&stripped, &needle),
+            negated: negates_the_value(text, token),
+        }
+    }
+
+    /// Dice over the content words; the shell carries a frame that has none.
+    fn score_against(&self, other: &Self) -> f64 {
+        if self.words.is_empty() || other.words.is_empty() {
+            // No predicate on at least one side. Against a real predicate the
+            // shells say nothing — "Provider: google." is not a claim about
+            // provider keys — so the pair scores 0. When neither side carries
+            // more than one content word, both are shells and the shorter one
+            // has to be contained: "DB: postgresql" / "Billing DB: mysql",
+            // "We use postgresql." / "We still use mysql.".
+            if self.words.len().max(other.words.len()) <= 1 {
+                return containment(&self.shell, &other.shell);
+            }
+            return 0.0;
+        }
+        dice(&self.words, &other.words)
+    }
+}
+
 /// How much the two frames agree once the substituted values are removed.
 ///
 /// Symmetric (Dice), not containment of the shorter frame. Containment scored a
@@ -1679,30 +1780,26 @@ fn dice(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<Str
 /// still lets added wording on one side through ("… was migrated to mysql last
 /// week" scores 0.73).
 ///
-/// Memories made only of short words ("We use postgresql.", "DB: postgresql")
-/// have no content word left once the value is removed. Those fall back to the
-/// whole shell at any length, which is what main compared.
+/// Every occurrence is a candidate, and negation is judged per occurrence
+/// rather than per text: a value denied in one sentence and asserted in another
+/// carries the claim in the second one, which a text-wide "is it negated" test
+/// lost.
 fn frame_similarity(text_a: &str, token_a: &str, text_b: &str, token_b: &str) -> f64 {
-    let frames_a = frames_with(text_a, token_a);
-    let frames_b = frames_with(text_b, token_b);
+    let frames_a: Vec<PreparedFrame> = frames_with(text_a, token_a)
+        .into_iter()
+        .map(|frame| PreparedFrame::new(frame, token_a))
+        .collect();
+    let frames_b: Vec<PreparedFrame> = frames_with(text_b, token_b)
+        .into_iter()
+        .map(|frame| PreparedFrame::new(frame, token_b))
+        .collect();
     let mut best = 0.0f64;
     for a in &frames_a {
         for b in &frames_b {
-            let (a, b) = (strip_enumerations(a), strip_enumerations(b));
-            let ca = content_words(&a, token_a);
-            let cb = content_words(&b, token_b);
-            let score = if ca.is_empty() || cb.is_empty() {
-                if ca.is_empty() && cb.is_empty() {
-                    dice(&all_words(&a, token_a), &all_words(&b, token_b))
-                } else {
-                    // One side carries a predicate, the other does not: there is
-                    // no shared frame to compare.
-                    0.0
-                }
-            } else {
-                dice(&ca, &cb)
-            };
-            best = best.max(score);
+            if a.negated && b.negated {
+                continue;
+            }
+            best = best.max(a.score_against(b));
         }
     }
     best
@@ -3473,6 +3570,203 @@ mod namespace_scope_tests {
             &pairs,
             "Der Dienst nutzt postgresql fuer Berichte.",
             "Der Dienst nutzt mysql fuer Berichte."
+        ));
+    }
+
+    /// Two denials are not a contradiction.
+    ///
+    /// "is not the billing database" and "was never used for billing" deny the
+    /// value's use; the pair says the slot is filled by neither. The determiner
+    /// rule treated both as assertions (it only looked at the word behind
+    /// `not`), and dropping `never` from `NEGATIONS_AFTER` made the third shape
+    /// a conflict as well.
+    #[test]
+    fn two_denials_of_the_value_are_not_a_contradiction() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        for (a, b) in [
+            (
+                "Postgresql is not the billing database.",
+                "Mysql is not the billing database.",
+            ),
+            (
+                "Postgresql ist nicht die Datenbank fuer Rechnungen.",
+                "Mysql ist nicht die Datenbank fuer Rechnungen.",
+            ),
+            (
+                "Postgresql was never used for billing.",
+                "Mysql was never used for billing.",
+            ),
+        ] {
+            assert!(
+                !is_substitution_conflict(&pairs, a, b),
+                "two denials are not a conflict: {a} / {b}"
+            );
+        }
+        // Control: the same sentences as assertions are a contradiction.
+        assert!(is_substitution_conflict(
+            &pairs,
+            "Postgresql is the billing database.",
+            "Mysql is the billing database."
+        ));
+        // Control: `not the bottleneck` still denies a property, not the value.
+        // The predicate differs from the one the pair is about.
+        assert!(is_substitution_conflict(
+            &pairs,
+            "The billing database postgresql is not the bottleneck.",
+            "The billing database mysql is not the bottleneck."
+        ));
+    }
+
+    /// Negation is a property of the occurrence, not of the text.
+    ///
+    /// `negates_the_value` read only the first sentence of a text, so a value
+    /// denied in one sentence and asserted in another counted as negated on
+    /// both sides and the pair was skipped — while main catches it.
+    #[test]
+    fn a_negation_is_judged_per_occurrence() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "Postgresql is not used for analytics. The billing database is postgresql.",
+                "Mysql is not used for analytics. The billing database is mysql."
+            ),
+            "the second occurrence carries the claim"
+        );
+        // Both occurrences denied on both sides: still nothing to report.
+        assert!(!is_substitution_conflict(
+            &pairs,
+            "Postgresql is not used for analytics. Postgresql is not used for billing.",
+            "Mysql is not used for analytics. Mysql is not used for billing."
+        ));
+    }
+
+    /// A frame with no content word is a bare shell, and a bare shell can still
+    /// state a claim — as long as the other side is bare too.
+    ///
+    /// The score used to be 0 whenever only one side had a content word, so
+    /// "We use postgresql." / "We still use mysql." and "DB: postgresql" /
+    /// "Billing DB: mysql" were both missed. Main catches them.
+    #[test]
+    fn a_bare_shell_still_states_a_claim() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        for (a, b) in [
+            ("We use postgresql.", "We still use mysql."),
+            ("DB: postgresql", "Billing DB: mysql"),
+        ] {
+            assert!(
+                is_substitution_conflict(&pairs, a, b),
+                "one value swapped in a bare claim: {a} / {b}"
+            );
+        }
+        // Control: a bare label against a real predicate is not a claim pair.
+        assert!(!is_substitution_conflict(
+            &pairs,
+            "DB: postgresql",
+            "The billing database is mysql for the analytics team on weekends."
+        ));
+    }
+
+    /// `etc.` ends a sentence; a digit before a dot is not an initial.
+    ///
+    /// Neither had a test, and both shapes glued the next claim into the frame:
+    /// the pairs scored 0.571 and 0.667 against sentences that contradict them.
+    #[test]
+    fn abbreviations_and_initials_do_not_join_two_claims() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "We cache sessions, tokens etc. The billing database is postgresql.",
+                "The billing database is mysql."
+            ),
+            "`etc.` usually ends a sentence"
+        );
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "Billing moved to version 2. The billing database is postgresql.",
+                "The billing database is mysql."
+            ),
+            "a one-character number is not an initial"
+        );
+
+        // The rules themselves, so reverting one of them cannot stay green.
+        assert_eq!(
+            windows("Invoices, e.g. refunds and receipts, live in postgresql.").len(),
+            1,
+            "`e.g.` does not end a sentence"
+        );
+        assert_eq!(
+            windows("J. Smith runs the billing database.").len(),
+            1,
+            "a single letter is an initial"
+        );
+        assert_eq!(
+            windows("Billing moved to version 2. The billing database is postgresql.").len(),
+            2,
+            "a single digit is not an initial"
+        );
+        assert_eq!(
+            windows("We cache sessions, tokens etc. The billing database is postgresql.").len(),
+            2,
+            "`etc.` ends a sentence"
+        );
+        assert_eq!(
+            windows("Der Dienst nutzt z.B. postgresql fuer Berichte.").len(),
+            1,
+            "`z.B.` does not end a sentence"
+        );
+    }
+
+    /// Enumeration stripping drops the examples and keeps the predicate.
+    #[test]
+    fn enumeration_stripping_keeps_the_predicate() {
+        assert_eq!(
+            strip_enumerations("Invoices, e.g. refunds and receipts, live in postgresql."),
+            "invoices, ,  live in postgresql."
+        );
+        assert_eq!(
+            strip_enumerations("Invoices, such as refunds, live in postgresql."),
+            "invoices, ,  live in postgresql."
+        );
+        // No marker: the text only lowercases.
+        assert_eq!(
+            strip_enumerations("Invoices live in PostgreSQL."),
+            "invoices live in postgresql."
+        );
+    }
+
+    /// The previous sentence is added to the window, not put in its place.
+    ///
+    /// With the previous sentence as the only extended candidate, a subject that
+    /// was already in the value's own sentence diluted it: "Logs go to
+    /// postgresql." against "Logs go to mysql." scored 0.333 and was missed.
+    #[test]
+    fn the_previous_sentence_does_not_hide_the_values_own_sentence() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(
+            is_substitution_conflict(
+                &pairs,
+                "Billing is handled by the payments team. Logs go to postgresql.",
+                "Logs go to mysql."
+            ),
+            "the value's own sentence is the frame"
+        );
+    }
+
+    /// Pinned on purpose: one side denies, the other asserts.
+    ///
+    /// "Postgresql is not used." / "Mysql is used." is reported as a conflict on
+    /// main as well. It is not a regression, but it is worth stating which
+    /// behaviour the rule has: only two denials excuse a pair.
+    #[test]
+    fn one_denial_against_one_assertion_is_reported() {
+        let pairs = category_pairs(&["postgresql", "mysql"]);
+        assert!(is_substitution_conflict(
+            &pairs,
+            "Postgresql is not used.",
+            "Mysql is used."
         ));
     }
 
