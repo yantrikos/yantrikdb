@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::params;
 
 use crate::engine::YantrikDB;
-use crate::error::Result;
+use crate::error::{Result, YantrikDbError};
 use crate::scoring;
 use crate::types::{PersistedTrigger, Trigger, TriggerType};
 
@@ -276,26 +276,99 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
 /// bad suggestion. This is the same boundary `consolidate_cluster` enforces
 /// with a hard error when a cluster spans namespaces.
 pub fn check_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<Vec<Trigger>> {
-    let namespaces: Vec<String> = {
-        let conn = db.conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT namespace FROM memories \
-             WHERE consolidation_status = 'active' \
-             AND embedding IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-
     let mut triggers = Vec::new();
-    for namespace in namespaces {
-        triggers.extend(check_redundancy_in_namespace(
-            db,
-            &namespace,
-            sim_threshold,
-        )?);
+    for namespace in redundancy_namespaces(db)? {
+        let found =
+            check_redundancy_in_namespace(db, &namespace, sim_threshold).map_err(|source| {
+                YantrikDbError::NamespaceScanFailed {
+                    namespace: namespace.clone(),
+                    source: Box::new(source),
+                }
+            })?;
+        triggers.extend(found);
     }
     Ok(triggers)
+}
+
+/// The namespaces that hold at least one active, embedded memory.
+fn redundancy_namespaces(db: &YantrikDB) -> Result<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT namespace FROM memories \
+         WHERE consolidation_status = 'active' \
+         AND embedding IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// A namespace a scan could not finish, and why.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNamespace {
+    pub namespace: String,
+    pub reason: String,
+}
+
+/// What a redundancy scan produced.
+///
+/// `namespaces_scanned` counts the namespaces that were actually read to the
+/// end, so a lenient scan states its own coverage instead of leaving the caller
+/// to assume that an empty `skipped` means the whole store was seen.
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct RedundancyScan {
+    pub triggers: Vec<Trigger>,
+    pub skipped: Vec<SkippedNamespace>,
+    pub namespaces_scanned: usize,
+}
+
+/// Scan every namespace, failing on the first one that cannot be read.
+///
+/// Strict is the default because a partial scan and a complete one are
+/// indistinguishable from the triggers alone: a caller that persists findings
+/// or reports "no redundancy" would be asserting coverage it did not have.
+pub fn scan_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<RedundancyScan> {
+    scan_redundancy_with(db, false, |namespace| {
+        check_redundancy_in_namespace(db, namespace, sim_threshold)
+    })
+}
+
+/// Scan every namespace, reporting the ones that could not be read.
+///
+/// Explicit, never the default: the caller is asserting that a partial result
+/// is still useful, and it must look at `skipped` to keep that honest.
+pub fn scan_redundancy_lenient(db: &YantrikDB, sim_threshold: f64) -> Result<RedundancyScan> {
+    scan_redundancy_with(db, true, |namespace| {
+        check_redundancy_in_namespace(db, namespace, sim_threshold)
+    })
+}
+
+fn scan_redundancy_with(
+    db: &YantrikDB,
+    lenient: bool,
+    mut scan_one: impl FnMut(&str) -> Result<Vec<Trigger>>,
+) -> Result<RedundancyScan> {
+    let mut scan = RedundancyScan::default();
+    for namespace in redundancy_namespaces(db)? {
+        match scan_one(&namespace) {
+            Ok(found) => {
+                scan.namespaces_scanned += 1;
+                scan.triggers.extend(found);
+            }
+            Err(source) if lenient => scan.skipped.push(SkippedNamespace {
+                namespace,
+                reason: source.to_string(),
+            }),
+            Err(source) => {
+                return Err(YantrikDbError::NamespaceScanFailed {
+                    namespace,
+                    source: Box::new(source),
+                })
+            }
+        }
+    }
+    Ok(scan)
 }
 
 fn check_redundancy_in_namespace(
@@ -2477,6 +2550,114 @@ mod namespace_scope_tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Strict is the default: the first namespace that cannot be read fails the
+    /// whole scan, and the error names the namespace while keeping the original
+    /// error reachable.
+    #[test]
+    fn a_strict_scan_names_the_failing_namespace_and_keeps_the_source() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        episodic(&db, "alpha note", "alpha");
+        episodic(&db, "beta note", "beta");
+
+        let err = scan_redundancy_with(&db, false, |namespace| {
+            if namespace == "beta" {
+                Err(YantrikDbError::Database(
+                    rusqlite::Error::QueryReturnedNoRows,
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .expect_err("a strict scan must not return a partial result");
+
+        match err {
+            YantrikDbError::NamespaceScanFailed { namespace, source } => {
+                assert_eq!(namespace, "beta");
+                assert!(
+                    matches!(*source, YantrikDbError::Database(_)),
+                    "the original error must survive the wrap: {source}"
+                );
+            }
+            other => panic!("expected NamespaceScanFailed, got {other:?}"),
+        }
+    }
+
+    /// Lenient is opt-in and states its own coverage: the skipped namespaces are
+    /// named, and `namespaces_scanned` counts only the ones read to the end.
+    #[test]
+    fn a_lenient_scan_reports_what_it_skipped_and_counts_what_it_read() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for namespace in ["alpha", "beta", "gamma"] {
+            episodic(&db, "one note", namespace);
+        }
+
+        let scan = scan_redundancy_with(&db, true, |namespace| {
+            if namespace == "alpha" {
+                Ok(Vec::new())
+            } else {
+                Err(YantrikDbError::InvalidInput(format!(
+                    "unreadable: {namespace}"
+                )))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(scan.namespaces_scanned, 1);
+        assert_eq!(scan.triggers.len(), 0);
+        let mut skipped: Vec<&str> = scan.skipped.iter().map(|s| s.namespace.as_str()).collect();
+        skipped.sort();
+        assert_eq!(skipped, ["beta", "gamma"]);
+        assert!(
+            scan.skipped
+                .iter()
+                .all(|s| s.reason.contains("unreadable:")),
+            "a skip without a reason is an empty assertion: {:?}",
+            scan.skipped
+        );
+    }
+
+    /// A lenient scan where every namespace fails is a scan of nothing, and it
+    /// has to say so rather than look like a clean store.
+    #[test]
+    fn a_lenient_scan_of_nothing_reports_zero_coverage() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        episodic(&db, "one note", "alpha");
+        episodic(&db, "one note", "beta");
+
+        let scan = scan_redundancy_with(&db, true, |_| {
+            Err(YantrikDbError::InvalidInput("locked".into()))
+        })
+        .unwrap();
+
+        assert_eq!(scan.namespaces_scanned, 0);
+        assert_eq!(scan.skipped.len(), 2);
+        assert!(scan.triggers.is_empty());
+    }
+
+    /// End to end on a real store: two namespaces, one redundant pair each.
+    #[test]
+    fn a_scan_counts_the_namespaces_it_read_on_a_real_store() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for namespace in ["alpha", "beta"] {
+            episodic(&db, "the deploy runs on fridays after lunch", namespace);
+            episodic(&db, "the deploy runs on fridays after lunch", namespace);
+        }
+
+        let scan = scan_redundancy(&db, 0.85).unwrap();
+        assert_eq!(scan.namespaces_scanned, 2);
+        assert!(scan.skipped.is_empty());
+        assert_eq!(
+            scan.triggers.len(),
+            2,
+            "one pair per namespace, never across"
+        );
+        assert_eq!(
+            check_redundancy(&db, 0.85).unwrap().len(),
+            scan.triggers.len(),
+            "the fail-fast path must see the same pairs"
+        );
     }
 
     /// #262: the aggregate checks are store-wide, and the trigger has to say so
