@@ -121,5 +121,28 @@ def test_session_duration_becomes_measurable(db):
     assert db.observer_summary("beta")["session_duration_secs"] == 0.0
 
 
-def test_evicted_scopes_is_reported_per_namespace(db):
-    assert db.observer_summary("alpha")["evicted_scopes"] == 0
+def test_a_new_namespace_beyond_the_cap_raises_a_typed_error(db):
+    # The default ceiling is 32 scopes, and `default` occupies one of them, so
+    # 31 other namespaces fit and the 32nd is refused. No config plumbing is
+    # needed on the Python side to pin this.
+    assert "ObserverNamespaceLimit" in dir(yantrikdb)
+    for i in range(31):
+        db.observe_batch([opened()], namespace=f"ns{i}")
+    before = db.observer_summary("overflow")
+    with pytest.raises(yantrikdb.ObserverNamespaceLimit) as caught:
+        db.observe_batch([opened()], namespace="overflow")
+    # A capacity refusal, not bad input: the batch itself was valid.
+    assert not isinstance(caught.value, ValueError)
+    assert isinstance(caught.value, RuntimeError)
+    assert "max_namespaces" in str(caught.value)
+
+    # Nothing was written for the refused scope.
+    after = db.observer_summary("overflow")
+    assert before["total_events"] == 0 and after["total_events"] == 0
+    assert after["buffer_size"] == 0
+
+    # Existing scopes kept their data, and `default` is still admitted.
+    assert db.observer_summary("ns0")["total_events"] == 1
+    db.observe_batch([opened()])
+    assert db.observer_summary()["total_events"] == 1
+

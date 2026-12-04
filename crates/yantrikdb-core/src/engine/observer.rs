@@ -19,8 +19,8 @@ const OBSERVER_STATE_META_KEY: &str = "event_observer_state";
 const OBSERVER_BUFFER_META_KEY: &str = "event_observer_buffer";
 /// Meta key for persisted observer config.
 const OBSERVER_CONFIG_META_KEY: &str = "event_observer_config";
-/// Meta key for the resident-scope registry (which scopes exist, when each was
-/// last written, how large its persisted buffer is).
+/// Meta key for the scope registry: which namespaces own observer storage, when
+/// each was last written, how many events its persisted buffer holds.
 const OBSERVER_SCOPES_META_KEY: &str = "event_observer_scopes";
 
 /// The namespace that owns the legacy, unsuffixed keys.
@@ -52,12 +52,11 @@ fn observer_key(base: &str, namespace: &str) -> String {
     }
 }
 
-/// One scope in the residency registry.
+/// One scope in the registry.
 ///
-/// This is the accounting the memory budget reads: how much a scope's persisted
-/// buffer holds and when it was last written. A scope is dropped from the
-/// registry ("evicted") when the budget is exhausted; its buffer and state stay
-/// in the store and are reloaded on the next write to that scope.
+/// This is the store's record that a namespace owns observer storage: how many
+/// events its persisted buffer holds, and when it was last written. A scope is
+/// removed only by an explicit reset of that scope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScopeEntry {
     /// Epoch seconds of the last accepted write in this scope.
@@ -66,7 +65,7 @@ struct ScopeEntry {
     buffer_len: usize,
 }
 
-/// The set of scopes currently counted against the memory budget.
+/// The set of scopes that own observer storage in this store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ScopeRegistry {
     #[serde(default)]
@@ -74,19 +73,6 @@ struct ScopeRegistry {
 }
 
 impl ScopeRegistry {
-    fn total_events(&self) -> usize {
-        self.scopes.values().map(|e| e.buffer_len).sum()
-    }
-
-    /// The scope written longest ago, excluding `keep`.
-    fn oldest_other(&self, keep: &str) -> Option<String> {
-        self.scopes
-            .iter()
-            .filter(|(ns, _)| ns.as_str() != keep)
-            .min_by(|a, b| a.1.last_write_at.total_cmp(&b.1.last_write_at))
-            .map(|(ns, _)| ns.clone())
-    }
-
     fn touch(&mut self, namespace: &str, now: f64, buffer_len: usize) {
         self.scopes.insert(
             namespace.to_owned(),
@@ -146,54 +132,44 @@ fn save_registry(conn: &rusqlite::Connection, registry: &ScopeRegistry) -> Resul
     Ok(())
 }
 
-/// Drop one scope from the residency registry and count that where it happened.
+/// The store-wide observer policy: the unsuffixed config key only.
 ///
-/// The scope's buffer and state keys are untouched: this is accounting, not
-/// deletion. The next write to that scope re-registers it and reloads its
-/// buffer, so an evicted scope loses nothing but its place in the budget.
-fn evict_scope(
-    conn: &rusqlite::Connection,
-    registry: &mut ScopeRegistry,
-    namespace: &str,
-) -> Result<()> {
-    let state_key = observer_key(OBSERVER_STATE_META_KEY, namespace);
-    if let Some(json) = YantrikDB::get_meta(conn, &state_key)? {
-        if let Ok(mut state) = serde_json::from_str::<ObserverState>(&json) {
-            state.evicted_scopes = state.evicted_scopes.saturating_add(1);
-            let out = serde_json::to_string(&state).map_err(meta_encode_error)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                rusqlite::params![state_key, out],
-            )?;
-        }
+/// A store-wide ceiling must not be read through `config:{ns}` — a per-scope
+/// override would then change a global limit depending on who is writing.
+fn load_global_config(conn: &rusqlite::Connection) -> Result<ObserverConfig> {
+    match YantrikDB::get_meta(conn, OBSERVER_CONFIG_META_KEY)? {
+        Some(json) => serde_json::from_str(&json).map_err(meta_decode_error),
+        None => Ok(ObserverConfig::default()),
     }
-    registry.scopes.remove(namespace);
-    Ok(())
 }
 
-/// Keep the residency registry inside the configured budgets.
+/// Decide whether a write may create `namespace`, and refuse rather than evict.
 ///
-/// Two ceilings: how many scopes may be registered, and how many events those
-/// scopes' persisted buffers hold together. Both evict the least-recently
-/// written scope other than the one being written right now, so a write never
-/// evicts itself.
-fn enforce_memory_budget(
-    conn: &rusqlite::Connection,
-    registry: &mut ScopeRegistry,
-    keep: &str,
-    config: &ObserverConfig,
-) -> Result<()> {
-    while registry.scopes.len() > config.max_namespaces.max(1) {
-        match registry.oldest_other(keep) {
-            Some(namespace) => evict_scope(conn, registry, &namespace)?,
-            None => break,
-        }
+/// The decision on #376: no resident cache, and no eviction of an existing
+/// scope's storage. A store at the ceiling refuses the *new* scope and writes
+/// nothing, so the bound is exact and no scope's data ever disappears to make
+/// room for another's.
+///
+/// `default` is always admitted, and its slot is counted. If `default` has not
+/// written yet, one slot stays reserved for it, so at most
+/// `max_namespaces - 1` other scopes can exist — otherwise a flood of new scopes
+/// could consume every slot and leave the scope every unscoped caller writes to
+/// refused.
+fn admit_scope(registry: &ScopeRegistry, namespace: &str, max_namespaces: usize) -> Result<()> {
+    if registry.scopes.contains_key(namespace) {
+        return Ok(());
     }
-    while registry.total_events() > config.max_buffer_events_total.max(1) {
-        match registry.oldest_other(keep) {
-            Some(namespace) => evict_scope(conn, registry, &namespace)?,
-            None => break,
-        }
+    if namespace == DEFAULT_OBSERVER_NAMESPACE {
+        return Ok(());
+    }
+    let reserved_for_default =
+        usize::from(!registry.scopes.contains_key(DEFAULT_OBSERVER_NAMESPACE));
+    let cap = max_namespaces.max(1);
+    if registry.scopes.len() + reserved_for_default >= cap {
+        return Err(crate::error::YantrikDbError::ObserverNamespaceLimit {
+            namespace: namespace.to_owned(),
+            max_namespaces: cap,
+        });
     }
     Ok(())
 }
@@ -388,9 +364,9 @@ impl YantrikDB {
     /// events were counted.
     ///
     /// Scoping is by key, so a write in `alpha` cannot overwrite `beta`'s state
-    /// at all. The residency registry and the memory budget are updated inside
-    /// the same transaction, so a crash cannot leave a buffer that the budget
-    /// does not know about.
+    /// at all. The scope registry is updated inside the same transaction, so a
+    /// crash cannot leave a scope that the registry does not know about — and a
+    /// refused write leaves neither a buffer, nor a state, nor a registry entry.
     ///
     /// The `save_*` methods re-acquire the lock and would deadlock here, so the
     /// writes go through this same guard.
@@ -415,6 +391,16 @@ impl YantrikDB {
         let guard = super::savepoint::SavepointGuard::new(&conn, "observer_intake")?;
 
         let result = (|| -> Result<T> {
+            // Admission first: a new scope beyond the ceiling is refused before
+            // anything is written, and the ceiling comes from the unsuffixed
+            // config only.
+            let mut registry = load_registry(&conn)?;
+            admit_scope(
+                &registry,
+                &namespace,
+                load_global_config(&conn)?.max_namespaces,
+            )?;
+
             let mut state: ObserverState = match Self::get_meta(&conn, &state_key)? {
                 Some(json) => serde_json::from_str(&json).map_err(meta_decode_error)?,
                 None => {
@@ -454,7 +440,6 @@ impl YantrikDB {
 
             let mut registry = load_registry(&conn)?;
             registry.touch(&namespace, now(), buffer.len());
-            enforce_memory_budget(&conn, &mut registry, &namespace, &state.config)?;
             save_registry(&conn, &registry)?;
 
             Ok(out)
@@ -476,11 +461,16 @@ impl YantrikDB {
     }
 
     /// Start a new observer session in one namespace.
+    ///
+    /// Through the same guarded write as the intake: a session start persists a
+    /// state document, so it must also register the scope. Loading and saving
+    /// around the registry is how a scope ends up in the store without an entry
+    /// — the shape this review asked to close.
     pub fn observer_start_session_for(&self, namespace: &str) -> Result<()> {
-        let namespace = scoped_observer_namespace(namespace);
-        let mut state = self.load_observer_state_for(namespace)?;
-        state.session_start = now();
-        self.save_observer_state_for(namespace, &state)
+        self.update_observer_in(namespace, |_buffer, state| {
+            state.session_start = now();
+            ((), false)
+        })
     }
 
     // ── Query API ──
@@ -604,16 +594,15 @@ impl YantrikDB {
     }
 
     /// Prune events older than the configured retention period in one namespace.
+    ///
+    /// Same guarded path as the intake, so the registry's `buffer_len` follows
+    /// the buffer it describes.
     pub fn observer_prune_for(&self, namespace: &str) -> Result<usize> {
-        let namespace = scoped_observer_namespace(namespace);
-        let mut buffer = self.load_event_buffer_for(namespace)?;
-        let state = self.load_observer_state_for(namespace)?;
-        let cutoff = now() - state.config.retention_secs;
-        let pruned = buffer.prune_before(cutoff);
-        if pruned > 0 {
-            self.save_event_buffer_for(namespace, &buffer)?;
-        }
-        Ok(pruned)
+        self.update_observer_in(namespace, |buffer, state| {
+            let cutoff = now() - state.config.retention_secs;
+            let pruned = buffer.prune_before(cutoff);
+            (pruned, pruned > 0)
+        })
     }
 
     /// Disable an event kind in `default`.
@@ -655,14 +644,43 @@ impl YantrikDB {
     }
 
     /// Reset one namespace's observer (clear buffer and counters). Irreversible.
+    ///
+    /// `default` clears what it holds and keeps its slot. Any other scope is
+    /// **deleted**: its state and buffer keys go, and it leaves the registry, so
+    /// an explicit reset frees a slot for a new scope. This is the only place in
+    /// this API that deletes a scope's data — the cap refuses, it never evicts.
     pub fn observer_reset_for(&self, namespace: &str) -> Result<()> {
-        let namespace = scoped_observer_namespace(namespace);
-        let config = self.load_observer_config_for(namespace)?;
-        let state = ObserverState::with_config(config.clone());
-        let buffer = EventBuffer::new(config.capacity_for(namespace));
-        self.save_observer_state_for(namespace, &state)?;
-        self.save_event_buffer_for(namespace, &buffer)?;
-        Ok(())
+        let namespace = scoped_observer_namespace(namespace).to_owned();
+        if namespace == DEFAULT_OBSERVER_NAMESPACE {
+            return self.update_observer_in(&namespace, |buffer, state| {
+                let capacity = state.config.capacity_for(&namespace);
+                *state = ObserverState::with_config(state.config.clone());
+                *buffer = EventBuffer::new(capacity);
+                ((), true)
+            });
+        }
+
+        let state_key = observer_key(OBSERVER_STATE_META_KEY, &namespace);
+        let buffer_key = observer_key(OBSERVER_BUFFER_META_KEY, &namespace);
+        let conn = self.conn();
+        let guard = super::savepoint::SavepointGuard::new(&conn, "observer_reset")?;
+        let result = (|| -> Result<()> {
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2)",
+                rusqlite::params![state_key, buffer_key],
+            )?;
+            let mut registry = load_registry(&conn)?;
+            registry.scopes.remove(&namespace);
+            save_registry(&conn, &registry)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                guard.release()?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1040,56 +1058,223 @@ mod tests {
         );
     }
 
-    #[test]
-    fn memory_budget_evicts_the_oldest_scope_without_deleting_its_data() {
-        let db = test_db();
-
-        let mut config = db.load_observer_config().unwrap();
-        config.max_namespaces = 2;
-        db.save_observer_config(&config).unwrap();
-
-        for ns in ["alpha", "beta", "gamma"] {
-            db.observe_batch_in(
-                ns,
-                vec![make_event(SystemEventData::AppOpened { app_id: 1 })],
-            )
+    fn meta_keys_with_prefix(db: &YantrikDB, base: &str) -> Vec<String> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT key FROM meta WHERE key = ?1 OR key LIKE ?2 ORDER BY key")
             .unwrap();
-        }
+        let keys = stmt
+            .query_map(rusqlite::params![base, format!("{base}:%")], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        keys
+    }
 
-        // One scope had to leave the registry: the least recently written.
-        let gamma = db.observer_summary_for("gamma").unwrap();
-        assert_eq!(gamma.total_events, 1, "the current scope is never evicted");
+    fn meta_snapshot(db: &YantrikDB) -> Vec<(String, String)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM meta ORDER BY key")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
 
-        let registry_json: String = db
-            .conn()
+    fn set_max_namespaces(db: &YantrikDB, max_namespaces: usize) {
+        let mut config = db.load_observer_config().unwrap();
+        config.max_namespaces = max_namespaces;
+        db.save_observer_config(&config).unwrap();
+    }
+
+    fn registry_json(db: &YantrikDB) -> String {
+        db.conn()
             .query_row(
                 "SELECT value FROM meta WHERE key = 'event_observer_scopes'",
                 [],
-                |r| r.get(0),
+                |r| r.get::<_, String>(0),
             )
-            .unwrap();
-        assert_eq!(
-            registry_json.matches("\"buffer_len\"").count(),
-            2,
-            "the registry must hold exactly max_namespaces scopes: {registry_json}"
+            .unwrap_or_default()
+    }
+
+    fn opened() -> SystemEvent {
+        make_event(SystemEventData::AppOpened { app_id: 1 })
+    }
+
+    #[test]
+    fn namespaces_beyond_the_cap_are_refused_and_nothing_is_written() {
+        let db = test_db();
+        // default counts as one slot, so this allows default + two more.
+        set_max_namespaces(&db, 3);
+        db.observe(opened()).unwrap();
+        db.observe_batch_in("alpha", vec![opened()]).unwrap();
+        db.observe_batch_in("beta", vec![opened()]).unwrap();
+        assert_eq!(meta_keys_with_prefix(&db, "event_observer_buffer").len(), 3);
+
+        let before = meta_snapshot(&db);
+        for i in 0..5 {
+            let ns = format!("flood{i}");
+            let err = db
+                .observe_batch_in(&ns, vec![opened()])
+                .expect_err("a new scope beyond the cap must be refused");
+            match err {
+                crate::error::YantrikDbError::ObserverNamespaceLimit {
+                    namespace,
+                    max_namespaces,
+                } => {
+                    assert_eq!(namespace, ns, "the refusal names the scope it refused");
+                    assert_eq!(max_namespaces, 3, "the refusal names the knob's value");
+                }
+                other => panic!("expected ObserverNamespaceLimit, got {other:?}"),
+            }
+            assert_eq!(
+                meta_snapshot(&db),
+                before,
+                "a refused write must leave meta unchanged"
+            );
+        }
+
+        // The store never grew past the cap, in either document.
+        assert!(meta_keys_with_prefix(&db, "event_observer_buffer").len() <= 3);
+        assert!(meta_keys_with_prefix(&db, "event_observer_state").len() <= 3);
+        // And nothing was taken away from the scopes that were already there.
+        assert_eq!(db.observer_summary_for("alpha").unwrap().total_events, 1);
+        assert_eq!(db.observer_summary_for("beta").unwrap().total_events, 1);
+        assert_eq!(db.observer_summary().unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn default_is_always_admitted_and_its_slot_is_counted() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        // With default not written yet, one of the two slots stays reserved for
+        // it: alpha is admitted, a second scope is not.
+        db.observe_in("alpha", opened()).unwrap();
+        assert!(matches!(
+            db.observe_in("beta", opened()).unwrap_err(),
+            crate::error::YantrikDbError::ObserverNamespaceLimit { .. }
+        ));
+
+        // default is never refused, and it fills the slot that was reserved.
+        db.observe_in("default", opened()).unwrap();
+        assert_eq!(meta_keys_with_prefix(&db, "event_observer_state").len(), 2);
+        assert!(matches!(
+            db.observe_in("gamma", opened()).unwrap_err(),
+            crate::error::YantrikDbError::ObserverNamespaceLimit { .. }
+        ));
+
+        // A cap of one leaves room for default only.
+        let sole = test_db();
+        set_max_namespaces(&sole, 1);
+        assert!(matches!(
+            sole.observe_in("alpha", opened()).unwrap_err(),
+            crate::error::YantrikDbError::ObserverNamespaceLimit { .. }
+        ));
+        sole.observe(opened()).unwrap();
+    }
+
+    #[test]
+    fn a_namespace_config_override_cannot_raise_the_store_wide_cap() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        let mut per_scope = db.load_observer_config_for("alpha").unwrap();
+        per_scope.max_namespaces = 99;
+        db.save_observer_config_for("alpha", &per_scope).unwrap();
+
+        db.observe_in("alpha", opened()).unwrap();
+        match db.observe_in("beta", opened()).unwrap_err() {
+            crate::error::YantrikDbError::ObserverNamespaceLimit { max_namespaces, .. } => {
+                assert_eq!(
+                    max_namespaces, 2,
+                    "the ceiling is the unsuffixed config's, not the writer's override"
+                );
+            }
+            other => panic!("expected ObserverNamespaceLimit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reset_of_a_non_default_scope_deletes_its_storage_and_frees_its_slot() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        db.observe_batch_in("alpha", vec![opened()]).unwrap();
+        assert!(db.observe_in("beta", opened()).is_err());
+
+        db.observer_reset_for("alpha").unwrap();
+
+        assert!(
+            meta_keys_with_prefix(&db, "event_observer_buffer").is_empty(),
+            "the reset scope's buffer must be gone"
+        );
+        assert!(
+            meta_keys_with_prefix(&db, "event_observer_state").is_empty(),
+            "the reset scope's state must be gone"
+        );
+        let registry = registry_json(&db);
+        assert!(
+            !registry.contains("alpha"),
+            "the reset scope must leave the registry: {registry}"
         );
 
-        // Eviction is residency, not deletion: the evicted scope kept its
-        // events, and the eviction is counted in that scope's own state.
-        let evicted: Vec<&str> = ["alpha", "beta"]
-            .iter()
-            .copied()
-            .filter(|ns| db.observer_summary_for(ns).unwrap().evicted_scopes > 0)
-            .collect();
+        // The freed slot is usable.
+        db.observe_batch_in("beta", vec![opened()]).unwrap();
+        assert_eq!(db.observer_summary_for("beta").unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn reset_of_default_clears_it_and_keeps_its_slot() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        db.observe_batch(vec![opened(), opened()]).unwrap();
+        assert_eq!(db.observer_summary().unwrap().total_events, 2);
+
+        db.observer_reset().unwrap();
+
+        assert_eq!(db.observer_summary().unwrap().total_events, 0);
         assert_eq!(
-            evicted.len(),
+            meta_keys_with_prefix(&db, "event_observer_state").len(),
             1,
-            "exactly one scope was evicted: {evicted:?}"
+            "default keeps its keys and its slot"
         );
-        assert_eq!(
-            db.observer_summary_for(evicted[0]).unwrap().total_events,
-            1,
-            "an evicted scope keeps its data"
+        db.observe_in("alpha", opened()).unwrap();
+        assert!(
+            db.observe_in("beta", opened()).is_err(),
+            "default still occupies the slot it never gave up"
+        );
+    }
+
+    #[test]
+    fn start_session_and_prune_go_through_the_registry() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        // A session start persists a state document, so it creates a scope —
+        // and the registry has to say so.
+        db.observer_start_session_for("alpha").unwrap();
+        let registry = registry_json(&db);
+        assert!(
+            registry.contains("alpha"),
+            "a scope with a state document must be registered: {registry}"
+        );
+        // It used the one non-default slot.
+        assert!(db.observe_in("beta", opened()).is_err());
+
+        // A prune leaves the scope registered and its size truthful.
+        assert_eq!(db.observer_prune_for("alpha").unwrap(), 0);
+        let registry = registry_json(&db);
+        assert!(registry.contains("alpha"));
+        assert!(
+            registry.contains("\"buffer_len\":0"),
+            "the registry follows the buffer it describes: {registry}"
         );
     }
 }

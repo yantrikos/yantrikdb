@@ -50,38 +50,71 @@ policy has a store-wide default with optional per-namespace override. Otherwise
 an operator who tunes `buffer_capacity` on an existing store would silently tune
 only one namespace, and every other scope would keep the compiled-in default.
 
-Effective config = `config:{ns}` if present, else `config`. Effective
-`buffer_capacity` is further bounded by the memory budget in §3.
+Effective config = `config:{ns}` if present, else `config`. The per-scope
+`buffer_capacity` is the stored bound; §3 has the store-wide arithmetic.
 
 Normalisation: the engine rule is that blank means `default`
 (`normalize_namespace` in `record.rs`). It applies on **both** sides — intake and
 reader — and to whitespace-only namespaces. A namespace is stored normalised,
 never as given.
 
-## 3. Bounded memory
+## 3. Bounded storage
 
-A buffer is a persisted ring; the cap that matters is how much is resident at
-once across all scopes.
+A buffer is a persisted ring. What this section bounds is **stored data**: the
+number of scopes that own observer storage, and the number of events in each
+scope's persisted buffer. It does not bound working memory during a call, and it
+does not bound the store-wide event rate — both are named at the end of this
+section as follow-ups.
 
-- `max_namespaces` (default **32**): the number of scopes whose buffer and state
-  are held in memory at the same time.
-- Per-scope capacity keeps its meaning, but non-`default` scopes get a smaller
-  compiled-in default (**2,000** events) than `default` (**10,000**, unchanged),
-  and the effective capacity is `min(config, remaining budget)`.
-- Total budget: `max_buffer_events_total` (default **50,000**) ≈ a few MB of
-  events; when it is exhausted, the least-recently-written scope's buffer is
-  **flushed to its key and dropped from memory**. It is not deleted: the state
-  key stays, the counters stay, and the next event in that scope reloads the
-  buffer.
+- `max_namespaces` (default **32**): how many namespaces may own observer
+  storage in one store. `default` is always admitted, and **its slot is part of
+  the count**, so at most `max_namespaces - 1` other scopes can exist.
+- Per-scope capacity keeps its meaning: `default` keeps **10,000** events
+  (unchanged), any other scope gets **2,000** (`min(buffer_capacity,
+  non_default_buffer_capacity)`). The store-wide bound is therefore exact:
+  `10,000 + (max_namespaces - 1) × 2,000` events across all scopes.
+- `max_buffer_events_total` is **removed**. Under refusal it could only work by
+  letting one scope's fullness block another scope's writes, and it was never
+  implemented as written: the note claimed the effective capacity was
+  `min(config, remaining budget)`, which `capacity_for` never did.
 
-Eviction is therefore a residency decision, never a data decision. A scope that
-is evicted keeps its totals; a scope that is over capacity loses its oldest
-events exactly as it does today, and that loss is visible in `dropped` /
-`evicted` counters rather than inferred.
+**A scope beyond the ceiling is refused, not evicted.** A write that would
+create a new scope while the store is at `max_namespaces` fails with
+`YantrikDbError::ObserverNamespaceLimit` and writes **nothing** — no buffer, no
+state, no registry entry. Python raises a typed
+`yantrikdb.ObserverNamespaceLimit` (a `RuntimeError`, deliberately not a
+`ValueError`: the batch is valid, the store is at capacity). The message names
+the knob. No scope's data is ever deleted to make room for another's.
 
-When `max_namespaces` is reached, the scope with the smallest `last_flush_at`
-is evicted first, and the eviction is counted in the *evicted scope's* state
-(`evicted_scopes`) so the event is attributable rather than global.
+**An explicit reset is the one place that deletes.** `observer_reset_for` on a
+non-default scope removes that scope's buffer and state keys and unregisters it,
+freeing its slot; on `default` it clears what the scope holds and keeps its
+slot. Nothing else in this surface removes a scope.
+
+**The registry is the truth about which scopes exist.** Intake, session start,
+prune and reset all go through the same guarded transaction, so a scope cannot
+exist in the store without an entry — or be counted without storage. The
+store-wide ceiling is read from the unsuffixed config only; a `config:{ns}`
+override must not change a global limit depending on who is writing.
+
+Precision, because these four numbers are not interchangeable and have been
+mistaken for each other:
+
+1. **events in one scope's persisted buffer** — bounded by that scope's capacity;
+2. **bytes of a persisted buffer document** — the JSON cost of (1), which is
+   what the store actually holds;
+3. **working memory during one call** — transient, proportional to the scope
+   being written, and **not measured or bounded** by slice 1;
+4. **store-wide event rate** — events per second across every scope,
+   **not bounded or measured** by slice 1.
+
+Two known follow-ups, separate from this slice:
+
+- a store-wide event-rate limit (only the per-scope `max_events_per_sec` exists);
+- trimming `recent_timestamps` for idle scopes — the state document trims them
+  only when that scope records again, so an idle scope can hold up to
+  `max_events_per_sec × rate_window_secs` timestamps (30,000 at the defaults).
+  This predates the namespacing work.
 
 ## 4. Atomicity: no lost updates
 
@@ -125,9 +158,11 @@ autonomous_beliefs(namespace: str = "default") -> list[dict]   # experimental
 - Validation, all-or-nothing: unknown `kind`, unknown key, missing `data`
   payload, non-finite timestamp, or a bad element mid-list raises `ValueError`
   naming the **index**. Blank `namespace` means `default`.
-- `observer_summary` returns a fixed key set: `totals`, `dropped`, `evicted`,
-  `rate_per_sec`, `most_active_kind` (`as_str` or `None`), `session_duration_secs`,
-  `per_kind` (`dict[str, int]`), `namespace`. An aggregate reader over all
+- `observer_summary` returns a fixed key set: `namespace`, `total_events`,
+  `buffer_size`, `total_dropped`, `current_rate`, `most_active_kind` (`as_str`
+  or `None`), `session_duration_secs`, `pending_batch_count`, `kind_totals`
+  (`dict[str, int]`). A capacity refusal is `ObserverNamespaceLimit` (a
+  `RuntimeError`), never a `ValueError`. An aggregate reader over all
   scopes, if wanted, is a **separate** function that says so in its name and its
   docstring.
 - `autonomous_beliefs` docstring states it is experimental and returns `[]`
@@ -211,9 +246,10 @@ build can still read a store that only ever used `default`.
    **Direction agreed (Hugo):** global config defaults with per-namespace
    overrides, which is what §2 already proposes — `config:{ns}` overrides the
    unsuffixed policy key.
-3. **The three cap values** (`max_namespaces` 32, `max_buffer_events_total`
-   50,000, non-default capacity 2,000) are first guesses, not measurements. Your
-   call; they are config, so changing them later is not a breaking change.
+3. **The two cap values** (`max_namespaces` 32, non-default capacity 2,000) are
+   first guesses, not measurements. Your call; they are config, so changing them
+   later is not a breaking change. `max_buffer_events_total` is gone: under
+   refusal it could only let one scope's fullness block another's writes.
 4. **The minimum evidence for formation** — distinct events, distinct days, cap
    on confidence — stays open until slice 2, deliberately.
 

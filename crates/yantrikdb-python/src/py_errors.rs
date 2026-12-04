@@ -179,6 +179,21 @@ create_exception!(
 
 create_exception!(
     yantrikdb,
+    ObserverNamespaceLimit,
+    PyRuntimeError,
+    "The write would have created a new observer namespace beyond the store's \
+     ceiling (ObserverConfig::max_namespaces, read from the store-wide config) \
+     and nothing was written — the buffer, the state and the scope registry are \
+     exactly as they were. The batch itself is valid: this is a capacity \
+     decision, not bad input, which is why it is a RuntimeError and not a \
+     ValueError. `default` is never refused, and its slot is part of the count. \
+     Not retryable as-is: write to a scope that already exists, explicitly reset \
+     a scope you no longer need (engine `observer_reset_for`, which frees its \
+     slot), or raise max_namespaces in the store-wide config."
+);
+
+create_exception!(
+    yantrikdb,
     InvalidThreadTopicError,
     PyRuntimeError,
     "A recall_thread topic rid did not resolve to a visible, verified topic \

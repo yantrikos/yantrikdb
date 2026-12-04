@@ -726,6 +726,11 @@ impl PyYantrikDB {
     /// missing or non-finite timestamp, or a non-dict element raises
     /// `ValueError` naming the index, and nothing is written.
     ///
+    /// A namespace this call would have to *create* beyond the store's
+    /// `max_namespaces` raises `ObserverNamespaceLimit` and writes nothing —
+    /// the batch is valid, the store is at capacity. No existing scope is
+    /// evicted to make room; reset a scope you no longer need to free a slot.
+    ///
     /// `namespace` defaults to `default`; a blank namespace means `default`, and
     /// surrounding whitespace is stripped.
     #[pyo3(signature = (events, namespace = "default"))]
@@ -772,7 +777,6 @@ impl PyYantrikDB {
         )?;
         dict.set_item("session_duration_secs", summary.session_duration_secs)?;
         dict.set_item("pending_batch_count", summary.pending_batch_count)?;
-        dict.set_item("evicted_scopes", summary.evicted_scopes)?;
         // `{kind: count}` — the counter stays an int. A tuple of
         // (name, str(count)) made a numeric value a string, the kind of shape a
         // host parses once and then has to coerce everywhere it uses it.
