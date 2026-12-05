@@ -25,6 +25,7 @@ pub mod digest;
 mod durable_embeddings;
 mod embedder_window;
 mod evaluator;
+pub mod experience;
 mod experimenter;
 mod extractor;
 pub mod facets;

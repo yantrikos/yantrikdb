@@ -6,6 +6,7 @@
 use crate::error::Result;
 use crate::flywheel::{
     form_beliefs, AutonomousBelief, BeliefCategory, BeliefStore, FlywheelConfig, FormationResult,
+    PatternObservation,
 };
 
 use super::{now, YantrikDB};
@@ -93,6 +94,46 @@ impl YantrikDB {
 
         let result = form_beliefs(&buffer, &state, &mut store, &config, ts);
 
+        self.save_belief_store(&store)?;
+        Ok(result)
+    }
+
+    /// Form beliefs from stored patterns and revise existing ones.
+    ///
+    /// The caller is the maintenance cycle: mining writes `patterns`, this pass
+    /// turns the ones with real evidence into beliefs, confirms growth,
+    /// contradicts shrinkage, and lets a vanished pattern lose its support.
+    pub fn form_beliefs_from_patterns(&self) -> Result<FormationResult> {
+        let mut store = self.load_belief_store()?;
+        let config = self.load_flywheel_config()?;
+        let ts = now();
+
+        let observations: Vec<PatternObservation> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT pattern_id, pattern_type, description, confidence, \
+                        COALESCE(json_extract(context, '$.dedup_key'), pattern_id), \
+                        COALESCE(json_extract(context, '$.mentions'), \
+                                 json_array_length(evidence_rids)), \
+                        COALESCE(json_extract(context, '$.strength'), confidence) \
+                 FROM patterns WHERE status = 'active'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(PatternObservation {
+                    pattern_id: row.get(0)?,
+                    pattern_type: row.get(1)?,
+                    description: row.get(2)?,
+                    confidence: row.get(3)?,
+                    dedup_key: row.get(4)?,
+                    evidence_count: row.get::<_, i64>(5).unwrap_or(0).max(0) as u32,
+                    strength: row.get(6)?,
+                })
+            })?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let result =
+            crate::flywheel::form_beliefs_from_patterns(&observations, &mut store, &config, ts);
         self.save_belief_store(&store)?;
         Ok(result)
     }
@@ -315,5 +356,67 @@ mod tests {
         let result = db.form_autonomous_beliefs().unwrap();
         assert!(result.new_beliefs.is_empty());
         assert_eq!(result.confirmed, 0);
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use crate::flywheel::{AutonomousBelief, BeliefCategory, BeliefEvidence};
+
+    /// The reader half: a belief the store holds must be retrievable through the
+    /// engine, with its evidence, not only readable as a JSON blob by hand.
+    #[test]
+    fn established_beliefs_are_readable_with_their_evidence() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut store = db.load_belief_store().unwrap();
+        let mut belief = AutonomousBelief::new(
+            "'Plaza' bridges 3 domains".to_string(),
+            BeliefCategory::Pattern,
+            "pattern:entity_bridge:Plaza".to_string(),
+            BeliefEvidence::Pattern {
+                pattern_type: "entity_bridge".to_string(),
+                pattern_id: "pid-1".to_string(),
+                evidence_count: 64,
+                strength: 0.83,
+            },
+            1000.0,
+        );
+        belief.set_measured_confidence(0.83, 1000.0);
+        store.upsert(belief);
+        // a candidate stays below the established threshold
+        let mut weak = AutonomousBelief::new(
+            "weak".to_string(),
+            BeliefCategory::Pattern,
+            "pattern:weak".to_string(),
+            BeliefEvidence::Pattern {
+                pattern_type: "entity_bridge".to_string(),
+                pattern_id: "pid-2".to_string(),
+                evidence_count: 3,
+                strength: 0.3,
+            },
+            1000.0,
+        );
+        weak.set_measured_confidence(0.30, 1000.0);
+        store.upsert(weak);
+        db.save_belief_store(&store).unwrap();
+
+        let established = db.get_established_beliefs().unwrap();
+        assert_eq!(established.len(), 1, "only the established one");
+        assert_eq!(established[0].dedup_key, "pattern:entity_bridge:Plaza");
+        match &established[0].evidence {
+            BeliefEvidence::Pattern {
+                pattern_id,
+                evidence_count,
+                ..
+            } => {
+                assert_eq!(pattern_id, "pid-1");
+                assert_eq!(*evidence_count, 64);
+            }
+            other => panic!("lost the evidence link: {other:?}"),
+        }
+
+        let (total, est, cand) = db.belief_store_stats().unwrap();
+        assert_eq!((total, est, cand), (2, 1, 1));
     }
 }

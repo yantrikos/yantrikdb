@@ -1593,6 +1593,7 @@ mod tests {
                 peak_hour: 9,
                 quiet_hours: vec![],
                 distribution_skew: 0.8,
+                sample_size: 100,
             },
             86400.0 * 100.0,
         );

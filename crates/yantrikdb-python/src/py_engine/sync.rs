@@ -402,6 +402,9 @@ impl PyYantrikDB {
         recalibrate_importance = true,
         backfill_entities = true,
         auto_relate = true,
+        form_beliefs = true,
+        form_lesson_beliefs = true,
+        form_observer_beliefs = true,
         max_auto_relate_edges = 500,
         split_oversized = false,
         split_min_chars = 1500,
@@ -418,6 +421,9 @@ impl PyYantrikDB {
         recalibrate_importance: bool,
         backfill_entities: bool,
         auto_relate: bool,
+        form_beliefs: bool,
+        form_lesson_beliefs: bool,
+        form_observer_beliefs: bool,
         max_auto_relate_edges: usize,
         split_oversized: bool,
         split_min_chars: usize,
@@ -432,6 +438,9 @@ impl PyYantrikDB {
             recalibrate_importance,
             backfill_entities,
             auto_relate,
+            form_beliefs,
+            form_lesson_beliefs,
+            form_observer_beliefs,
             max_auto_relate_edges,
             split_oversized,
             split_min_chars,
@@ -451,6 +460,75 @@ impl PyYantrikDB {
     /// The last persisted maintenance-cycle summary (JSON), or None.
     fn last_maintenance_cycle(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
         Self::detached(slf, |db| db.last_maintenance_cycle())
+    }
+
+    /// Established autonomous beliefs (confidence >= 0.7) as JSON.
+    ///
+    /// The reader the flywheel was missing: a belief that nothing can read is
+    /// not knowledge, only a row. Serialized with its `BeliefEvidence`, which
+    /// for pattern-backed beliefs carries the `pattern_id` the belief rests on.
+    fn get_established_beliefs(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let beliefs = Self::detached(slf, |db| db.get_established_beliefs())?;
+        serde_json::to_string(&beliefs)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("serialize: {e}")))
+    }
+
+    /// (total, established, candidates) — a count without the payload.
+    fn belief_store_stats(slf: &Bound<'_, Self>) -> PyResult<(usize, usize, usize)> {
+        Self::detached(slf, |db| db.belief_store_stats())
+    }
+
+    /// Feed observed events (JSON array of `SystemEvent`) into the passive
+    /// observer. Returns how many were accepted.
+    ///
+    /// The observer had **no producer surface from Python**: neither
+    /// `observe_batch` nor its state was exported, so the buffer stayed empty
+    /// and the event-driven belief detectors never had anything to read. This
+    /// is the missing intake, not a new mechanism.
+    fn observe_batch(slf: &Bound<'_, Self>, events_json: &str) -> PyResult<u32> {
+        let events: Vec<yantrikdb_core::SystemEvent> = serde_json::from_str(events_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("events json: {e}")))?;
+        Self::detached(slf, |db| db.observe_batch(events))
+    }
+
+    /// Observer summary as JSON: counts, drops, rate, derived signals.
+    fn observer_summary(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let summary = Self::detached(slf, |db| db.observer_summary())?;
+        serde_json::to_string(&summary)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("serialize: {e}")))
+    }
+
+    /// Run the event-driven belief formation and return the result as JSON.
+    ///
+    /// The other half of the observer path: with `observe_batch` alone the
+    /// events would sit in the buffer unread, exactly as before. Idempotent in
+    /// the sense that re-running over an unchanged buffer forms nothing new.
+    fn form_autonomous_beliefs(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let result = Self::detached(slf, |db| db.form_autonomous_beliefs())?;
+        serde_json::to_string(&result)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("serialize: {e}")))
+    }
+
+    /// Capture a lesson natively (success | failure | refuted_hypothesis).
+    ///
+    /// Payload is the JSON form of `LessonRecord`: text, kind, context_terms,
+    /// method, limits, verification, verified. Returns the memory rid.
+    #[pyo3(signature = (payload_json, namespace = "default"))]
+    fn record_lesson(
+        slf: &Bound<'_, Self>,
+        payload_json: &str,
+        namespace: &str,
+    ) -> PyResult<String> {
+        let rec: yantrikdb_core::LessonRecord = serde_json::from_str(payload_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("lesson json: {e}")))?;
+        Self::detached(slf, |db| db.record_lesson(&rec, namespace))
+    }
+
+    /// Form beliefs from captured lessons (independent contexts only).
+    fn form_lesson_beliefs(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let result = Self::detached(slf, |db| db.form_beliefs_from_lessons())?;
+        serde_json::to_string(&result)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("serialize: {e}")))
     }
 
     /// The maintenance-debt ledger — how overdue is cognition? Returns a dict
