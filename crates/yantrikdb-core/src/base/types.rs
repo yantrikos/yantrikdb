@@ -57,6 +57,98 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+// ── Reranker trait ──
+
+/// Scores (query, document) pairs jointly: a cross-encoder, or anything
+/// with the same contract. Used by the opt-in rerank stage of recall
+/// ([`crate::YantrikDB::recall_reranked`]), which reorders the candidate
+/// pool the normal pipeline selected.
+///
+/// The engine ships no model. Hosts attach one: the MCP server through
+/// ONNX Runtime, the Python binding through any object with a
+/// `score(query, docs)` method.
+pub trait Reranker: Send + Sync {
+    /// One relevance score per document, in the order given; higher means
+    /// more relevant. Scores are read as logits: the engine ranks by
+    /// `sigmoid(score)`, times the pack trust-tier multiplier for pack rows.
+    /// A result of the wrong length, or one holding a non-finite value, is
+    /// treated like an error: the engine keeps its own order and reports
+    /// the fallback.
+    fn score(
+        &self,
+        query: &str,
+        docs: &[&str],
+    ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Human-readable model name, reported in the rerank report.
+    fn name(&self) -> String {
+        "reranker".to_string()
+    }
+
+    /// Stable model identity (for example a SHA-256 of the weights), when known.
+    fn fingerprint(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Where one returned record sat before and after the rerank stage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RerankHit {
+    pub rid: String,
+    /// The reranker's raw score for this record; `None` on a fallback.
+    pub rerank_score: Option<f64>,
+    /// 0-based position in the engine's own order, before reranking.
+    pub pre_rerank_rank: usize,
+}
+
+/// What the rerank stage did on one recall.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RerankReport {
+    /// True when the reranker's scores decided the order. False on a
+    /// fallback, where the result is exactly what plain recall returns.
+    pub applied: bool,
+    /// The reranker's `name()`.
+    pub model: String,
+    /// The reranker's `fingerprint()`, when it has one.
+    #[serde(default)]
+    pub model_fingerprint: Option<String>,
+    /// The candidate pool size requested from the pipeline.
+    pub pool: usize,
+    /// Documents actually sent to the reranker (at most
+    /// [`crate::engine::RERANK_MAX_SCORED`]; rows past it keep engine order).
+    pub scored: usize,
+    /// Wall time of the reranker call, in milliseconds.
+    pub ms: f64,
+    /// Wall time of the candidate-pool pipeline run, in milliseconds.
+    #[serde(default)]
+    pub pool_ms: f64,
+    /// Why the engine kept its own order, when it did.
+    pub fallback: Option<String>,
+    /// One entry per returned result, in result order.
+    pub hits: Vec<RerankHit>,
+    /// The timeline rule, when it fired: the query asked for the current
+    /// state, so the head of the result was put newest first. `None` when
+    /// it did not fire (no trigger word, a non-relevance `order`, a
+    /// fallback, or `YANTRIKDB_RERANK_TIMELINE=off`).
+    #[serde(default)]
+    pub timeline: Option<TimelineReport>,
+}
+
+/// What the rerank stage's timeline rule did on one recall.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TimelineReport {
+    /// The trigger word or phrase found in the query, lowercased.
+    pub trigger: String,
+    /// How many leading results the rule ordered: `min(5, results)`.
+    pub window: usize,
+    /// How many of those changed position. `0` means the rule fired and the
+    /// head was already newest first.
+    pub moved: usize,
+}
+
 /// A memory record returned by get() and recall().
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
@@ -355,6 +447,9 @@ pub struct RecallResponse {
     /// Exact HNSW candidate request and whether its safety ceiling bound.
     #[serde(default)]
     pub retrieval_limits: RetrievalLimits,
+    /// Present when the recall asked for the rerank stage.
+    #[serde(default)]
+    pub rerank: Option<RerankReport>,
 }
 
 /// Summary of how retrieval was performed.
@@ -1458,7 +1553,13 @@ pub struct PatternMiningResult {
 }
 
 /// Configuration for pattern mining.
+///
+/// `#[non_exhaustive]`: this is a public knobs struct and it gains fields as
+/// miners are added. Without the attribute every new field is a breaking
+/// change for callers that build it with a struct literal, which is exactly
+/// what happened when the bridge miner arrived.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PatternConfig {
     pub co_occurrence_min_count: usize,
     pub temporal_cluster_min_events: usize,
@@ -1473,6 +1574,14 @@ pub struct PatternConfig {
     pub cross_domain_max_per_pair: usize,
     pub entity_bridge_min_domains: usize,
     pub entity_bridge_min_mentions_per_domain: usize,
+    /// Bridges below this confidence are not persisted. Without a threshold
+    /// the miner writes every one of the ~4,800 candidate entities on the
+    /// first run.
+    pub entity_bridge_min_confidence: f64,
+    /// How many *new* bridges one run takes in at most. Known candidates are
+    /// skipped, so consecutive runs advance through the candidate pool
+    /// instead of repeating its head.
+    pub entity_bridge_max: usize,
     pub run_cross_domain: bool,
 }
 
@@ -1896,6 +2005,8 @@ impl Default for PatternConfig {
             cross_domain_max_per_pair: 3,
             entity_bridge_min_domains: 2,
             entity_bridge_min_mentions_per_domain: 3,
+            entity_bridge_min_confidence: 0.45,
+            entity_bridge_max: 25,
             run_cross_domain: true,
         }
     }

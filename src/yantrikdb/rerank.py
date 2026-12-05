@@ -26,6 +26,7 @@ loaded once per process and cached.
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 _CE_CACHE: dict[str, Any] = {}
@@ -84,12 +85,29 @@ def recall_reranked(
     """Recall a `pool_k` candidate pool from `db`, cross-encoder rerank
     it, and return the top `top_k`.
 
+    .. deprecated::
+        Use the engine's rerank stage instead: attach a reranker once with
+        ``db.set_reranker(obj)`` (any object with ``score(query, docs) ->
+        list[float]``), then call ``db.recall(query=..., rerank=True)``.
+        The engine stage applies the read's side effects (reinforcement,
+        impressions) only to the records returned; this helper applies
+        them to the whole pool, because it calls ``db.recall`` with
+        ``top_k=pool_k``.
+
     Any extra keyword arguments pass through to `db.recall` (namespace,
     memory_type, query_embedding, skip_reinforce, ...). `snippets` and
     `min_score_ratio` are applied only AFTER reranking would make no
     sense here, so they are rejected — trim tokens on the caller's side
     of the final list instead.
     """
+    warnings.warn(
+        "yantrikdb.recall_reranked is deprecated: attach a reranker with "
+        "db.set_reranker(obj) and call db.recall(query=..., rerank=True). "
+        "This helper reinforces the whole candidate pool, not just the "
+        "results it returns.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     for bad in ("snippets", "min_score_ratio"):
         if bad in recall_kwargs:
             raise ValueError(

@@ -69,6 +69,7 @@ mod reextract_claims;
 #[cfg(feature = "bundled-embedder")]
 mod reextract_entities;
 mod replication_api;
+mod rerank;
 mod ryw_visibility;
 mod source_turn_columns;
 #[cfg(feature = "bundled-embedder")]

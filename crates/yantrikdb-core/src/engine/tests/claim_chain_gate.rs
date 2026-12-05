@@ -36,6 +36,7 @@ fn whys_for(db: &YantrikDB, query: &str, rid: &str) -> Vec<String> {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     resp.results

@@ -52,14 +52,15 @@ def test_recall_reranked_end_to_end():
         db.record("plain record one", embedding=_vec(1.0))
         db.record("this holds the answer", embedding=_vec(30.0))
         db.record("plain record two", embedding=_vec(2.0))
-        out = recall_reranked(
-            db,
-            "which record holds it?",
-            top_k=2,
-            pool_k=10,
-            query_embedding=_vec(1.0),
-            skip_reinforce=True,
-        )
+        with pytest.warns(DeprecationWarning, match="set_reranker"):
+            out = recall_reranked(
+                db,
+                "which record holds it?",
+                top_k=2,
+                pool_k=10,
+                query_embedding=_vec(1.0),
+                skip_reinforce=True,
+            )
         assert out[0]["text"] == "this holds the answer"
         assert len(out) == 2
     finally:
@@ -70,7 +71,7 @@ def test_recall_reranked_rejects_presentation_kwargs():
     db = YantrikDB(db_path=":memory:", embedding_dim=DIM)
     try:
         for bad in ("snippets", "min_score_ratio"):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError), pytest.warns(DeprecationWarning):
                 recall_reranked(
                     db, "q", query_embedding=_vec(1.0), **{bad: True}
                 )
