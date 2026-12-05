@@ -750,9 +750,11 @@ impl YantrikDB {
     /// Reset one namespace's observer (clear buffer and counters). Irreversible.
     ///
     /// `default` clears what it holds and keeps its slot. Any other scope is
-    /// **deleted**: its state and buffer keys go, and it leaves the registry, so
-    /// an explicit reset frees a slot for a new scope. This is the only place in
-    /// this API that deletes a scope's data — the cap refuses, it never evicts.
+    /// **deleted**: its state, buffer and config documents go, and it leaves the
+    /// registry, so an explicit reset frees a slot for a new scope and nothing of
+    /// the old scope outlives it. `default`'s unsuffixed config is the policy key
+    /// every scope inherits and is never deleted. This is the only place in this
+    /// API that deletes a scope's data — the cap refuses, it never evicts.
     pub fn observer_reset_for(&self, namespace: &str) -> Result<()> {
         let namespace = scoped_observer_namespace(namespace).to_owned();
         if namespace == DEFAULT_OBSERVER_NAMESPACE {
@@ -766,12 +768,17 @@ impl YantrikDB {
 
         let state_key = observer_key(OBSERVER_STATE_META_KEY, &namespace);
         let buffer_key = observer_key(OBSERVER_BUFFER_META_KEY, &namespace);
+        // The config document belongs to the scope, not to the store-wide policy:
+        // leaving it behind would let a re-created scope inherit its old disabled
+        // kinds and would keep a row outside the registry, so the cap would stop
+        // bounding storage. `default` never reaches this branch.
+        let config_key = observer_key(OBSERVER_CONFIG_META_KEY, &namespace);
         let conn = self.conn();
         let guard = super::savepoint::SavepointGuard::new(&conn, "observer_reset")?;
         let result = (|| -> Result<()> {
             conn.execute(
-                "DELETE FROM meta WHERE key IN (?1, ?2)",
-                rusqlite::params![state_key, buffer_key],
+                "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
+                rusqlite::params![state_key, buffer_key, config_key],
             )?;
             let mut registry = load_registry(&conn)?;
             registry.scopes.remove(&namespace);
@@ -1357,6 +1364,63 @@ mod tests {
         // The freed slot is usable.
         db.observe_batch_in("beta", vec![opened()]).unwrap();
         assert_eq!(db.observer_summary_for("beta").unwrap().total_events, 1);
+    }
+
+    /// Spranab's probe from the review, as a regression test: a scope's config
+    /// document must not outlive the scope it belongs to.
+    ///
+    /// Before the fix this left five `event_observer_config:` rows under a cap
+    /// of two, with only `default` in the registry — the "51 rows under a cap of
+    /// two" shape, reached through reset instead of the kind toggles. It also
+    /// let a re-created scope inherit its previous disabled kinds.
+    #[test]
+    fn reset_removes_the_config_document_of_a_non_default_scope() {
+        let db = test_db();
+        set_max_namespaces(&db, 2);
+
+        // The unsuffixed config is the policy key every scope inherits. Mark it
+        // so the test notices if a reset deletes store-wide policy.
+        let mut policy = db.load_observer_config().unwrap();
+        policy.max_events_per_sec = 4_242.0;
+        db.save_observer_config(&policy).unwrap();
+
+        for i in 0..5 {
+            let scope = format!("scope{i}");
+            db.observer_disable_kind_for(&scope, EventKind::AppOpened)
+                .unwrap();
+            assert!(
+                registry_json(&db).contains(&scope),
+                "the config write registers the scope: {}",
+                registry_json(&db)
+            );
+
+            db.observer_reset_for(&scope).unwrap();
+
+            assert_eq!(
+                meta_keys_with_prefix(&db, "event_observer_config"),
+                vec!["event_observer_config".to_string()],
+                "round {i}: the reset scope's config must be gone, default's must stay"
+            );
+            assert!(
+                !registry_json(&db).contains(&scope),
+                "round {i}: the reset scope must leave the registry"
+            );
+
+            // Re-create the same namespace: the disabled kind must not survive.
+            db.observe_in(&scope, opened()).unwrap();
+            assert_eq!(
+                db.observer_summary_for(&scope).unwrap().total_events,
+                1,
+                "round {i}: a re-created scope must start from the store-wide policy"
+            );
+            db.observer_reset_for(&scope).unwrap();
+        }
+
+        assert_eq!(
+            db.load_observer_config().unwrap().max_events_per_sec,
+            4_242.0,
+            "a scope reset must never delete the store-wide policy config"
+        );
     }
 
     #[test]

@@ -94,22 +94,22 @@ state, no registry entry. Python raises a typed
 the knob. No scope's data is ever deleted to make room for another's.
 
 **An explicit reset is the one place that deletes.** `observer_reset_for` on a
-non-default scope removes that scope's buffer and state keys and unregisters it,
-freeing its slot; on `default` it clears what the scope holds and keeps its
-slot. Nothing else in this surface removes a scope.
-
-**A reset leaves `config:{ns}` behind.** The document survives, so a scope that
-is created again inherits the disabled kinds of its previous life. That is the
-behaviour today, not a claim that it is the right one: removing the override
-together with the rest of the scope is the alternative, and it is the
-maintainer's call.
+non-default scope removes that scope's buffer, state and `config:{ns}` documents
+and unregisters it, freeing its slot. Nothing of the old scope outlives the
+reset, so a re-created scope starts from the store-wide policy instead of
+inheriting its previous disabled kinds — and the cap keeps bounding storage,
+because no config row can stay behind after its scope is gone. On `default` a
+reset clears what the scope holds and keeps its slot and its config: the
+unsuffixed config is the policy key every scope inherits and is never deleted.
+Nothing else in this surface removes a scope.
 
 **The registry is the truth about which scopes exist.** Intake, session start,
 prune, reset and the config writers go through the same guarded transaction, so
 a scope cannot be created without an entry — or be counted without storage. A
 prune of a namespace that owns nothing writes nothing and registers nothing, and
-a config write for a new scope is admitted like any other write. The one
-document outside a scope's lifetime is the reset case above. The store-wide
+a config write for a new scope is admitted like any other write. A reset removes
+the whole scope — buffer, state and `config:{ns}` — together with its registry
+entry, so no document outlives it. The store-wide
 ceiling is read from the unsuffixed config only; a `config:{ns}` override must
 not change a global limit depending on who is writing.
 

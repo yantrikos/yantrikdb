@@ -187,9 +187,10 @@ create_exception!(
      exactly as they were. The batch itself is valid: this is a capacity \
      decision, not bad input, which is why it is a RuntimeError and not a \
      ValueError. `default` is never refused, and its slot is part of the count. \
-     Not retryable as-is: write to a scope that already exists, explicitly reset \
-     a scope you no longer need (engine `observer_reset_for`, which frees its \
-     slot), or raise max_namespaces in the store-wide config."
+     Not retryable as-is: write to a namespace that already exists. Freeing a \
+     slot (engine `observer_reset_for`) or raising max_namespaces in the \
+     store-wide config is a Rust-side operation — this Python surface exposes \
+     neither."
 );
 
 create_exception!(

@@ -729,7 +729,9 @@ impl PyYantrikDB {
     /// A namespace this call would have to *create* beyond the store's
     /// `max_namespaces` raises `ObserverNamespaceLimit` and writes nothing —
     /// the batch is valid, the store is at capacity. No existing scope is
-    /// evicted to make room; reset a scope you no longer need to free a slot.
+    /// evicted to make room. At the cap, write to a namespace that already
+    /// exists: freeing a slot (engine `observer_reset_for`) or raising the
+    /// ceiling is a Rust-side operation, and Python exposes neither.
     ///
     /// `namespace` defaults to `default`; a blank namespace means `default`, and
     /// surrounding whitespace is stripped.
@@ -754,8 +756,10 @@ impl PyYantrikDB {
     /// it registers the namespace and takes a slot; a namespace that names
     /// itself for the first time beyond `max_namespaces` raises
     /// `yantrikdb.ObserverNamespaceLimit` and writes nothing. `default` is
-    /// never refused. Python has no `observer_reset` yet, so a host at the cap
-    /// has to raise the ceiling from the store-wide config.
+    /// never refused. Python has no `observer_reset` and no setter for
+    /// `max_namespaces`, so a host at the cap can only continue in a namespace
+    /// that already exists; freeing a slot or raising the ceiling is a
+    /// Rust-side operation.
     #[pyo3(signature = (namespace = "default"))]
     fn observer_start_session(slf: &Bound<'_, Self>, namespace: &str) -> PyResult<()> {
         let namespace = scoped_namespace(namespace).to_string();
