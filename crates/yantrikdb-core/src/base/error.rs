@@ -56,6 +56,26 @@ pub enum YantrikDbError {
     #[error("session conflict: {0}")]
     SessionConflict(String),
 
+    /// A write was refused because it would have created a new observer
+    /// namespace beyond the store's ceiling.
+    ///
+    /// Nothing was written: the whole call rolled back, including its buffer,
+    /// its state and the scope registry. The batch itself is valid — this is a
+    /// capacity decision, not bad input — so it is deliberately not a
+    /// validation error. `default` is never refused; its slot is counted, so at
+    /// most `max_namespaces - 1` other scopes can exist. The knob is
+    /// `ObserverConfig::max_namespaces`, read from the store-wide (unsuffixed)
+    /// config.
+    #[error(
+        "observer namespace limit reached: {namespace:?} is a new scope and the store has \
+         reached its limit of {max_namespaces} observer scopes (ObserverConfig::max_namespaces, \
+         and that limit includes the slot reserved for `default`); nothing was written"
+    )]
+    ObserverNamespaceLimit {
+        namespace: String,
+        max_namespaces: usize,
+    },
+
     /// **v0.9.3 numeric/vector contract gate.** An embedding failed
     /// dimension or finiteness validation at an engine entry path. Raised
     /// BEFORE any side effect — a rejected write leaves the engine

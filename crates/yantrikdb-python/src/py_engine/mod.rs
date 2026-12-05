@@ -455,6 +455,11 @@ pub(crate) fn map_err(e: yantrikdb_core::YantrikDbError) -> PyErr {
         E::ProvenanceInconsistent { .. } => {
             py_errors::ProvenanceInconsistent::new_err(e.to_string())
         }
+        // A capacity refusal, not bad input: the batch was valid, the store is
+        // at its scope ceiling. Kept out of ValueError on purpose (#376).
+        E::ObserverNamespaceLimit { .. } => {
+            py_errors::ObserverNamespaceLimit::new_err(e.to_string())
+        }
         E::RecallContended { .. } => py_errors::RecallContended::new_err(e.to_string()),
         E::ForeignSqliteInstance { .. } => py_errors::ForeignSqliteInstance::new_err(e.to_string()),
         E::IntegrityCheckFailed { .. } => py_errors::IntegrityCheckFailed::new_err(e.to_string()),

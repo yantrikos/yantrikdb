@@ -38,6 +38,10 @@ fn _yantrikdb_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<py_errors::ProvenanceInconsistent>(),
     )?;
     m.add(
+        "ObserverNamespaceLimit",
+        m.py().get_type::<py_errors::ObserverNamespaceLimit>(),
+    )?;
+    m.add(
         "RecallContended",
         m.py().get_type::<py_errors::RecallContended>(),
     )?;
