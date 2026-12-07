@@ -714,6 +714,8 @@ RELEASES = {
     # cognition: triggers, patterns, personality, conflicts, facets, threads
     "get_trigger_history": lambda db, c: db.get_trigger_history(),
     "get_patterns": lambda db, c: db.get_patterns(),
+    "pattern_entity_stopwords": lambda db, c: db.pattern_entity_stopwords(),
+    "set_pattern_entity_stopwords": lambda db, c: db.set_pattern_entity_stopwords(add=["skill"]),
     "get_personality": lambda db, c: db.get_personality(),
     "derive_personality": lambda db, c: db.derive_personality(),
     "set_personality_trait": lambda db, c: db.set_personality_trait("openness", 0.5),

@@ -719,6 +719,62 @@ impl YantrikDB {
     pub fn pattern_evidence_counts(&self, pattern_id: &str) -> Result<(i64, i64)> {
         crate::patterns::pattern_evidence_counts(self, pattern_id)
     }
+
+    /// The tokens that may not carry an `entity_bridge` or `entity_hub`
+    /// pattern in this store (#324): the built-in default, this store's
+    /// `add` and `keep`, and the effective list the miners apply.
+    pub fn pattern_entity_stopwords(&self) -> Result<crate::types::PatternEntityStopwords> {
+        let conn = self.conn();
+        let (add, keep) = crate::patterns::read_store_stopwords(&conn)?;
+        let effective = crate::patterns::effective_stopwords(&add, &keep);
+        Ok(crate::types::PatternEntityStopwords {
+            builtin: crate::patterns::BUILTIN_PATTERN_ENTITY_STOPWORDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            add,
+            keep,
+            effective: effective.into_iter().collect(),
+        })
+    }
+
+    /// Durably set this store's pattern-entity stopwords (#324), replacing
+    /// both lists. `add` extends the built-in default; `keep` exempts tokens
+    /// from it (`keep=["pdf"]` where a PDF is a real subject). Calling it
+    /// twice with the same lists changes nothing.
+    ///
+    /// Entries are trimmed, whitespace-collapsed and lowercased, and match a
+    /// whole entity name case-insensitively: `json` refuses `JSON` and `Json`
+    /// but not `JSON Schema`. Refused: an empty entry, one with no letter, one
+    /// over 64 characters, more than 2,000 entries in total, and a token in
+    /// both lists. On error the stored value is unchanged.
+    ///
+    /// Only patterns change: the entities, their links, claims and recall are
+    /// untouched. The next mining run retires active bridge and hub patterns
+    /// on a refused token (status `stale`, `context.retired_reason`), and
+    /// brings back, as the same row, any whose token is no longer refused.
+    pub fn set_pattern_entity_stopwords(&self, add: &[String], keep: &[String]) -> Result<()> {
+        let add = crate::patterns::validate_stopwords("add", add)?;
+        let keep = crate::patterns::validate_stopwords("keep", keep)?;
+        if add.len() + keep.len() > crate::patterns::STOPWORD_MAX_ENTRIES {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {} entries, at most {} allowed",
+                add.len() + keep.len(),
+                crate::patterns::STOPWORD_MAX_ENTRIES
+            )));
+        }
+        if let Some(both) = add.iter().find(|t| keep.contains(t)) {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {both:?} is in both `add` and `keep`"
+            )));
+        }
+        let value = serde_json::json!({ "add": add, "keep": keep }).to_string();
+        self.conn().execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![crate::patterns::PATTERN_ENTITY_STOPWORDS_META, value],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
