@@ -8,6 +8,31 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Security
+
+- **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375).** `rusqlite`
+  0.37 → 0.43, which bundles `libsqlite3-sys` 0.40. SQLite before 3.54.0 can
+  return uninitialised page-cache memory when it opens a database together
+  with a crafted `-wal` file of a different page size.
+  - **Breaking for Rust dependents:** the engine's public API takes and returns
+    `rusqlite` types (`YantrikDB::conn()`, the `vault` functions), and a
+    process can link only one `libsqlite3-sys`. A crate that depends on the
+    engine and on `rusqlite` directly must move to `rusqlite` 0.43 in the
+    same change. Python users are not affected.
+  - The engine enables `rusqlite`'s `fallible_uint` feature, which keeps
+    `usize`/`u64` parameters working as before: a value above `i64::MAX` is an
+    error, not a silent cast.
+  - The engine turns off `rusqlite`'s default features and re-enables `cache`.
+    The other default, `ffi-sqlite-wasm-rs`, would move the
+    `wasm32-unknown-unknown` build from `libsqlite3-sys` to `sqlite-wasm-rs`;
+    the browser build keeps the SQLite it was made for.
+- **`ed25519-dalek` 2 → 3 (RUSTSEC-2026-0620).** This resolves
+  `curve25519-dalek` 5.1. The advisory concerns its AVX-512 backend, which
+  version 4.1.3 selects only on nightly builds. Signatures are unchanged: a
+  new test pins signing and verification to the RFC 8032 test vectors.
+  `generate_pack_keypair()` now draws the 32 secret-key bytes from the OS RNG
+  directly instead of through `ed25519-dalek`'s `rand_core` integration.
+
 ### Fixed
 
 - **Generic tokens no longer become bridge or hub patterns (#324).** Pattern

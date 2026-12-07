@@ -10,7 +10,13 @@ keywords = ["ai", "memory", "cognitive", "database", "embeddings"]
 categories = ["database", "science"]
 
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+# Default features off: rusqlite's default `ffi-sqlite-wasm-rs` (new in 0.40)
+# would swap libsqlite3-sys for sqlite-wasm-rs on wasm32-unknown-unknown, and
+# the browser build is made for libsqlite3-sys's bundled SQLite (see
+# .github/workflows/wasm-build.yml). `cache` is the other default and is kept;
+# `libsqlite3-sys` keeps the FFI crate on wasm too. `fallible_uint` restores the
+# usize/u64 ToSql/FromSql impls that 0.38 moved behind a feature.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "fallible_uint", "hooks", "libsqlite3-sys"] }
 uuid7 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,7 +26,7 @@ hex = "0.4"
 rand = { version = "0.8", features = ["small_rng"] }
 # Pack signing (marketplace trust): Ed25519 signatures over a canonical
 # manifest payload. `rand_core` feature enables SigningKey::generate.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 zstd = "0.13"
 tracing = "0.1"
 aes-gcm = "0.10"
@@ -101,7 +107,7 @@ filetime = "0.2"
 blake3 = "1"
 # `limits` is test-only: the regression test for the bind limit lowers the
 # connection limit to prove the read is chunked. No production code uses it.
-rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "fallible_uint", "hooks", "libsqlite3-sys", "limits"] }
 
 [[bench]]
 name = "engine_bench"
