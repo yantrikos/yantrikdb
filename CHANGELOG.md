@@ -8,6 +8,15 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Performance
+
+- `recall` with a large `top_k` is much faster. The MMR diversity step
+  recomputed every candidate's similarity to every pick on every step, which
+  is cubic in `top_k` (its pool is `10 * top_k`). It now keeps each
+  candidate's running maximum. On a 9.5k-record store a plain `top_k=100`
+  recall went from 3.9 s to 0.4 s, and a reranked recall at pool 100 from
+  5.0 s to 1.7 s. Results are unchanged.
+
 ## 0.26.0 — 2026-12-02
 
 ### Added

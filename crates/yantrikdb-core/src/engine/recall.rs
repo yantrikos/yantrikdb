@@ -607,6 +607,83 @@ pub(crate) fn apply_novelty_selection_w(
     *scored = out;
 }
 
+/// Greedy MMR: pick up to `top_k` indices maximising
+/// `lambda * relevance - (1 - lambda) * max_sim_to_selected`, skipping any
+/// candidate whose max similarity to the picks exceeds `sim_threshold`.
+///
+/// Index 0 is always picked first. Ties go to the lower index. Returns each
+/// pick with the MMR value it won with (`NEG_INFINITY` for the first pick,
+/// which MMR does not choose).
+///
+/// # Cost
+///
+/// Each candidate's max similarity is kept and updated against the newest
+/// pick only, so a call costs `top_k * candidates` cosines. The earlier
+/// inline version recomputed every candidate against every pick on every
+/// step: `top_k^2 * candidates`, and with a pool of `10 * top_k` that is
+/// cubic in `top_k` (a plain top_k = 100 recall took 3.8 s on a 9.5k-record
+/// store, against 0.7 s at 50). The picks are identical: the running max is
+/// the same max over the same pairs, and `f64::max` ignores NaN either way.
+pub(crate) fn mmr_select(
+    relevance: &[f64],
+    embeddings: &[Option<Vec<f32>>],
+    top_k: usize,
+    lambda: f64,
+    sim_threshold: f64,
+) -> Vec<(usize, f64)> {
+    let n = relevance.len();
+    let mut picks: Vec<(usize, f64)> = Vec::with_capacity(top_k.min(n));
+    // No `top_k == 0` early return: the inline version always took index 0,
+    // so a zero top_k that still reaches MMR (lexical lanes can fill the
+    // pool) returned one result. Kept as-is so this change stays a pure
+    // speed-up; see the PR for that case.
+    if n == 0 {
+        return picks;
+    }
+    let mut taken = vec![false; n];
+    let mut max_sim = vec![0.0f64; n];
+    // Mark `idx` picked and fold its similarity into every open candidate.
+    let take = |idx: usize, taken: &mut [bool], max_sim: &mut [f64]| {
+        taken[idx] = true;
+        if let Some(Some(sel)) = embeddings.get(idx) {
+            for c in 0..n {
+                if taken[c] {
+                    continue;
+                }
+                if let Some(Some(cand)) = embeddings.get(c) {
+                    let sim = crate::consolidate::cosine_similarity(cand, sel);
+                    max_sim[c] = max_sim[c].max(sim);
+                }
+            }
+        }
+    };
+    take(0, &mut taken, &mut max_sim);
+    picks.push((0, f64::NEG_INFINITY));
+    for _ in 1..top_k {
+        let mut best_idx = None;
+        let mut best_mmr = f64::NEG_INFINITY;
+        for idx in 0..n {
+            // Skip near-duplicates entirely
+            if taken[idx] || max_sim[idx] > sim_threshold {
+                continue;
+            }
+            let mmr = lambda * relevance[idx] - (1.0 - lambda) * max_sim[idx];
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_idx = Some(idx);
+            }
+        }
+        match best_idx {
+            Some(idx) => {
+                take(idx, &mut taken, &mut max_sim);
+                picks.push((idx, best_mmr));
+            }
+            None => break, // No more candidates pass the threshold
+        }
+    }
+    picks
+}
+
 /// Which lane a candidate is ATTRIBUTED to for quota purposes.
 ///
 /// A record can be found by several lanes; quotas need one owner per slot, so
@@ -3566,78 +3643,27 @@ impl YantrikDB {
             let lambda: f64 = crate::base::tuning::tuning().mmr_lambda;
             const SIM_THRESHOLD: f64 = 0.98; // skip only near-exact duplicates
 
-            let mut selected: Vec<usize> = Vec::with_capacity(top_k);
-            let mut selected_embeddings: Vec<&[f32]> = Vec::with_capacity(top_k);
-
-            // Always pick the top-scored candidate first
-            if !scored.is_empty() {
-                selected.push(0);
-                if let Some(Some(ref emb)) = pool_embeddings.first() {
-                    selected_embeddings.push(emb);
+            let relevance: Vec<f64> = scored.iter().map(|r| r.score).collect();
+            let picks = mmr_select(&relevance, &pool_embeddings, top_k, lambda, SIM_THRESHOLD);
+            if crate::engine::capture::enabled() {
+                for (step, &(idx, best_mmr)) in picks.iter().enumerate().skip(1) {
+                    crate::engine::capture::emit(
+                        capture_inst,
+                        "mmr_step",
+                        serde_json::json!({
+                            "step": step,
+                            "chosen": scored[idx].rid.as_str(),
+                            "relevance_bits": crate::engine::capture::bits(scored[idx].score),
+                            "mmr_bits": crate::engine::capture::bits(best_mmr),
+                            "has_emb": pool_embeddings
+                                .get(idx)
+                                .map(|e| e.is_some())
+                                .unwrap_or(false),
+                        }),
+                    );
                 }
             }
-
-            // Greedily select remaining candidates
-            for _ in 1..top_k {
-                let mut best_idx = None;
-                let mut best_mmr = f64::NEG_INFINITY;
-
-                for (idx, result) in scored.iter().enumerate() {
-                    if selected.contains(&idx) {
-                        continue;
-                    }
-
-                    let relevance = result.score;
-                    let max_sim = if let Some(Some(ref cand_emb)) = pool_embeddings.get(idx) {
-                        selected_embeddings
-                            .iter()
-                            .map(|sel_emb| {
-                                crate::consolidate::cosine_similarity(cand_emb, sel_emb) as f64
-                            })
-                            .fold(0.0f64, f64::max)
-                    } else {
-                        0.0
-                    };
-
-                    // Skip near-duplicates entirely
-                    if max_sim > SIM_THRESHOLD {
-                        continue;
-                    }
-
-                    let mmr = lambda * relevance - (1.0 - lambda) * max_sim;
-                    if mmr > best_mmr {
-                        best_mmr = mmr;
-                        best_idx = Some(idx);
-                    }
-                }
-
-                match best_idx {
-                    Some(idx) => {
-                        if crate::engine::capture::enabled() {
-                            crate::engine::capture::emit(
-                                capture_inst,
-                                "mmr_step",
-                                serde_json::json!({
-                                    "step": selected.len(),
-                                    "chosen": scored[idx].rid.as_str(),
-                                    "relevance_bits":
-                                        crate::engine::capture::bits(scored[idx].score),
-                                    "mmr_bits": crate::engine::capture::bits(best_mmr),
-                                    "has_emb": pool_embeddings
-                                        .get(idx)
-                                        .map(|e| e.is_some())
-                                        .unwrap_or(false),
-                                }),
-                            );
-                        }
-                        selected.push(idx);
-                        if let Some(Some(ref emb)) = pool_embeddings.get(idx) {
-                            selected_embeddings.push(emb);
-                        }
-                    }
-                    None => break, // No more candidates pass the threshold
-                }
-            }
+            let selected: Vec<usize> = picks.into_iter().map(|(idx, _)| idx).collect();
 
             // Rebuild scored from selected indices, preserving order
             let mut diverse_results = Vec::with_capacity(selected.len());
@@ -6870,5 +6896,150 @@ mod novelty_selection_tests {
             apply_novelty_selection_w(&mut v, 3, w);
             assert_eq!(v[0].rid, "a1", "w={w}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mmr_select_tests {
+    use super::*;
+    use rand::{rngs::SmallRng, Rng, SeedableRng};
+
+    /// The inline greedy MMR as it stood before `mmr_select`, kept verbatim
+    /// in shape as the oracle: every step recomputes every open candidate
+    /// against every pick.
+    fn reference(
+        relevance: &[f64],
+        embeddings: &[Option<Vec<f32>>],
+        top_k: usize,
+        lambda: f64,
+        sim_threshold: f64,
+    ) -> Vec<(usize, f64)> {
+        let mut selected: Vec<usize> = Vec::new();
+        let mut values: Vec<f64> = Vec::new();
+        let mut selected_embeddings: Vec<&[f32]> = Vec::new();
+        if !relevance.is_empty() {
+            selected.push(0);
+            values.push(f64::NEG_INFINITY);
+            if let Some(Some(ref emb)) = embeddings.first() {
+                selected_embeddings.push(emb);
+            }
+        }
+        for _ in 1..top_k {
+            let mut best_idx = None;
+            let mut best_mmr = f64::NEG_INFINITY;
+            for (idx, &rel) in relevance.iter().enumerate() {
+                if selected.contains(&idx) {
+                    continue;
+                }
+                let max_sim = if let Some(Some(ref cand_emb)) = embeddings.get(idx) {
+                    selected_embeddings
+                        .iter()
+                        .map(|sel_emb| crate::consolidate::cosine_similarity(cand_emb, sel_emb))
+                        .fold(0.0f64, f64::max)
+                } else {
+                    0.0
+                };
+                if max_sim > sim_threshold {
+                    continue;
+                }
+                let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(idx);
+                }
+            }
+            match best_idx {
+                Some(idx) => {
+                    selected.push(idx);
+                    values.push(best_mmr);
+                    if let Some(Some(ref emb)) = embeddings.get(idx) {
+                        selected_embeddings.push(emb);
+                    }
+                }
+                None => break,
+            }
+        }
+        selected.into_iter().zip(values).collect()
+    }
+
+    /// A pool shaped like production's worst case: clusters of near-copies
+    /// (which trip the 0.98 skip), missing and zero embeddings, and tied
+    /// relevance (which exercises the lower-index tie rule).
+    fn pool(rng: &mut SmallRng, n: usize, dim: usize) -> (Vec<f64>, Vec<Option<Vec<f32>>>) {
+        let mut rel = Vec::with_capacity(n);
+        let mut embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+        for i in 0..n {
+            rel.push(if rng.gen_bool(0.2) && i > 0 {
+                rel[i - 1]
+            } else {
+                rng.gen_range(-0.2..1.0)
+            });
+            let roll: f64 = rng.gen();
+            embs.push(if roll < 0.08 {
+                None
+            } else if roll < 0.11 {
+                Some(vec![0.0; dim])
+            } else if roll < 0.40 && i > 0 && embs[i - 1].is_some() {
+                let base = embs[rng.gen_range(0..i)].clone();
+                base.map(|v| v.iter().map(|x| x + rng.gen_range(-0.01..0.01)).collect())
+            } else {
+                Some((0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect())
+            });
+        }
+        (rel, embs)
+    }
+
+    #[test]
+    fn picks_and_values_match_the_inline_version_exactly() {
+        let mut rng = SmallRng::seed_from_u64(0x6d6d72);
+        let mut compared = 0;
+        for case in 0..120 {
+            let n = rng.gen_range(0..80);
+            let dim = [3, 8, 16][case % 3];
+            let (rel, embs) = pool(&mut rng, n, dim);
+            for &top_k in &[0, 1, 2, 5, 17, 60, 200] {
+                for &(lambda, thr) in &[(0.9, 0.98), (0.7, 0.98), (1.0, 0.98), (0.5, 0.3)] {
+                    let got = mmr_select(&rel, &embs, top_k, lambda, thr);
+                    let want = reference(&rel, &embs, top_k, lambda, thr);
+                    assert_eq!(got.len(), want.len(), "case {case} n={n} top_k={top_k}");
+                    for (g, w) in got.iter().zip(&want) {
+                        assert_eq!(g.0, w.0, "case {case} n={n} top_k={top_k} λ={lambda}");
+                        assert_eq!(
+                            g.1.to_bits(),
+                            w.1.to_bits(),
+                            "case {case}: MMR value differs"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 120 * 7 * 4);
+    }
+
+    #[test]
+    fn a_near_copy_of_a_pick_is_never_picked() {
+        let rel = vec![0.9, 0.89, 0.5];
+        let embs = vec![
+            Some(vec![1.0, 0.0, 0.0]),
+            Some(vec![1.0, 0.001, 0.0]),
+            Some(vec![0.0, 1.0, 0.0]),
+        ];
+        let picks: Vec<usize> = mmr_select(&rel, &embs, 3, 0.9, 0.98)
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(picks, vec![0, 2]);
+    }
+
+    #[test]
+    fn zero_top_k_still_takes_the_first_candidate_as_before() {
+        let rel = vec![0.5, 0.4];
+        let embs = vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0])];
+        assert_eq!(
+            mmr_select(&rel, &embs, 0, 0.9, 0.98),
+            vec![(0, f64::NEG_INFINITY)]
+        );
+        assert!(mmr_select(&[], &[], 5, 0.9, 0.98).is_empty());
     }
 }
