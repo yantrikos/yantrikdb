@@ -19,8 +19,8 @@ mod chunking;
 #[cfg(feature = "bundled-embedder")]
 mod claim_chain_gate;
 mod cognition_gates;
-mod conflict_links;
 mod confidence_basis_columns;
+mod conflict_links;
 mod consolidate_cluster;
 mod corrections;
 mod created_at;

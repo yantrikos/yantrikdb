@@ -516,6 +516,7 @@ fn correct_clearing_the_basis_nulls_the_column() {
     assert_eq!(census_violations(&db.conn()), 0);
 }
 
+#[cfg(feature = "bundled-embedder")]
 #[test]
 fn correct_with_reembed_stamps_the_merged_basis() {
     // The text-changing correction path (correct_with_reembed): text and
@@ -608,6 +609,7 @@ fn replicated_correct_stamps_the_merged_basis() {
     assert_eq!(census_violations(&b.conn()), 0);
 }
 
+#[cfg(feature = "bundled-embedder")]
 #[test]
 fn replicated_reembed_correct_stamps_the_merged_basis() {
     // apply_replicated_correct, with-vector branch: a re-embedding
