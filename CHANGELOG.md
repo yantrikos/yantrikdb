@@ -8,6 +8,32 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **Generic tokens no longer become bridge or hub patterns (#324).** Pattern
+  mining no longer builds an `entity_bridge` or `entity_hub` pattern on a
+  record id, on a name that entity admission refuses (`PROCEDURE`, `2026`), or
+  on a generic token from a short built-in list (`json`, `api`, `url`, language
+  literals such as `true` and `null`, and stream and argument names). Matching
+  is whole-name and case-insensitive. The entity itself, its links, claims and
+  recall behaviour are unchanged; only the pattern is refused.
+  - Each mining run retires active bridge and hub patterns on a refused name:
+    status `stale`, with `context.retired_reason` (`stopword`, `inadmissible`
+    or `record_id`). Nothing is deleted. If the name is allowed again, the same
+    row comes back with its history, and without the retirement note.
+  - Refused names no longer use up the ten hub slots or the bridge slots, so a
+    store with junk on top now reports its full quota of real patterns.
+- **A stale pattern found again is revived, not duplicated (#324, #382).**
+
+### Added
+
+- **Per-store pattern stopwords.** `set_pattern_entity_stopwords(add, keep)`
+  and `pattern_entity_stopwords()` (Rust and Python). `add` extends the
+  built-in list for this store; `keep` exempts entries from it, for a store
+  where, say, `json` is a real subject. Stored in `meta`, so every caller of
+  `think()` sees the same list. The getter reports `builtin`, `add`, `keep`
+  and `effective`.
+
 ### Performance
 
 - `recall` with a large `top_k` is much faster. The MMR diversity step

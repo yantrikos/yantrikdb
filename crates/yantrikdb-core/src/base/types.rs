@@ -1544,6 +1544,21 @@ pub struct Pattern {
     pub occurrence_count: i64,
 }
 
+/// The tokens that may not carry an `entity_bridge` or `entity_hub` pattern
+/// in this store, as `YantrikDB::pattern_entity_stopwords` reports them. All
+/// lists are normalised (trimmed, whitespace collapsed, lowercase) and sorted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternEntityStopwords {
+    /// The engine's built-in default.
+    pub builtin: Vec<String>,
+    /// Tokens this store adds to the default.
+    pub add: Vec<String>,
+    /// Tokens this store exempts, from the default or from a later addition.
+    pub keep: Vec<String>,
+    /// What the miners refuse: (`builtin` ∪ `add`) − `keep`.
+    pub effective: Vec<String>,
+}
+
 /// Result of pattern mining.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatternMiningResult {
