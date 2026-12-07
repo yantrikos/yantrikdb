@@ -572,6 +572,14 @@ RELEASES = {
     "embed": None,  # engine-embedder path; its own test below
     # sync
     "maintenance_debt": lambda db, c: db.maintenance_debt(),
+    # observer + autonomous beliefs (#376). All three go through `detached`;
+    # observe_batch always writes state and buffer, so it is seen even with an
+    # empty batch, and both readers load a meta blob. The input is a list of
+    # dicts — an empty list is the smallest legal batch.
+    "observe_batch": lambda db, c: db.observe_batch([]),
+    "observer_summary": lambda db, c: db.observer_summary(),
+    "observer_start_session": lambda db, c: db.observer_start_session(),
+    "autonomous_beliefs": lambda db, c: db.autonomous_beliefs(),
     "session_digest": lambda db, c: db.session_digest(),
     "what_changed_since": lambda db, c: db.what_changed_since(0.0),
     "draft_memories_from_summary": lambda db, c: db.draft_memories_from_summary(
