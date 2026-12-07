@@ -4,7 +4,7 @@
 //! entities, valence). No ML dependencies. Five mining algorithms:
 //! co-occurrence, temporal clusters, valence trends, topic clusters, entity hubs.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::consolidate::{compression_gist_cannot_seed, find_clusters};
 use crate::engine::YantrikDB;
@@ -1215,12 +1215,25 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
     // SAME evidence is not a confirmation — the previous form treated it as one
     // (`MAX(confidence)` plus `occurrence_count + 1` on every run) and thereby
     // manufactured conviction without a single new observation.
-    let existing: Option<(String, i64, f64, String, String)> = conn
+    //
+    // The lookup matches the key in ANY status (#324). It used to see only
+    // active rows, so a pattern that had aged to `stale` was invisible here and
+    // the next run that found it inserted a second row under the same key —
+    // every expiry cycle added one more. Stores written before this fix can
+    // already hold several rows per key; the order makes the choice among them
+    // deterministic, preferring the row in use (active), then the one with the
+    // most recent evidence.
+    //
+    // A read error is an error, not "no pattern": treating it as absence is
+    // what inserts a duplicate.
+    let existing: Option<(String, i64, f64, String, String, String)> = conn
         .query_row(
-            "SELECT pattern_id, occurrence_count, confidence, evidence_rids, context FROM patterns \
+            "SELECT pattern_id, occurrence_count, confidence, evidence_rids, context, status \
+             FROM patterns \
              WHERE pattern_type = ?1 \
              AND json_extract(context, '$.dedup_key') = ?2 \
-             AND status = 'active'",
+             ORDER BY (status = 'active') DESC, last_confirmed DESC, pattern_id ASC \
+             LIMIT 1",
             params![raw.pattern_type, raw.dedup_key],
             |row| {
                 Ok((
@@ -1229,12 +1242,33 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
-        .ok();
+        .optional()?;
 
-    if let Some((pattern_id, count, prev_conf, prev_evidence_json, prev_context_json)) = existing {
+    if let Some((pattern_id, count, prev_conf, prev_evidence_json, prev_context_json, status)) =
+        existing
+    {
+        // A stale pattern that a miner finds again is observed again: it comes
+        // back as the same row, keeping its id, history and counters. Reviving
+        // is not a confirmation — the evidence comparison below decides whether
+        // confidence moves, exactly as for an active row.
+        //
+        // Only `stale` is revived. Expiry is the one transition the engine
+        // makes on its own; any other status was set deliberately, and a
+        // re-observation must not undo it. Such a row is still matched, so it
+        // is never shadowed by a fresh duplicate either.
+        if status == "stale" {
+            conn.execute(
+                "UPDATE patterns SET status = 'active', \
+                 context = json_set(context, '$.last_seen', ?1, '$.revived_count', \
+                   COALESCE(json_extract(context, '$.revived_count'), 0) + 1) \
+                 WHERE pattern_id = ?2",
+                params![ts, pattern_id],
+            )?;
+        }
         let prev: std::collections::BTreeSet<String> =
             serde_json::from_str(&prev_evidence_json).unwrap_or_default();
         let now_set: std::collections::BTreeSet<String> =
@@ -2239,6 +2273,208 @@ mod tests {
 
         let patterns = get_patterns(&db, None, Some("stale"), 10).unwrap();
         assert_eq!(patterns.len(), 1);
+    }
+
+    // ── #324: dedup sees every status ──
+
+    fn hub(name: &str) -> RawPattern {
+        RawPattern {
+            pattern_type: "entity_hub".to_string(),
+            confidence: 0.7,
+            description: format!("{name} hub"),
+            evidence_rids: vec![],
+            entity_names: vec![name.to_string()],
+            context: serde_json::json!({}),
+            dedup_key: format!("entity_hub:{name}"),
+        }
+    }
+
+    /// `(pattern_id, status, last_seen, revived_count)` for every row under a key,
+    /// ordered by id.
+    fn rows_for(db: &YantrikDB, key: &str) -> Vec<(String, String, f64, i64)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pattern_id, status, \
+                   COALESCE(json_extract(context, '$.last_seen'), 0), \
+                   COALESCE(json_extract(context, '$.revived_count'), 0) \
+                 FROM patterns WHERE json_extract(context, '$.dedup_key') = ?1 \
+                 ORDER BY pattern_id",
+            )
+            .unwrap();
+        stmt.query_map(params![key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    /// Copy a row under a new id, as the pre-#324 code did when it re-inserted
+    /// a pattern it could not see.
+    fn seed_duplicate(db: &YantrikDB, of: &str, new_id: &str, status: &str, last_confirmed: f64) {
+        db.conn()
+            .execute(
+                "INSERT INTO patterns (pattern_id, pattern_type, status, confidence, description, \
+                   evidence_rids, entity_names, context, first_seen, last_confirmed, \
+                   occurrence_count, hlc, origin_actor) \
+                 SELECT ?2, pattern_type, ?3, confidence, description, evidence_rids, \
+                   entity_names, json_set(context, '$.last_seen', ?4), first_seen, ?4, \
+                   occurrence_count, hlc, origin_actor \
+                 FROM patterns WHERE pattern_id = ?1",
+                params![of, new_id, status, last_confirmed],
+            )
+            .unwrap();
+    }
+
+    fn set_status(db: &YantrikDB, id: &str, status: &str, last_confirmed: f64) {
+        db.conn()
+            .execute(
+                "UPDATE patterns SET status = ?2, last_confirmed = ?3, \
+                   context = json_set(context, '$.last_seen', ?3) WHERE pattern_id = ?1",
+                params![id, status, last_confirmed],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_stale_pattern_found_again_is_revived_not_duplicated() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let old_ts = now() - 86400.0 * 60.0;
+        assert!(upsert_pattern(&db, &hub("Alice"), old_ts).unwrap());
+        assert_eq!(
+            expire_stale_patterns(&db, now(), 30.0 * 86400.0).unwrap(),
+            1
+        );
+        let before = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, "stale");
+
+        let ts = now();
+        assert!(
+            !upsert_pattern(&db, &hub("Alice"), ts).unwrap(),
+            "a stale pattern found again is not a new pattern"
+        );
+
+        let after = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(after.len(), 1, "no second row under the same key");
+        assert_eq!(after[0].0, before[0].0, "the same row comes back");
+        assert_eq!(after[0].1, "active");
+        assert!(
+            (after[0].2 - ts).abs() < 0.01,
+            "revival records the sighting"
+        );
+        assert_eq!(after[0].3, 1);
+
+        // A revival is not a confirmation: same (empty) evidence, count unchanged.
+        let p = &get_patterns(&db, Some("entity_hub"), None, 10).unwrap()[0];
+        assert_eq!(p.occurrence_count, 1);
+    }
+
+    #[test]
+    fn a_status_set_deliberately_is_matched_but_never_undone() {
+        // `stale` is the only status the engine sets on its own. Any other one
+        // was set on purpose; finding the pattern again must neither undo it
+        // nor insert a fresh active copy beside it.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let id = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        set_status(&db, &id, "dismissed", 1000.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 2000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "dismissed");
+        assert_eq!(rows[0].3, 0, "nothing was revived");
+    }
+
+    #[test]
+    fn existing_duplicates_resolve_to_the_active_row() {
+        // A store written before #324 can hold one active row plus stale copies
+        // under one key. The active one is in use; a newer stale copy must not
+        // win, and nothing new is inserted.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let active = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        seed_duplicate(&db, &active, "zz-stale-newer", "stale", 5000.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 9000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 2, "no third row");
+        let a = rows.iter().find(|r| r.0 == active).unwrap();
+        let s = rows.iter().find(|r| r.0 == "zz-stale-newer").unwrap();
+        assert_eq!(a.1, "active");
+        assert!(
+            (a.2 - 9000.0).abs() < 0.01,
+            "the active row took the sighting"
+        );
+        assert_eq!(s.1, "stale", "the stale copy is left alone");
+        assert!((s.2 - 5000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn stale_only_duplicates_revive_the_most_recent_one() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let first = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        set_status(&db, &first, "stale", 1000.0);
+        seed_duplicate(&db, &first, "00-stale-newer", "stale", 2000.0);
+        seed_duplicate(&db, &first, "zz-stale-oldest", "stale", 500.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 9000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 3, "no fourth row");
+        let active: Vec<_> = rows.iter().filter(|r| r.1 == "active").collect();
+        assert_eq!(active.len(), 1, "exactly one row comes back");
+        assert_eq!(
+            active[0].0, "00-stale-newer",
+            "the one with the most recent evidence"
+        );
+    }
+
+    #[test]
+    fn mining_after_expiry_revives_instead_of_duplicating() {
+        // The use, not the unit: two mining runs with an expiry between them,
+        // which is the cycle that grew one extra row per key every 30 days.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..6 {
+            db.relate("Alice", &format!("target_{i}"), &format!("rel_{i}"), 1.0)
+                .unwrap();
+        }
+        let config = PatternConfig {
+            entity_hub_min_degree: 5,
+            ..Default::default()
+        };
+
+        let first = mine_patterns(&db, &config).unwrap();
+        assert!(first.new_patterns > 0, "the hub is mined");
+        let mined = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM patterns", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        let expired = expire_stale_patterns(&db, now() + 31.0 * 86400.0, 30.0 * 86400.0).unwrap();
+        assert_eq!(expired as i64, mined, "every pattern aged out");
+
+        let second = mine_patterns(&db, &config).unwrap();
+        assert_eq!(second.new_patterns, 0, "nothing is new the second time");
+
+        let (total, active, keys): (i64, i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(status = 'active'), \
+                   COUNT(DISTINCT pattern_type || '|' || json_extract(context, '$.dedup_key')) \
+                 FROM patterns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(total, mined, "one row per pattern, as before the expiry");
+        assert_eq!(keys, total, "one row per key");
+        assert_eq!(active, total, "every re-mined pattern is active again");
     }
 
     #[test]
