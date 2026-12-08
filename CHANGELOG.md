@@ -8,6 +8,8 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.27.0 — 2026-12-08
+
 ### Security
 
 - **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375).** `rusqlite`
@@ -57,6 +59,26 @@ this file up to date; contributors are welcome to add an entry under
   - Refused names no longer use up the ten hub slots or the bridge slots, so a
     store with junk on top now reports its full quota of real patterns.
 - **A stale pattern found again is revived, not duplicated (#324, #382).**
+- **A re-persisted cognitive node keeps its `created_at` and its tombstone
+  (#359, #371, @nsknojj).** Persisting a cognitive node rewrote `created_at`
+  to the current time and reset `tombstoned` to 0, so writing back a stale
+  in-memory copy revived a tombstoned node. The three `INSERT OR REPLACE`
+  sites in `engine/graph_state.rs` now share one upsert that leaves both
+  columns alone on an existing row; attributes, `hlc` and `origin_actor` are
+  still updated.
+- **The ranking learner counts only evidence it can train on (#363, #375).**
+  - The rid-diversity gate counted every label in the store; it now counts
+    the rids in training pairs, after the train/validation split.
+  - A record could be paired against itself (two labels on one rid), which
+    has zero gradient and counted as "no worse" in validation. Two labels of
+    the same record are never paired, and an episode left without a pair is
+    dropped before any gate counts it.
+  - New `LearningReport.conflicting_labels`: `(episode_id, rid)` pairs
+    labelled with both polarities. Both labels stay in storage.
+- **A redundancy-scan error names the namespace (#377).** `check_redundancy`
+  keeps its fail-fast contract, but its error is now
+  `YantrikDbError::NamespaceScanFailed { namespace, source }`, with the
+  original error as `source`.
 
 ### Added
 
@@ -66,6 +88,22 @@ this file up to date; contributors are welcome to add an entry under
   where, say, `json` is a real subject. Stored in `meta`, so every caller of
   `think()` sees the same list. The getter reports `builtin`, `add`, `keep`
   and `effective`.
+- **Namespaced observer intake and a reader for autonomous beliefs (#376,
+  belief chain slice 1).**
+  - Python: `observe_batch(events, namespace="default")`,
+    `observer_start_session(namespace)`, `observer_summary(namespace)` and
+    `autonomous_beliefs(namespace)`, and the exception
+    `ObserverNamespaceLimit` (a `RuntimeError`).
+  - Rust: `*_for(namespace)`, `observe_in` and `observe_batch_in` variants of
+    the observer methods; the existing unscoped methods use `default`.
+  - Buffers, state and counters are kept per namespace. A write that would
+    create a namespace beyond `ObserverConfig::max_namespaces` (read from the
+    store-wide config only) is refused and writes nothing; `default` is
+    always admitted and its slot is part of the count.
+- **Redundancy scans that report their coverage (#377).** `scan_redundancy`
+  (strict: the first unreadable namespace fails the call) and
+  `scan_redundancy_lenient` return `RedundancyScan { triggers, skipped,
+  namespaces_scanned }`. Both structs are `#[non_exhaustive]`.
 
 ### Performance
 
@@ -75,6 +113,19 @@ this file up to date; contributors are welcome to add an entry under
   candidate's running maximum. On a 9.5k-record store a plain `top_k=100`
   recall went from 3.9 s to 0.4 s, and a reranked recall at pool 100 from
   5.0 s to 1.7 s. Results are unchanged.
+
+### Breaking (Rust API)
+
+Besides the `rusqlite` 0.43 requirement above:
+
+- `YantrikDbError` gains `ObserverNamespaceLimit` and `NamespaceScanFailed`.
+  The enum is not `#[non_exhaustive]`, so an exhaustive `match` needs an arm.
+- `ObserverConfig` gains `max_namespaces` and `engine::learning::LearningReport`
+  gains `conflicting_labels`. A struct literal needs the new field or
+  `..Default::default()`; both types implement `Default`.
+- `check_redundancy` errors arrive wrapped in `NamespaceScanFailed`.
+
+The store schema is unchanged (v55).
 
 ## 0.26.0 — 2026-12-02
 
