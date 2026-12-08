@@ -35,6 +35,14 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **A forgotten record no longer breaks standing-instruction extraction
+  (#385).** `extract_standing_instructions` filtered candidates on a status
+  the engine never writes (`forgotten`; `forget` sets `tombstoned`), so a
+  forgotten "Always ..." record was still a candidate: the dry-run audit
+  counted it in `would_write`, and the live run failed for the whole
+  namespace when the write path refused it. A `consolidated` record failed
+  the same way. Candidates are now active records only.
+
 - **Generic tokens no longer become bridge or hub patterns (#324).** Pattern
   mining no longer builds an `entity_bridge` or `entity_hub` pattern on a
   record id, on a name that entity admission refuses (`PROCEDURE`, `2026`), or
