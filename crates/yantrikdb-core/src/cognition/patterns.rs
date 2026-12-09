@@ -4,7 +4,7 @@
 //! entities, valence). No ML dependencies. Five mining algorithms:
 //! co-occurrence, temporal clusters, valence trends, topic clusters, entity hubs.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::consolidate::{compression_gist_cannot_seed, find_clusters};
 use crate::engine::YantrikDB;
@@ -594,15 +594,230 @@ fn mine_topic_clusters(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
     Ok(patterns)
 }
 
+// ── Which names may carry a single-entity pattern (#324) ──
+
+/// Tokens that never carry an `entity_bridge` or `entity_hub` pattern in any
+/// store, unless the store exempts them with `keep`.
+///
+/// The bar for an entry — all four must hold:
+/// 1. today's admission ([`crate::graph::admit_entity`]) admits it; a name
+///    admission refuses is already refused below and does not belong here;
+/// 2. it is a medium or a literal, never a subject: a data format used as a
+///    common noun, a generic plumbing noun, a language literal, or a stream
+///    or argument name. Products, organisations, people, models, libraries,
+///    hardware and anything with an owner or a version fail this test;
+/// 3. it was measured as junk in at least two stores, or it belongs to a
+///    class (literals, streams, argument names) that cannot name a subject;
+/// 4. it is a single token, stored lowercase.
+///
+/// A wrong entry silently hides a real pattern in every store, and nobody can
+/// see what was never mined; a missing entry costs one setter call in one
+/// store. So the list stays short, and store-specific noise goes in `add`.
+///
+/// Evidence (2026-12-07): `api` and `json` were bridges in the #324 reporter's
+/// store and are top bridge candidates (17 and 15 domains) in ours; `url` was
+/// a bridge in the reporter's store. The rest are literal, stream and argument
+/// names.
+pub const BUILTIN_PATTERN_ENTITY_STOPWORDS: &[&str] = &[
+    "api",
+    "args",
+    "false",
+    "json",
+    "kwargs",
+    "nil",
+    "none",
+    "null",
+    "stderr",
+    "stdin",
+    "stdout",
+    "true",
+    "undefined",
+    "url",
+];
+
+/// `meta` key holding the store's own list: `{"add": [...], "keep": [...]}`.
+pub(crate) const PATTERN_ENTITY_STOPWORDS_META: &str = "pattern_entity_stopwords";
+/// Longest entry, in chars. An entity name is at most
+/// [`crate::graph::ENTITY_MAX_CHARS`]; this leaves room for older rows.
+pub(crate) const STOPWORD_MAX_CHARS: usize = 64;
+/// Most entries across `add` and `keep` together.
+pub(crate) const STOPWORD_MAX_ENTRIES: usize = 2000;
+
+/// How a name is compared against the list: trimmed, inner whitespace
+/// collapsed, lowercased. Entity linkage is already case-insensitive, so
+/// `Url`, `URL` and `url` are one token to the miners.
+pub(crate) fn normalize_stopword(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Validate and normalise one side of the store list.
+pub(crate) fn validate_stopwords(side: &str, raw: &[String]) -> Result<Vec<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for entry in raw {
+        let norm = normalize_stopword(entry);
+        if norm.is_empty() {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: empty entry in `{side}`"
+            )));
+        }
+        if !norm.chars().any(|c| c.is_alphabetic()) {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {entry:?} in `{side}` has no letter; \
+                 names without one never carry a pattern anyway"
+            )));
+        }
+        if norm.chars().count() > STOPWORD_MAX_CHARS {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {entry:?} in `{side}` is longer than \
+                 {STOPWORD_MAX_CHARS} characters"
+            )));
+        }
+        out.insert(norm);
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The store's list as stored, without the built-in default. An absent key
+/// means both sides are empty. A malformed value is an error: falling back to
+/// the default would quietly bring back patterns the store had retired.
+pub(crate) fn read_store_stopwords(
+    conn: &rusqlite::Connection,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![PATTERN_ENTITY_STOPWORDS_META],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        keep: Vec<String>,
+    }
+    let stored: Stored = serde_json::from_str(&raw).map_err(|e| {
+        crate::error::YantrikDbError::InvalidInput(format!(
+            "meta.{PATTERN_ENTITY_STOPWORDS_META} is not {{\"add\": [...], \"keep\": [...]}}: {e}"
+        ))
+    })?;
+    Ok((
+        validate_stopwords("add", &stored.add)?,
+        validate_stopwords("keep", &stored.keep)?,
+    ))
+}
+
+/// Effective list: (built-in ∪ `add`) − `keep`.
+pub(crate) fn effective_stopwords(
+    add: &[String],
+    keep: &[String],
+) -> std::collections::BTreeSet<String> {
+    let keep: std::collections::BTreeSet<&str> = keep.iter().map(String::as_str).collect();
+    BUILTIN_PATTERN_ENTITY_STOPWORDS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(add.iter().cloned())
+        .filter(|s| !keep.contains(s.as_str()))
+        .collect()
+}
+
+fn load_effective_stopwords(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::BTreeSet<String>> {
+    let (add, keep) = read_store_stopwords(conn)?;
+    Ok(effective_stopwords(&add, &keep))
+}
+
+/// Why `name` may not carry an `entity_bridge` or `entity_hub` pattern, or
+/// `None` if it may. One rule for the miners and for retirement, so the two
+/// cannot drift apart. The entity itself, its links, claims and recall
+/// behaviour are untouched: this only decides what a pattern may be built on.
+///
+/// Admission here is [`crate::graph::admit_entity`] without the store's case
+/// statistics. With them (`admit_entity_with`), a store that writes its own
+/// product names in lowercase loses those names: on a 9.5k-record store the
+/// statistic refused `YantrikDB`, `YantrikOS`, `Ubuntu` and `npm` among 92 of
+/// 1,616 bridge candidates, while plain admission refused only bare numbers.
+fn pattern_entity_refusal(
+    name: &str,
+    stopwords: &std::collections::BTreeSet<String>,
+) -> Option<&'static str> {
+    if crate::knowledge::graph::is_uuid_shaped(name) {
+        return Some("record_id");
+    }
+    if !crate::knowledge::graph::admit_entity(name) {
+        return Some("inadmissible");
+    }
+    if stopwords.contains(&normalize_stopword(name)) {
+        return Some("stopword");
+    }
+    None
+}
+
+/// Retire active bridge and hub patterns whose entity the rule now refuses:
+/// status `stale`, with `retired_reason` and `retired_at` in the context.
+/// Nothing is deleted, and evidence and counters stay as they were.
+///
+/// `stale` and not a status of its own: a stale row comes back as the same row
+/// when the miner finds it again ([`upsert_pattern`]), so taking a token off
+/// the list (or adding it to `keep`) restores the pattern with its history.
+/// Runs on every mining pass, so it also covers a changed list and a pattern
+/// replicated in from a peer. Like expiry, it writes no oplog entry.
+fn retire_refused_entity_patterns(db: &YantrikDB, ts: f64) -> Result<usize> {
+    let conn = db.conn();
+    let stopwords = load_effective_stopwords(&conn)?;
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT pattern_id, entity_names FROM patterns \
+             WHERE status = 'active' AND pattern_type IN ('entity_bridge', 'entity_hub')",
+        )?;
+        let collected = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    let mut retired = 0;
+    for (pattern_id, names_json) in rows {
+        let names: Vec<String> = serde_json::from_str(&names_json).unwrap_or_default();
+        let Some(reason) = names
+            .first()
+            .and_then(|n| pattern_entity_refusal(n, &stopwords))
+        else {
+            continue;
+        };
+        retired += conn.execute(
+            "UPDATE patterns SET status = 'stale', \
+             context = json_set(context, '$.retired_reason', ?2, '$.retired_at', ?3) \
+             WHERE pattern_id = ?1 AND status = 'active'",
+            params![pattern_id, reason, ts],
+        )?;
+    }
+    Ok(retired)
+}
+
 /// Detect high-degree entity hubs in the knowledge graph.
 fn mine_entity_hubs(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPattern>> {
+    /// Hubs reported per run.
+    const MAX_HUBS: usize = 10;
+
     let conn = db.conn();
+    let stopwords = load_effective_stopwords(&conn)?;
+    // No SQL limit: refused names are skipped below, and a `LIMIT 10` here let
+    // them use up the ten slots, so a store with three junk hubs on top got
+    // seven real ones. The entity name breaks degree ties, so the same store
+    // always yields the same ten.
     let mut stmt = conn.prepare(
         "SELECT src, COUNT(*) as degree \
          FROM edges WHERE tombstoned = 0 \
          GROUP BY src HAVING degree >= ?1 \
-         ORDER BY degree DESC \
-         LIMIT 10",
+         ORDER BY degree DESC, src ASC",
     )?;
 
     let rows: Vec<(String, i64)> = stmt
@@ -614,10 +829,13 @@ fn mine_entity_hubs(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<RawPat
     let mut patterns = Vec::new();
 
     for (entity, degree) in rows {
-        // A record id in the entity table is an artefact of `relate()`, not a
-        // hub. Skipping it here keeps the pattern honest without touching the
-        // entity store (that heal belongs to the admission rule).
-        if crate::knowledge::graph::is_uuid_shaped(&entity) {
+        if patterns.len() >= MAX_HUBS {
+            break;
+        }
+        // A record id from `relate()`, a name today's admission refuses, or a
+        // generic token (`JSON`, `API`) is not a hub (#324). Skipping it here
+        // keeps the pattern honest without touching the entity store.
+        if pattern_entity_refusal(&entity, &stopwords).is_some() {
             continue;
         }
         // Absolute, saturating: `degree / max_degree` made the top hub exactly
@@ -896,6 +1114,7 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
     const SUPPORT_SCALE: f64 = 20.0;
 
     let conn = db.conn();
+    let stopwords = load_effective_stopwords(&conn)?;
 
     let mut stmt = conn.prepare(
         "SELECT me.entity_name, m.domain, COUNT(*) as cnt \
@@ -967,7 +1186,9 @@ fn mine_entity_bridges(db: &YantrikDB, config: &PatternConfig) -> Result<Vec<Raw
     let mut patterns = Vec::new();
 
     for (entity, domain_counts) in &entity_domains {
-        if crate::knowledge::graph::is_uuid_shaped(entity) {
+        // Refused before scoring and selection, so a refused token never takes
+        // a new-pattern or confirmation slot from a real bridge (#324).
+        if pattern_entity_refusal(entity, &stopwords).is_some() {
             continue;
         }
         if domain_counts.len() < min_domains {
@@ -1215,12 +1436,25 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
     // SAME evidence is not a confirmation — the previous form treated it as one
     // (`MAX(confidence)` plus `occurrence_count + 1` on every run) and thereby
     // manufactured conviction without a single new observation.
-    let existing: Option<(String, i64, f64, String, String)> = conn
+    //
+    // The lookup matches the key in ANY status (#324). It used to see only
+    // active rows, so a pattern that had aged to `stale` was invisible here and
+    // the next run that found it inserted a second row under the same key —
+    // every expiry cycle added one more. Stores written before this fix can
+    // already hold several rows per key; the order makes the choice among them
+    // deterministic, preferring the row in use (active), then the one with the
+    // most recent evidence.
+    //
+    // A read error is an error, not "no pattern": treating it as absence is
+    // what inserts a duplicate.
+    let existing: Option<(String, i64, f64, String, String, String)> = conn
         .query_row(
-            "SELECT pattern_id, occurrence_count, confidence, evidence_rids, context FROM patterns \
+            "SELECT pattern_id, occurrence_count, confidence, evidence_rids, context, status \
+             FROM patterns \
              WHERE pattern_type = ?1 \
              AND json_extract(context, '$.dedup_key') = ?2 \
-             AND status = 'active'",
+             ORDER BY (status = 'active') DESC, last_confirmed DESC, pattern_id ASC \
+             LIMIT 1",
             params![raw.pattern_type, raw.dedup_key],
             |row| {
                 Ok((
@@ -1229,12 +1463,37 @@ fn upsert_pattern(db: &YantrikDB, raw: &RawPattern, ts: f64) -> Result<bool> {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
-        .ok();
+        .optional()?;
 
-    if let Some((pattern_id, count, prev_conf, prev_evidence_json, prev_context_json)) = existing {
+    if let Some((pattern_id, count, prev_conf, prev_evidence_json, prev_context_json, status)) =
+        existing
+    {
+        // A stale pattern that a miner finds again is observed again: it comes
+        // back as the same row, keeping its id, history and counters. Reviving
+        // is not a confirmation — the evidence comparison below decides whether
+        // confidence moves, exactly as for an active row.
+        //
+        // Only `stale` is revived. Expiry is the one transition the engine
+        // makes on its own; any other status was set deliberately, and a
+        // re-observation must not undo it. Such a row is still matched, so it
+        // is never shadowed by a fresh duplicate either.
+        // A row retired by the entity rule carries its reason; once the miner
+        // finds it again the reason no longer holds, so it goes.
+        if status == "stale" {
+            conn.execute(
+                "UPDATE patterns SET status = 'active', \
+                 context = json_set( \
+                   json_remove(context, '$.retired_reason', '$.retired_at'), \
+                   '$.last_seen', ?1, '$.revived_count', \
+                   COALESCE(json_extract(context, '$.revived_count'), 0) + 1) \
+                 WHERE pattern_id = ?2",
+                params![ts, pattern_id],
+            )?;
+        }
         let prev: std::collections::BTreeSet<String> =
             serde_json::from_str(&prev_evidence_json).unwrap_or_default();
         let now_set: std::collections::BTreeSet<String> =
@@ -1494,6 +1753,10 @@ pub fn mine_patterns(db: &YantrikDB, config: &PatternConfig) -> Result<PatternMi
         [],
     )?;
 
+    // Before any miner runs, so the bridge miner's `known` map no longer holds
+    // the retired rows and they cannot take confirmation slots.
+    let retired_count = retire_refused_entity_patterns(db, ts)?;
+
     let mut new_count = 0;
     let mut updated_count = 0;
 
@@ -1539,7 +1802,8 @@ pub fn mine_patterns(db: &YantrikDB, config: &PatternConfig) -> Result<PatternMi
     Ok(PatternMiningResult {
         new_patterns: new_count,
         updated_patterns: updated_count,
-        stale_patterns: stale_count,
+        // "Became stale in this run": expiry and retirement both.
+        stale_patterns: stale_count + retired_count,
     })
 }
 
@@ -2239,6 +2503,208 @@ mod tests {
 
         let patterns = get_patterns(&db, None, Some("stale"), 10).unwrap();
         assert_eq!(patterns.len(), 1);
+    }
+
+    // ── #324: dedup sees every status ──
+
+    fn hub(name: &str) -> RawPattern {
+        RawPattern {
+            pattern_type: "entity_hub".to_string(),
+            confidence: 0.7,
+            description: format!("{name} hub"),
+            evidence_rids: vec![],
+            entity_names: vec![name.to_string()],
+            context: serde_json::json!({}),
+            dedup_key: format!("entity_hub:{name}"),
+        }
+    }
+
+    /// `(pattern_id, status, last_seen, revived_count)` for every row under a key,
+    /// ordered by id.
+    fn rows_for(db: &YantrikDB, key: &str) -> Vec<(String, String, f64, i64)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pattern_id, status, \
+                   COALESCE(json_extract(context, '$.last_seen'), 0), \
+                   COALESCE(json_extract(context, '$.revived_count'), 0) \
+                 FROM patterns WHERE json_extract(context, '$.dedup_key') = ?1 \
+                 ORDER BY pattern_id",
+            )
+            .unwrap();
+        stmt.query_map(params![key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    /// Copy a row under a new id, as the pre-#324 code did when it re-inserted
+    /// a pattern it could not see.
+    fn seed_duplicate(db: &YantrikDB, of: &str, new_id: &str, status: &str, last_confirmed: f64) {
+        db.conn()
+            .execute(
+                "INSERT INTO patterns (pattern_id, pattern_type, status, confidence, description, \
+                   evidence_rids, entity_names, context, first_seen, last_confirmed, \
+                   occurrence_count, hlc, origin_actor) \
+                 SELECT ?2, pattern_type, ?3, confidence, description, evidence_rids, \
+                   entity_names, json_set(context, '$.last_seen', ?4), first_seen, ?4, \
+                   occurrence_count, hlc, origin_actor \
+                 FROM patterns WHERE pattern_id = ?1",
+                params![of, new_id, status, last_confirmed],
+            )
+            .unwrap();
+    }
+
+    fn set_status(db: &YantrikDB, id: &str, status: &str, last_confirmed: f64) {
+        db.conn()
+            .execute(
+                "UPDATE patterns SET status = ?2, last_confirmed = ?3, \
+                   context = json_set(context, '$.last_seen', ?3) WHERE pattern_id = ?1",
+                params![id, status, last_confirmed],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_stale_pattern_found_again_is_revived_not_duplicated() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let old_ts = now() - 86400.0 * 60.0;
+        assert!(upsert_pattern(&db, &hub("Alice"), old_ts).unwrap());
+        assert_eq!(
+            expire_stale_patterns(&db, now(), 30.0 * 86400.0).unwrap(),
+            1
+        );
+        let before = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, "stale");
+
+        let ts = now();
+        assert!(
+            !upsert_pattern(&db, &hub("Alice"), ts).unwrap(),
+            "a stale pattern found again is not a new pattern"
+        );
+
+        let after = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(after.len(), 1, "no second row under the same key");
+        assert_eq!(after[0].0, before[0].0, "the same row comes back");
+        assert_eq!(after[0].1, "active");
+        assert!(
+            (after[0].2 - ts).abs() < 0.01,
+            "revival records the sighting"
+        );
+        assert_eq!(after[0].3, 1);
+
+        // A revival is not a confirmation: same (empty) evidence, count unchanged.
+        let p = &get_patterns(&db, Some("entity_hub"), None, 10).unwrap()[0];
+        assert_eq!(p.occurrence_count, 1);
+    }
+
+    #[test]
+    fn a_status_set_deliberately_is_matched_but_never_undone() {
+        // `stale` is the only status the engine sets on its own. Any other one
+        // was set on purpose; finding the pattern again must neither undo it
+        // nor insert a fresh active copy beside it.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let id = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        set_status(&db, &id, "dismissed", 1000.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 2000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "dismissed");
+        assert_eq!(rows[0].3, 0, "nothing was revived");
+    }
+
+    #[test]
+    fn existing_duplicates_resolve_to_the_active_row() {
+        // A store written before #324 can hold one active row plus stale copies
+        // under one key. The active one is in use; a newer stale copy must not
+        // win, and nothing new is inserted.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let active = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        seed_duplicate(&db, &active, "zz-stale-newer", "stale", 5000.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 9000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 2, "no third row");
+        let a = rows.iter().find(|r| r.0 == active).unwrap();
+        let s = rows.iter().find(|r| r.0 == "zz-stale-newer").unwrap();
+        assert_eq!(a.1, "active");
+        assert!(
+            (a.2 - 9000.0).abs() < 0.01,
+            "the active row took the sighting"
+        );
+        assert_eq!(s.1, "stale", "the stale copy is left alone");
+        assert!((s.2 - 5000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn stale_only_duplicates_revive_the_most_recent_one() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        assert!(upsert_pattern(&db, &hub("Alice"), 1000.0).unwrap());
+        let first = rows_for(&db, "entity_hub:Alice")[0].0.clone();
+        set_status(&db, &first, "stale", 1000.0);
+        seed_duplicate(&db, &first, "00-stale-newer", "stale", 2000.0);
+        seed_duplicate(&db, &first, "zz-stale-oldest", "stale", 500.0);
+
+        assert!(!upsert_pattern(&db, &hub("Alice"), 9000.0).unwrap());
+
+        let rows = rows_for(&db, "entity_hub:Alice");
+        assert_eq!(rows.len(), 3, "no fourth row");
+        let active: Vec<_> = rows.iter().filter(|r| r.1 == "active").collect();
+        assert_eq!(active.len(), 1, "exactly one row comes back");
+        assert_eq!(
+            active[0].0, "00-stale-newer",
+            "the one with the most recent evidence"
+        );
+    }
+
+    #[test]
+    fn mining_after_expiry_revives_instead_of_duplicating() {
+        // The use, not the unit: two mining runs with an expiry between them,
+        // which is the cycle that grew one extra row per key every 30 days.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..6 {
+            db.relate("Alice", &format!("target_{i}"), &format!("rel_{i}"), 1.0)
+                .unwrap();
+        }
+        let config = PatternConfig {
+            entity_hub_min_degree: 5,
+            ..Default::default()
+        };
+
+        let first = mine_patterns(&db, &config).unwrap();
+        assert!(first.new_patterns > 0, "the hub is mined");
+        let mined = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM patterns", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        let expired = expire_stale_patterns(&db, now() + 31.0 * 86400.0, 30.0 * 86400.0).unwrap();
+        assert_eq!(expired as i64, mined, "every pattern aged out");
+
+        let second = mine_patterns(&db, &config).unwrap();
+        assert_eq!(second.new_patterns, 0, "nothing is new the second time");
+
+        let (total, active, keys): (i64, i64, i64) = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), SUM(status = 'active'), \
+                   COUNT(DISTINCT pattern_type || '|' || json_extract(context, '$.dedup_key')) \
+                 FROM patterns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(total, mined, "one row per pattern, as before the expiry");
+        assert_eq!(keys, total, "one row per key");
+        assert_eq!(active, total, "every re-mined pattern is active again");
     }
 
     #[test]
@@ -3134,5 +3600,397 @@ mod rescore_regression_tests {
             rescore2, rescore1,
             "the re-score is a one-time migration, not a per-run counter"
         );
+    }
+}
+
+#[cfg(test)]
+mod entity_stopword_tests {
+    //! #324 defect 1: generic tokens (`JSON`, `API`) never carry a bridge or
+    //! hub pattern, while staying entities; the store list extends and exempts.
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    fn rec(db: &YantrikDB, text: &str, domain: &str, seed: f32) -> String {
+        db.record(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &[seed, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "default",
+            0.8,
+            domain,
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    fn attach(db: &YantrikDB, rid: &str, entity: &str) {
+        db.conn()
+            .execute(
+                "INSERT OR IGNORE INTO memory_entities (memory_rid, entity_name, entity_name_norm) \
+                 VALUES (?1, ?2, ?3)",
+                params![rid, entity, entity.to_lowercase()],
+            )
+            .unwrap();
+    }
+
+    /// `per_domain` mentions of `entity` in each of three domains.
+    fn spread(db: &YantrikDB, entity: &str, per_domain: usize) {
+        for domain in ["alpha", "beta", "gamma"] {
+            for k in 0..per_domain {
+                let rid = rec(
+                    db,
+                    &format!("{entity} in {domain} {k}"),
+                    domain,
+                    k as f32 + 1.0,
+                );
+                attach(db, &rid, entity);
+            }
+        }
+    }
+
+    fn hub(db: &YantrikDB, entity: &str, degree: usize) {
+        for i in 0..degree {
+            db.relate(entity, &format!("{entity}_target_{i}"), "rel", 1.0)
+                .unwrap();
+        }
+    }
+
+    fn bridge_config(max: usize) -> PatternConfig {
+        PatternConfig {
+            entity_bridge_min_mentions_per_domain: 2,
+            entity_bridge_min_domains: 2,
+            entity_bridge_min_confidence: 0.0,
+            entity_bridge_max: max,
+            ..Default::default()
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `(pattern_id, status, retired_reason)` for the one row under `key`.
+    fn row(db: &YantrikDB, key: &str) -> Vec<(String, String, Option<String>)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pattern_id, status, json_extract(context, '$.retired_reason') \
+                 FROM patterns WHERE json_extract(context, '$.dedup_key') = ?1",
+            )
+            .unwrap();
+        stmt.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_generic_token_gets_no_bridge_but_stays_an_entity() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        spread(&db, "JSON", 3);
+        spread(&db, "Alice", 3);
+        db.relate("JSON", "Schema", "describes", 1.0).unwrap();
+
+        let bridges = mine_entity_bridges(&db, &bridge_config(25)).unwrap();
+        let names: Vec<&str> = bridges.iter().map(|b| b.entity_names[0].as_str()).collect();
+        assert!(
+            names.contains(&"Alice"),
+            "a real bridge is mined: {names:?}"
+        );
+        assert!(!names.contains(&"JSON"), "no bridge on JSON: {names:?}");
+
+        // Only the pattern is refused: the entity, its links and its edge stay.
+        let links: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_entities WHERE entity_name = 'JSON'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 9);
+        let edges: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE src = 'JSON' AND tombstoned = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 1);
+    }
+
+    #[test]
+    fn refused_tokens_never_take_a_bridge_slot() {
+        // Junk with the strongest support would win both slots if the refusal
+        // ran after selection.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for junk in ["JSON", "API", "URL"] {
+            spread(&db, junk, 5);
+        }
+        spread(&db, "Alice", 2);
+        spread(&db, "Bob", 2);
+
+        // `entity_bridge_max = 3` leaves two new-pattern slots, fewer than the
+        // three junk candidates that outscore the real ones.
+        let bridges = mine_entity_bridges(&db, &bridge_config(3)).unwrap();
+        let mut names: Vec<&str> = bridges.iter().map(|b| b.entity_names[0].as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Alice", "Bob"]);
+    }
+
+    #[test]
+    fn refused_hubs_do_not_use_up_the_ten_hub_slots() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for junk in ["JSON", "API", "URL"] {
+            hub(&db, junk, 8);
+        }
+        for i in 0..10 {
+            hub(&db, &format!("Person{i}"), 6);
+        }
+        let hubs = mine_entity_hubs(&db, &PatternConfig::default()).unwrap();
+        let names: Vec<&str> = hubs.iter().map(|h| h.entity_names[0].as_str()).collect();
+        assert_eq!(hubs.len(), 10, "ten real hubs: {names:?}");
+        assert!(names.iter().all(|n| n.starts_with("Person")), "{names:?}");
+    }
+
+    #[test]
+    fn matching_is_whole_name_and_case_insensitive() {
+        let stop = effective_stopwords(&[], &[]);
+        for refused in ["url", "Url", "URL", " URL ", "json", "Json"] {
+            assert_eq!(
+                pattern_entity_refusal(refused, &stop),
+                Some("stopword"),
+                "{refused:?}"
+            );
+        }
+        for kept in ["URLSession", "JSON Schema", "REST API", "APIs", "Alice"] {
+            assert_eq!(pattern_entity_refusal(kept, &stop), None, "{kept:?}");
+        }
+        // The other two legs, in their order.
+        assert_eq!(
+            pattern_entity_refusal("7c9e6679-7425-40de-944b-e07fc1f90ae7", &stop),
+            Some("record_id")
+        );
+        assert_eq!(
+            pattern_entity_refusal("PROCEDURE", &stop),
+            Some("inadmissible")
+        );
+        assert_eq!(pattern_entity_refusal("2026", &stop), Some("inadmissible"));
+    }
+
+    #[test]
+    fn add_extends_the_default_and_keep_exempts_from_it() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        hub(&db, "JSON", 6);
+        hub(&db, "Python", 6);
+        db.set_pattern_entity_stopwords(&strings(&["Python"]), &strings(&["JSON"]))
+            .unwrap();
+
+        let hubs = mine_entity_hubs(&db, &PatternConfig::default()).unwrap();
+        let names: Vec<&str> = hubs.iter().map(|h| h.entity_names[0].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["JSON"],
+            "keep restores JSON, add refuses Python"
+        );
+
+        let s = db.pattern_entity_stopwords().unwrap();
+        assert_eq!(s.add, strings(&["python"]));
+        assert_eq!(s.keep, strings(&["json"]));
+        assert!(s.effective.contains(&"python".to_string()));
+        assert!(!s.effective.contains(&"json".to_string()));
+        assert!(s.effective.contains(&"api".to_string()));
+        assert_eq!(s.builtin.len(), BUILTIN_PATTERN_ENTITY_STOPWORDS.len());
+    }
+
+    #[test]
+    fn mining_retires_a_refused_pattern_and_restores_the_same_row() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        hub(&db, "Python", 6);
+        hub(&db, "Alice", 6);
+        let config = PatternConfig::default();
+        mine_patterns(&db, &config).unwrap();
+        let before = row(&db, "entity_hub:Python");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1, "active");
+
+        // Refuse it: the next run retires the row in place.
+        db.set_pattern_entity_stopwords(&strings(&["python"]), &[])
+            .unwrap();
+        let run = mine_patterns(&db, &config).unwrap();
+        let retired = row(&db, "entity_hub:Python");
+        assert_eq!(retired.len(), 1, "nothing is deleted or duplicated");
+        assert_eq!(retired[0].0, before[0].0);
+        assert_eq!(retired[0].1, "stale");
+        assert_eq!(retired[0].2.as_deref(), Some("stopword"));
+        assert!(run.stale_patterns >= 1, "retirement is counted as stale");
+        assert_eq!(
+            row(&db, "entity_hub:Alice")[0].1,
+            "active",
+            "others untouched"
+        );
+
+        // Idempotent: a second run retires nothing more.
+        let again = retire_refused_entity_patterns(&db, now()).unwrap();
+        assert_eq!(again, 0);
+
+        // Lift it: the same row comes back, without the retirement note.
+        db.set_pattern_entity_stopwords(&[], &[]).unwrap();
+        mine_patterns(&db, &config).unwrap();
+        let back = row(&db, "entity_hub:Python");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].0, before[0].0, "same id, same history");
+        assert_eq!(back[0].1, "active");
+        assert_eq!(back[0].2, None, "the retirement reason is gone");
+    }
+
+    #[test]
+    fn a_refused_row_from_elsewhere_is_retired_too() {
+        // A pattern written by an older engine or replicated in from a peer
+        // is active whatever the local list says; the next run retires it.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for (id, entity, kind) in [
+            ("p-json", "JSON", "entity_bridge"),
+            ("p-proc", "PROCEDURE", "entity_hub"),
+            ("p-alice", "Alice", "entity_bridge"),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO patterns (pattern_id, pattern_type, status, confidence, \
+                     description, evidence_rids, entity_names, context, first_seen, \
+                     last_confirmed, occurrence_count, hlc, origin_actor) \
+                     VALUES (?1, ?2, 'active', 0.5, 'seeded', '[]', json_array(?3), \
+                             json_object('dedup_key', ?2 || ':' || ?3, 'last_seen', ?4), \
+                             ?4, ?4, 1, x'00', 'peer')",
+                    params![id, kind, entity, now()],
+                )
+                .unwrap();
+        }
+        mine_patterns(&db, &PatternConfig::default()).unwrap();
+        assert_eq!(
+            row(&db, "entity_bridge:JSON")[0].2.as_deref(),
+            Some("stopword")
+        );
+        assert_eq!(
+            row(&db, "entity_hub:PROCEDURE")[0].2.as_deref(),
+            Some("inadmissible")
+        );
+        assert_eq!(row(&db, "entity_bridge:Alice")[0].1, "active");
+    }
+
+    #[test]
+    fn a_bad_list_is_refused_and_the_stored_one_kept() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.set_pattern_entity_stopwords(&strings(&["skill"]), &strings(&["pdf"]))
+            .unwrap();
+        let good = db.pattern_entity_stopwords().unwrap();
+
+        let too_long = "x".repeat(STOPWORD_MAX_CHARS + 1);
+        let too_many: Vec<String> = (0..=STOPWORD_MAX_ENTRIES)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let bad: Vec<(Vec<String>, Vec<String>)> = vec![
+            (strings(&["  "]), vec![]),
+            (strings(&["2026"]), vec![]),
+            (vec![too_long], vec![]),
+            (too_many, vec![]),
+            (strings(&["json"]), strings(&["JSON"])),
+        ];
+        for (add, keep) in bad {
+            let err = db.set_pattern_entity_stopwords(&add, &keep).unwrap_err();
+            assert!(
+                matches!(err, crate::error::YantrikDbError::InvalidInput(_)),
+                "{err:?}"
+            );
+            assert_eq!(db.pattern_entity_stopwords().unwrap(), good);
+        }
+
+        // Normalised and deduplicated; setting the same lists again is a no-op.
+        db.set_pattern_entity_stopwords(&strings(&[" Skill ", "SKILL", "my  Tool"]), &[])
+            .unwrap();
+        let s = db.pattern_entity_stopwords().unwrap();
+        assert_eq!(s.add, strings(&["my tool", "skill"]));
+        db.set_pattern_entity_stopwords(&s.add, &s.keep).unwrap();
+        assert_eq!(db.pattern_entity_stopwords().unwrap(), s);
+    }
+
+    #[test]
+    fn a_malformed_stored_list_is_an_error_not_the_default() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 'not json')",
+                params![PATTERN_ENTITY_STOPWORDS_META],
+            )
+            .unwrap();
+        assert!(db.pattern_entity_stopwords().is_err());
+        assert!(mine_patterns(&db, &PatternConfig::default()).is_err());
+    }
+
+    #[test]
+    fn the_store_list_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stop.db");
+        let path = path.to_str().unwrap();
+        {
+            let db = YantrikDB::new(path, 8).unwrap();
+            db.set_pattern_entity_stopwords(&strings(&["skill"]), &strings(&["url"]))
+                .unwrap();
+        }
+        let db = YantrikDB::new(path, 8).unwrap();
+        let s = db.pattern_entity_stopwords().unwrap();
+        assert_eq!(s.add, strings(&["skill"]));
+        assert_eq!(s.keep, strings(&["url"]));
+    }
+
+    #[test]
+    fn the_builtin_list_meets_its_own_bar() {
+        let list = BUILTIN_PATTERN_ENTITY_STOPWORDS;
+        let mut sorted = list.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, list.to_vec(), "sorted and unique");
+        assert!(list.len() <= 48, "growing past 48 is a decision for review");
+        for t in list {
+            assert_eq!(*t, normalize_stopword(t), "{t} is stored normalised");
+            assert!(!t.contains(' '), "{t} is a single token");
+            // Some casing must get past admission, or the list entry could
+            // never be the reason a name is refused.
+            let first_upper = format!("{}{}", t[..1].to_uppercase(), &t[1..]);
+            assert!(
+                [t.to_string(), first_upper, t.to_uppercase()]
+                    .iter()
+                    .any(|form| crate::graph::admit_entity(form)),
+                "{t}: admission refuses every casing, so it does not belong here"
+            );
+        }
+        // Real names that must never be refused by the default.
+        let stop = effective_stopwords(&[], &[]);
+        for name in [
+            "NASA",
+            "CUDA",
+            "GLM",
+            "SM120",
+            "ACE2",
+            "KV",
+            "V4",
+            "MLA",
+            "RBD",
+            "TTFT",
+            "PDF",
+            "Python",
+            "Redis",
+            "Claude",
+            "YantrikDB",
+            "Ubuntu",
+        ] {
+            assert_eq!(pattern_entity_refusal(name, &stop), None, "{name}");
+        }
     }
 }

@@ -8,6 +8,103 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.27.0 — 2026-12-08
+
+### Security
+
+- **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375).** `rusqlite`
+  0.37 → 0.43, which bundles `libsqlite3-sys` 0.40. SQLite before 3.54.0 can
+  return uninitialised page-cache memory when it opens a database together
+  with a crafted `-wal` file of a different page size.
+  - **Breaking for Rust dependents:** the engine's public API takes and returns
+    `rusqlite` types (`YantrikDB::conn()`, the `vault` functions), and a
+    process can link only one `libsqlite3-sys`. A crate that depends on the
+    engine and on `rusqlite` directly must move to `rusqlite` 0.43 in the
+    same change. Python users are not affected.
+  - The engine enables `rusqlite`'s `fallible_uint` feature, which keeps
+    `usize`/`u64` parameters working as before: a value above `i64::MAX` is an
+    error, not a silent cast.
+  - The engine turns off `rusqlite`'s default features and re-enables `cache`.
+    The other default, `ffi-sqlite-wasm-rs`, would move the
+    `wasm32-unknown-unknown` build from `libsqlite3-sys` to `sqlite-wasm-rs`;
+    the browser build keeps the SQLite it was made for.
+- **`ed25519-dalek` 2 → 3 (RUSTSEC-2026-0620).** This resolves
+  `curve25519-dalek` 5.1. The advisory concerns its AVX-512 backend, which
+  version 4.1.3 selects only on nightly builds. Signatures are unchanged: a
+  new test pins signing and verification to the RFC 8032 test vectors.
+  `generate_pack_keypair()` now draws the 32 secret-key bytes from the OS RNG
+  directly instead of through `ed25519-dalek`'s `rand_core` integration.
+
+### Fixed
+
+- **A forgotten record no longer breaks standing-instruction extraction
+  (#385).** `extract_standing_instructions` filtered candidates on a status
+  the engine never writes (`forgotten`; `forget` sets `tombstoned`), so a
+  forgotten "Always ..." record was still a candidate: the dry-run audit
+  counted it in `would_write`, and the live run failed for the whole
+  namespace when the write path refused it. A `consolidated` record failed
+  the same way. Candidates are now active records only; a skipped record
+  is not counted anywhere in the audit.
+- **Generic tokens no longer become bridge or hub patterns (#324).** Pattern
+  mining no longer builds an `entity_bridge` or `entity_hub` pattern on a
+  record id, on a name that entity admission refuses (`PROCEDURE`, `2026`), or
+  on a generic token from a short built-in list (`json`, `api`, `url`, language
+  literals such as `true` and `null`, and stream and argument names). Matching
+  is whole-name and case-insensitive. The entity itself, its links, claims and
+  recall behaviour are unchanged; only the pattern is refused.
+  - Each mining run retires active bridge and hub patterns on a refused name:
+    status `stale`, with `context.retired_reason` (`stopword`, `inadmissible`
+    or `record_id`). Nothing is deleted. If the name is allowed again, the same
+    row comes back with its history, and without the retirement note.
+  - Refused names no longer use up the ten hub slots or the bridge slots, so a
+    store with junk on top now reports its full quota of real patterns.
+- **A stale pattern found again is revived, not duplicated (#324, #382).**
+- **A re-persisted cognitive node keeps its `created_at` and its tombstone
+  (#359, #371, @nsknojj).** Persisting a cognitive node rewrote `created_at`
+  to the current time and reset `tombstoned` to 0, so writing back a stale
+  in-memory copy revived a tombstoned node. The three `INSERT OR REPLACE`
+  sites in `engine/graph_state.rs` now share one upsert that leaves both
+  columns alone on an existing row; attributes, `hlc` and `origin_actor` are
+  still updated.
+- **The ranking learner counts only evidence it can train on (#363, #375).**
+  - The rid-diversity gate counted every label in the store; it now counts
+    the rids in training pairs, after the train/validation split.
+  - A record could be paired against itself (two labels on one rid), which
+    has zero gradient and counted as "no worse" in validation. Two labels of
+    the same record are never paired, and an episode left without a pair is
+    dropped before any gate counts it.
+  - New `LearningReport.conflicting_labels`: `(episode_id, rid)` pairs
+    labelled with both polarities. Both labels stay in storage.
+- **A redundancy-scan error names the namespace (#377).** `check_redundancy`
+  keeps its fail-fast contract, but its error is now
+  `YantrikDbError::NamespaceScanFailed { namespace, source }`, with the
+  original error as `source`.
+
+### Added
+
+- **Per-store pattern stopwords.** `set_pattern_entity_stopwords(add, keep)`
+  and `pattern_entity_stopwords()` (Rust and Python). `add` extends the
+  built-in list for this store; `keep` exempts entries from it, for a store
+  where, say, `json` is a real subject. Stored in `meta`, so every caller of
+  `think()` sees the same list. The getter reports `builtin`, `add`, `keep`
+  and `effective`.
+- **Namespaced observer intake and a reader for autonomous beliefs (#376,
+  belief chain slice 1).**
+  - Python: `observe_batch(events, namespace="default")`,
+    `observer_start_session(namespace)`, `observer_summary(namespace)` and
+    `autonomous_beliefs(namespace)`, and the exception
+    `ObserverNamespaceLimit` (a `RuntimeError`).
+  - Rust: `*_for(namespace)`, `observe_in` and `observe_batch_in` variants of
+    the observer methods; the existing unscoped methods use `default`.
+  - Buffers, state and counters are kept per namespace. A write that would
+    create a namespace beyond `ObserverConfig::max_namespaces` (read from the
+    store-wide config only) is refused and writes nothing; `default` is
+    always admitted and its slot is part of the count.
+- **Redundancy scans that report their coverage (#377).** `scan_redundancy`
+  (strict: the first unreadable namespace fails the call) and
+  `scan_redundancy_lenient` return `RedundancyScan { triggers, skipped,
+  namespaces_scanned }`. Both structs are `#[non_exhaustive]`.
+
 ### Performance
 
 - `recall` with a large `top_k` is much faster. The MMR diversity step
@@ -16,6 +113,19 @@ this file up to date; contributors are welcome to add an entry under
   candidate's running maximum. On a 9.5k-record store a plain `top_k=100`
   recall went from 3.9 s to 0.4 s, and a reranked recall at pool 100 from
   5.0 s to 1.7 s. Results are unchanged.
+
+### Breaking (Rust API)
+
+Besides the `rusqlite` 0.43 requirement above:
+
+- `YantrikDbError` gains `ObserverNamespaceLimit` and `NamespaceScanFailed`.
+  The enum is not `#[non_exhaustive]`, so an exhaustive `match` needs an arm.
+- `ObserverConfig` gains `max_namespaces` and `engine::learning::LearningReport`
+  gains `conflicting_labels`. A struct literal needs the new field or
+  `..Default::default()`; both types implement `Default`.
+- `check_redundancy` errors arrive wrapped in `NamespaceScanFailed`.
+
+The store schema is unchanged (v55).
 
 ## 0.26.0 — 2026-12-02
 

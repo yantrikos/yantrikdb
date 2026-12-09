@@ -199,6 +199,35 @@ impl PyYantrikDB {
             .collect()
     }
 
+    /// The tokens that may not carry an `entity_bridge` or `entity_hub`
+    /// pattern in this store (#324), as a dict of four sorted lists:
+    /// `builtin`, `add`, `keep` and `effective` ((builtin ∪ add) − keep).
+    fn pattern_entity_stopwords(slf: &Bound<'_, Self>) -> PyResult<PyObject> {
+        let s = Self::detached(slf, |db| db.pattern_entity_stopwords())?;
+        let py = slf.py();
+        let d = PyDict::new(py);
+        d.set_item("builtin", s.builtin)?;
+        d.set_item("add", s.add)?;
+        d.set_item("keep", s.keep)?;
+        d.set_item("effective", s.effective)?;
+        Ok(d.into())
+    }
+
+    /// Durably set this store's pattern-entity stopwords (#324), replacing
+    /// both lists. `add` extends the built-in default; `keep` exempts tokens
+    /// from it. Entries match a whole entity name, case-insensitively. Only
+    /// patterns change: the next `think(run_pattern_mining=True)` retires
+    /// bridge and hub patterns on a refused token and restores any whose token
+    /// is no longer refused. A bad entry raises and stores nothing.
+    #[pyo3(signature = (add=Vec::new(), keep=Vec::new()))]
+    fn set_pattern_entity_stopwords(
+        slf: &Bound<'_, Self>,
+        add: Vec<String>,
+        keep: Vec<String>,
+    ) -> PyResult<()> {
+        Self::detached(slf, |db| db.set_pattern_entity_stopwords(&add, &keep))
+    }
+
     // ── Personality API (V11) ──
 
     fn get_personality(slf: &Bound<'_, Self>) -> PyResult<PyObject> {

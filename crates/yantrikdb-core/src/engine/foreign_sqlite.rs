@@ -709,7 +709,7 @@ mod tests {
     /// hook surfaces as SQLITE_CONSTRAINT_COMMITHOOK (531).
     #[test]
     fn an_aborting_commit_hook_surfaces_as_the_commithook_code() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
         conn.commit_hook(Some(|| true));
         let err = conn.execute("INSERT INTO t VALUES (1)", []).unwrap_err();

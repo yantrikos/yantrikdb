@@ -182,13 +182,20 @@ impl crate::YantrikDB {
         // Snapshot candidate rows first; the write path below re-locks per
         // facet. Ordinary user records only — synthesized rows can never be
         // evidence for further synthesis in v1 (no derivation chains).
+        // Active records only (#385): a forgotten record is `tombstoned`
+        // because the user withdrew it, and a `consolidated` one was folded
+        // into another record. The write path (`record_synthesis`, whose
+        // guard is in `load_cluster_members`) refuses both, so either one used
+        // to fail the whole run. They are skipped without a counter: the audit
+        // reports only what was scanned. An allow-list, so a status added
+        // later stays out until someone decides otherwise.
         let candidates: Vec<(String, String, String, f64)> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT rid, text, source, created_at FROM memories \
                  WHERE namespace = ?1 \
                    AND synthesis_axis IS NULL \
-                   AND consolidation_status != 'forgotten' \
+                   AND consolidation_status = 'active' \
                  ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map(rusqlite::params![namespace], |r| {
@@ -538,6 +545,66 @@ mod integration_tests {
         // Scanned count unchanged: the two facet rows are excluded by the
         // synthesis_axis IS NULL predicate.
         assert_eq!(replay.user_turns_scanned, 7);
+    }
+
+    /// #385: a forgotten directive is withdrawn, not a standing instruction.
+    /// Before the fix the dry run counted it and the live run failed on it.
+    #[test]
+    fn a_forgotten_directive_is_not_a_candidate() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        record_user_turn(&db, "Always answer in plain English.", "user");
+        let gone = record_user_turn(&db, "Always cc my lawyer on every email.", "user");
+        assert!(db.forget(&gone).unwrap());
+
+        let dry = db.extract_standing_instructions("n", true).unwrap();
+        assert_eq!(dry.user_turns_scanned, 1, "dry audit: {dry:?}");
+        assert_eq!(dry.would_write, 1, "dry audit: {dry:?}");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        assert_eq!(live.written_rids.len(), 1, "live audit: {live:?}");
+        let conn = db.conn();
+        let texts: Vec<String> = conn
+            .prepare("SELECT text FROM memories WHERE synthesis_axis = ?1")
+            .unwrap()
+            .query_map(rusqlite::params![STANDING_INSTRUCTION_AXIS], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(texts, vec!["Always answer in plain English.".to_string()]);
+    }
+
+    /// A consolidated record was folded into another one; the write path
+    /// refuses it as evidence, so it must not be a candidate either. Folded
+    /// through the real consolidation path, not a status rewrite.
+    #[test]
+    fn a_consolidated_record_is_not_a_candidate() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        record_user_turn(&db, "Always answer in plain English.", "user");
+        let folded = record_user_turn(&db, "Always keep replies short.", "user");
+        // The summary deliberately does not read as a directive: summaries
+        // are stamped source=user (#388), and this test is about the folded
+        // source, not about the summary.
+        crate::cognition::consolidate::consolidate_cluster(
+            &db,
+            std::slice::from_ref(&folded),
+            "Replies should be short.",
+            None,
+        )
+        .unwrap();
+        let status: String = db
+            .conn()
+            .query_row(
+                "SELECT consolidation_status FROM memories WHERE rid = ?1",
+                rusqlite::params![folded],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "consolidated");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        // The kept directive and the summary are scanned; the folded one is not.
+        assert_eq!(live.user_turns_scanned, 2, "live audit: {live:?}");
+        assert_eq!(live.written_rids.len(), 1, "live audit: {live:?}");
     }
 
     #[test]

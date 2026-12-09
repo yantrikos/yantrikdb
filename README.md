@@ -559,7 +559,7 @@ namespace-scoped but remains linkable and must not be treated as anonymized.
 |-----------|---------|
 | **Core** | `record`, `record_batch`, `recall`, `recall_with_response`, `recall_refine`, `forget`, `correct`, `note_rollup_impression`, `note_rollup_impression_features`, `note_rollup_expansion`, `note_rollup_expansion_features`, `note_rollup_selection`, `finalize_rollup_outcome`, `rollup_outcome_report`, `rollup_outcome_examples`, `rollup_membership_report`, `rollup_membership_examples` |
 | **Knowledge Graph** | `relate`, `get_edges`, `search_entities`, `entity_profile`, `relationship_depth`, `link_memory_entity` |
-| **Cognition** | `think`, `get_patterns`, `scan_conflicts`, `resolve_conflict`, `derive_personality` |
+| **Cognition** | `think`, `get_patterns`, `pattern_entity_stopwords`, `set_pattern_entity_stopwords`, `scan_conflicts`, `resolve_conflict`, `derive_personality` |
 | **Triggers** | `get_pending_triggers`, `acknowledge_trigger`, `deliver_trigger`, `act_on_trigger`, `dismiss_trigger` |
 | **Sessions** | `session_start`, `session_end`, `session_history`, `active_session`, `session_abandon_stale` |
 | **Temporal** | `stale`, `upcoming` |
