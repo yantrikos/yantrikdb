@@ -185,6 +185,49 @@ class TestPatterns:
         assert p["confidence"] > 0
         assert "Python" in p["entity_names"]
 
+    def test_generic_token_hub_and_store_stopwords_through_think(self, db):
+        """#324: a generic token gets no hub; the store list reaches mining
+        through think(), retires what it refuses and restores what it frees."""
+        mine = {"run_pattern_mining": True, "run_consolidation": False}
+
+        def active_hubs():
+            return {
+                p["entity_names"][0]
+                for p in db.get_patterns(pattern_type="entity_hub", status="active")
+            }
+
+        for entity in ("JSON", "Python"):
+            for i in range(6):
+                db.relate(entity, f"{entity}_dst_{i}", rel_type="has_part")
+
+        db.think(mine)
+        assert active_hubs() == {"Python"}, "JSON is in the built-in list"
+
+        db.set_pattern_entity_stopwords(add=["python"], keep=["Json"])
+        stop = db.pattern_entity_stopwords()
+        assert stop["add"] == ["python"]
+        assert stop["keep"] == ["json"]
+        assert "json" not in stop["effective"] and "api" in stop["effective"]
+
+        db.think(mine)
+        assert active_hubs() == {"JSON"}
+        retired = [
+            p
+            for p in db.get_patterns(pattern_type="entity_hub", status="stale")
+            if p["entity_names"] == ["Python"]
+        ]
+        assert len(retired) == 1
+        assert retired[0]["context"]["retired_reason"] == "stopword"
+
+        db.set_pattern_entity_stopwords()
+        db.think(mine)
+        assert active_hubs() == {"Python"}
+        assert len(db.get_patterns(pattern_type="entity_hub")) == 2, "no duplicate rows"
+
+        with pytest.raises(RuntimeError):
+            db.set_pattern_entity_stopwords(add=["json"], keep=["JSON"])
+        assert db.pattern_entity_stopwords()["add"] == []
+
     def test_patterns_filter_by_status(self, db):
         # With no patterns, filtering should return empty
         active = db.get_patterns(status="active")

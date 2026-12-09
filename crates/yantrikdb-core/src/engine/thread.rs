@@ -368,10 +368,11 @@ pub struct ThreadQuery {
     pub topic_rids: Vec<String>,
 }
 
-/// Progress of one [`crate::YantrikDB::maintain_source_turn_backfill`]
-/// call: how many candidate rows this batch examined, how many remain
-/// beyond the persisted cursor, and whether the store is now complete
-/// (the completeness marker was set).
+/// Progress of one maintenance-backfill call
+/// ([`crate::YantrikDB::maintain_source_turn_backfill`], or the #319
+/// [`crate::YantrikDB::maintain_confidence_basis_backfill`]): how many
+/// candidate rows this batch examined, how many remain beyond the
+/// persisted cursor, and whether the pass is now complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct MaintenanceProgress {
     /// Candidate rows examined (decrypted and, where a valid turn was
@@ -403,6 +404,13 @@ pub struct ThreadRecall {
 /// cursor stale and the scan restarts from rowid 0; cleared on
 /// completion.
 pub(crate) const SOURCE_TURN_CURSOR_KEY: &str = "source_turn_repair_cursor";
+
+/// Meta key of the resumable cursor for
+/// [`crate::YantrikDB::maintain_confidence_basis_backfill`]: the last
+/// examined rowid as a plain decimal string. Cleared when a pass drains,
+/// so a later run rescans from rowid 0 (rows stamped since are skipped
+/// by the `confidence_basis IS NULL` guard, keeping re-runs idempotent).
+pub(crate) const CONFIDENCE_BASIS_CURSOR_KEY: &str = "confidence_basis_backfill_cursor";
 
 /// One batch of the v50 source_turn RECOMPUTE pass — the single
 /// implementation behind open()'s `source_turn_backfill` stage
@@ -951,7 +959,11 @@ impl crate::YantrikDB {
         // page, and the route provenance ALL read inside ONE deferred read
         // transaction: no writer can skew total vs rows vs routes.
         let conn = self.read_conn();
-        let tx = conn.unchecked_transaction()?;
+        // Deferred by name: with YANTRIKDB_READ_POOL=0, read_conn() is the
+        // write connection, whose default is IMMEDIATE (#298). A read-only
+        // snapshot must not take the write lock or wait behind a writer.
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
 
         // Topic rids must resolve to a VISIBLE, VERIFIED TOPIC SYNTHESIS
         // row in THIS namespace — not merely a visible memory (reviewer
@@ -1293,6 +1305,137 @@ impl crate::YantrikDB {
         // The serialized writer lock: stamping is a write.
         let conn = self.conn();
         source_turn_repair_batch(&conn, |stored| self.decrypt_text(stored), batch_i64)
+    }
+
+    /// **Issue #319 — the one-time `confidence_basis` backfill.** The v37
+    /// column was never populated by the write paths (fixed on the write
+    /// side in the same change); this maintenance routine stamps it for
+    /// rows written before the fix, from the validated value each row's
+    /// metadata already declares. It is a data fix only: no DDL, no
+    /// schema-version bump, and it is NOT wired into open() — an operator
+    /// invokes it explicitly, in batches, until `complete` is true.
+    ///
+    /// Semantics, deliberately narrower than the source_turn recompute:
+    /// only rows with `confidence_basis IS NULL` are candidates, and a
+    /// candidate is stamped only when its (decrypted) metadata declares a
+    /// basis that parses against the closed vocabulary — the stamped
+    /// value is the canonical form from the shared extractor, the same
+    /// value the write paths now bind. A row whose metadata declares no
+    /// basis, or an unparseable one, keeps NULL (NULL = unspecified; the
+    /// backfill never invents or launders a basis). Stamped rows leave
+    /// the candidate set, so re-runs are idempotent. The scan is
+    /// resumable via a persisted rowid cursor (cleared on completion, so
+    /// a later run rescans and picks up any legacy rows that appeared
+    /// since); rows stamped by ordinary writes between calls are skipped
+    /// by the NULL guard.
+    pub fn maintain_confidence_basis_backfill(&self, batch: usize) -> Result<MaintenanceProgress> {
+        use crate::base::error::YantrikDbError;
+        /// Same cap as the source_turn maintenance pass: one transaction
+        /// materializes (and on encrypted stores decrypts) at most this
+        /// many rows, keeping the pass resumable and the writer lock's
+        /// hold time bounded.
+        const MAX_MAINTENANCE_BATCH: usize = 10_000;
+        if batch == 0 {
+            return Err(YantrikDbError::InvalidInput(
+                "maintain_confidence_basis_backfill: batch must be >= 1 (a zero batch \
+                 can never make progress)"
+                    .to_string(),
+            ));
+        }
+        if batch > MAX_MAINTENANCE_BATCH {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "maintain_confidence_basis_backfill: batch {batch} exceeds the cap of \
+                 {MAX_MAINTENANCE_BATCH}"
+            )));
+        }
+        let batch_i64 = i64::try_from(batch).map_err(|_| {
+            YantrikDbError::InvalidInput(format!(
+                "maintain_confidence_basis_backfill: batch {batch} does not fit in i64"
+            ))
+        })?;
+        // The serialized writer lock: stamping is a write.
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let cursor: i64 = match meta_get(&tx, CONFIDENCE_BASIS_CURSOR_KEY)? {
+            Some(stored) => stored.parse::<i64>().unwrap_or(0),
+            None => 0,
+        };
+        let candidates: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, metadata FROM memories \
+                 WHERE rowid > ?1 AND confidence_basis IS NULL \
+                 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![cursor, batch_i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut processed = 0usize;
+        let mut last = cursor;
+        for (rowid, stored_meta) in &candidates {
+            let basis: Option<String> = match stored_meta.as_deref() {
+                None | Some("") => None,
+                Some(stored) => {
+                    // Same decrypt discipline as the source_turn pass:
+                    // decrypt, falling back to the stored bytes when they
+                    // are already plaintext JSON (replication applies
+                    // store payload-plaintext metadata on encrypted
+                    // followers). A row that neither decrypts nor parses
+                    // declares no readable basis and keeps NULL.
+                    let plain = match self.decrypt_text(stored) {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            if serde_json::from_str::<serde_json::Value>(stored).is_ok() {
+                                Some(stored.to_string())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    plain
+                        .as_deref()
+                        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                        .as_ref()
+                        .and_then(crate::provenance::confidence_basis_column_value)
+                }
+            };
+            if let Some(basis) = basis {
+                // The IS NULL guard is the idempotency contract: a row
+                // stamped by a concurrent write since the SELECT is never
+                // overwritten.
+                tx.execute(
+                    "UPDATE memories SET confidence_basis = ?1 \
+                     WHERE rowid = ?2 AND confidence_basis IS NULL",
+                    rusqlite::params![basis, rowid],
+                )?;
+            }
+            processed += 1;
+            last = *rowid;
+        }
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM memories \
+             WHERE rowid > ?1 AND confidence_basis IS NULL",
+            rusqlite::params![last],
+            |r| r.get(0),
+        )?;
+        let complete = remaining == 0;
+        if complete {
+            meta_put(&tx, CONFIDENCE_BASIS_CURSOR_KEY, &None)?;
+        } else if processed > 0 {
+            meta_put(&tx, CONFIDENCE_BASIS_CURSOR_KEY, &Some(last.to_string()))?;
+        }
+        tx.commit()?;
+        let remaining = usize::try_from(remaining).map_err(|_| {
+            YantrikDbError::InvalidInput(format!(
+                "confidence_basis backfill: remaining count {remaining} does not fit in usize"
+            ))
+        })?;
+        Ok(MaintenanceProgress {
+            processed,
+            remaining,
+            complete,
+        })
     }
 }
 

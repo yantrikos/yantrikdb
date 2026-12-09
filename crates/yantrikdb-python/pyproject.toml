@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "yantrikdb"
-version = "0.23.4"
+version = "0.27.0"
 description = "A Cognitive Memory Engine for Persistent AI Systems"
 readme = "../../README.md"
 license = "Apache-2.0"
@@ -60,6 +60,7 @@ yantrikdb-sync = "yantrikdb.sync.transport:main"
 Homepage = "https://github.com/yantrikos/yantrikdb"
 Repository = "https://github.com/yantrikos/yantrikdb"
 Issues = "https://github.com/yantrikos/yantrikdb/issues"
+Changelog = "https://github.com/yantrikos/yantrikdb/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

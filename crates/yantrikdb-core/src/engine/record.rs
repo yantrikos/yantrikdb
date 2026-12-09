@@ -189,6 +189,7 @@ impl YantrikDB {
             created_at,
             true,
             None,
+            crate::payload_digest::PayloadVariant::Record,
         )
     }
 
@@ -213,6 +214,7 @@ impl YantrikDB {
         idempotency_key: Option<&str>,
         created_at: Option<f64>,
         synthesis: Option<&SynthesisAdmission>,
+        digest_variant: crate::payload_digest::PayloadVariant,
     ) -> Result<String> {
         self.record_with_idempotency_routed(
             text,
@@ -231,6 +233,7 @@ impl YantrikDB {
             created_at,
             false,
             synthesis,
+            digest_variant,
         )
     }
 
@@ -253,6 +256,10 @@ impl YantrikDB {
         created_at: Option<f64>,
         allow_queued_route: bool,
         synthesis: Option<&SynthesisAdmission>,
+        // #330: which payload shape decides idempotency. `Consolidation`
+        // leaves the engine-derived importance, valence and half_life out —
+        // see `PayloadVariant`.
+        digest_variant: crate::payload_digest::PayloadVariant,
     ) -> Result<String> {
         // v0.9.3 contract gate: validate before anything else. (Historically
         // "before any side effect" because importance calibration used to
@@ -340,7 +347,7 @@ impl YantrikDB {
                     });
                 }
                 let view = crate::payload_digest::PayloadView {
-                    variant: crate::payload_digest::PayloadVariant::Record,
+                    variant: digest_variant,
                     namespace,
                     text,
                     memory_type,
@@ -512,6 +519,12 @@ impl YantrikDB {
         // into `meta_str` (pre-encryption) — the shared extractor is the
         // single source (engine::thread::extract_source_turn).
         let source_turn = crate::engine::thread::extract_source_turn(metadata);
+        // #319: the v37 confidence_basis column, stamped from the SAME
+        // plaintext value serialized into `meta_str` (pre-encryption) via
+        // the shared extractor — the write gate's own parse site, so the
+        // column holds exactly the validated declared basis (canonical
+        // form), or NULL when the record declares none.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
         // Chunked embeddings: encrypt the window vectors up front (CPU
         // work outside the conn lock), mint their index keys once.
         let stored_chunks: Vec<(usize, String, Vec<u8>)> = chunks
@@ -771,9 +784,10 @@ impl YantrikDB {
                   certainty, domain, source, emotional_state, embedding_generation, \
                   idempotency_key, origin_actor, synthesis_axis, synthesis_granularity, \
                   synthesis_logical_key, synthesis_evidence_version, synthesis_generation_hlc, \
-                  synthesis_state, event_time_min, event_time_max, source_turn) \
+                  synthesis_state, event_time_min, event_time_max, source_turn, \
+                  confidence_basis) \
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
                 params![
                     rid,
                     memory_type,
@@ -810,6 +824,8 @@ impl YantrikDB {
                     event_time_max,
                     // v50: source turn, same plaintext value.
                     source_turn,
+                    // #319: confidence_basis, same plaintext value.
+                    confidence_basis,
                 ],
             )?;
             crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -1548,7 +1564,7 @@ impl YantrikDB {
 
             // #91: RAII, not manual unwinding. EVERY fallible statement below
             // — serde, the encrypt wrappers, each INSERT, the stats advances —
-            // may `?`-return and the guard's Drop runs `ROLLBACK TO; RELEASE`.
+            // may `?`-return and the guard's Drop rolls the batch back.
             // The old error arm rolled back WITHOUT releasing (and the paths
             // before the INSERT returned without even the rollback), leaving
             // the savepoint open on the engine's single shared connection so
@@ -1642,6 +1658,10 @@ impl YantrikDB {
                     crate::base::datetext::event_time_bounds(&merged_metas[idx]);
                 // v50: source_turn from the same plaintext value.
                 let source_turn = crate::engine::thread::extract_source_turn(&merged_metas[idx]);
+                // #319: confidence_basis from the same plaintext value, via
+                // the shared extractor (the write gate's parse site).
+                let confidence_basis =
+                    crate::provenance::confidence_basis_column_value(&merged_metas[idx]);
 
                 // **Issue #41 brainstorm-4 §6.** v28 embedding_generation
                 // stamped from the batch's snapshot.
@@ -1654,9 +1674,9 @@ impl YantrikDB {
                       half_life, last_access, valence, metadata, namespace, \
                       certainty, domain, source, emotional_state, embedding_generation, \
                       idempotency_key, origin_actor, event_time_min, event_time_max, \
-                      source_turn) \
+                      source_turn, confidence_basis) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                             ?18, ?19, ?20, ?21, ?22)",
+                             ?18, ?19, ?20, ?21, ?22, ?23)",
                     params![rid, input.memory_type, stored_text, stored_emb, ts, ts,
                             calibrated, input.half_life, ts, input.valence, stored_meta,
                             namespaces[idx], input.certainty, input.domain, input.source,
@@ -1670,7 +1690,9 @@ impl YantrikDB {
                             // v48 (#149) event time.
                             event_time_min, event_time_max,
                             // v50 source turn.
-                            source_turn],
+                            source_turn,
+                            // #319 confidence_basis.
+                            confidence_basis],
                 )?;
                 crate::engine::thread::marker_restore(&conn, &marker_prior)?;
 
@@ -2002,6 +2024,12 @@ impl YantrikDB {
                     span_end,
                     1.0,
                     crate::engine::claims_lane::GROUNDING_EXTRACTOR_BOUND,
+                    // This path writes `None`/`None` for the
+                    // validity window under the SAME extractor (`heuristic_v1`)
+                    // that `stats.rs` uses WITH a window. Under `Overwrite` the
+                    // UPSERT would null a real window on contact. Refuse makes
+                    // that visible in the log instead of silent in the row.
+                    crate::engine::graph_ops::QualifierCollision::Refuse,
                 ) {
                     tracing::warn!(
                         rid = %rid,
@@ -2176,6 +2204,13 @@ impl YantrikDB {
         let (event_time_min, event_time_max) = crate::base::datetext::event_time_bounds(metadata);
         // v50: source_turn from the same plaintext value (shared extractor).
         let source_turn = crate::engine::thread::extract_source_turn(metadata);
+        // #319: confidence_basis from the same plaintext value, via the
+        // shared extractor. This path persists a record whose metadata the
+        // caller supplies whole (origin write or deterministic replay of
+        // an existing record), so the stamped basis is the source record's
+        // declared basis carried forward — canonicalized by the same parse
+        // the write gate uses, never re-derived any other way.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
 
         // Encryption is engine-side and deterministic given the same DEK +
         // same plaintext bytes (AES-GCM is non-deterministic across IVs but
@@ -2245,9 +2280,9 @@ impl YantrikDB {
               half_life, last_access, valence, metadata, namespace, \
               certainty, domain, source, emotional_state, \
               created_at_unix_micros, embedding_model, embedding_generation, \
-              event_time_min, event_time_max, source_turn) \
+              event_time_min, event_time_max, source_turn, confidence_basis) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20)",
+                     ?18, ?19, ?20, ?21)",
             params![
                 rid, memory_type, stored_text, stored_emb,
                 ts_secs,
@@ -2259,10 +2294,36 @@ impl YantrikDB {
                 event_time_min, event_time_max,
                 // v50 source turn.
                 source_turn,
+                // #319 confidence_basis.
+                confidence_basis,
             ],
         )?;
         crate::engine::thread::marker_restore(&conn, &marker_prior)?;
         let was_new_row = inserted_row == 1;
+        if !was_new_row {
+            // An existing row with no vector (a replicated row: the follower
+            // insert omits it, see refresh_embeddings) gets the one being
+            // indexed, so a row in the index always has its vector in SQL;
+            // archive() relies on that to decide whether to tombstone. A
+            // cold row gets it compressed, the cold-tier format. Not gated
+            // on `inserted`: a replay carries the same vector, so it may
+            // heal a row an earlier delivery left bare.
+            let stored_cold =
+                self.encrypt_embedding(&crate::compression::compress_embedding(embedding))?;
+            conn.execute(
+                "UPDATE memories SET embedding = CASE storage_tier \
+                     WHEN 'cold' THEN ?2 ELSE ?1 END, \
+                 embedding_model = ?3, embedding_generation = ?4 \
+                 WHERE rid = ?5 AND embedding IS NULL",
+                params![
+                    stored_emb,
+                    stored_cold,
+                    embedding_model,
+                    embedding_generation,
+                    rid
+                ],
+            )?;
+        }
         debug_assert!(
             inserted || !was_new_row,
             "row {rid} is NEW but its (rid, seq {seq}) vector entry pre-exists — \

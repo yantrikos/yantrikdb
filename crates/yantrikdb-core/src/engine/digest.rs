@@ -426,11 +426,25 @@ impl YantrikDB {
 
         // New records after T (active only; tombstoned/consolidated rows
         // are lifecycle, not content the resuming session must learn).
+        //
+        // Chain status and disputed-ness are looked up per reported rid rather
+        // than derived from the transition scan below. The successor of a
+        // record created after `since` does NOT necessarily have an edge after
+        // `since`: `record_with_idempotency` takes a caller-supplied
+        // `created_at`, so a future-dated record can be superseded by an edge
+        // that is already older than `since` when it is read.
         let (rec_sql, transitions_sql) = match namespace {
             Some(_) => (
-                "SELECT rid, text, importance, created_at, namespace FROM memories \
-                 WHERE created_at > ?1 AND consolidation_status = 'active' \
-                 AND namespace = ?2 ORDER BY created_at ASC",
+                "SELECT m.rid, m.text, m.importance, m.created_at, m.namespace, \
+                        EXISTS(SELECT 1 FROM conflicts c WHERE c.status = 'open' \
+                               AND (c.memory_a = m.rid OR c.memory_b = m.rid)), \
+                        (SELECT l.source_rid FROM record_links l \
+                          WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
+                            AND l.status = 'active' AND l.selection_state = 'selected' \
+                          ORDER BY l.created_at DESC LIMIT 1) \
+                   FROM memories m \
+                  WHERE m.created_at > ?1 AND m.consolidation_status = 'active' \
+                    AND m.namespace = ?2 ORDER BY m.created_at ASC",
                 "SELECT l.target_rid, l.source_rid, l.created_at \
                  FROM record_links l JOIN memories m ON m.rid = l.target_rid \
                  WHERE l.link_type = 'supersedes' AND l.status = 'active' \
@@ -438,9 +452,16 @@ impl YantrikDB {
                  AND m.namespace = ?2 ORDER BY l.created_at ASC",
             ),
             None => (
-                "SELECT rid, text, importance, created_at, namespace FROM memories \
-                 WHERE created_at > ?1 AND consolidation_status = 'active' \
-                 ORDER BY created_at ASC",
+                "SELECT m.rid, m.text, m.importance, m.created_at, m.namespace, \
+                        EXISTS(SELECT 1 FROM conflicts c WHERE c.status = 'open' \
+                               AND (c.memory_a = m.rid OR c.memory_b = m.rid)), \
+                        (SELECT l.source_rid FROM record_links l \
+                          WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
+                            AND l.status = 'active' AND l.selection_state = 'selected' \
+                          ORDER BY l.created_at DESC LIMIT 1) \
+                   FROM memories m \
+                  WHERE m.created_at > ?1 AND m.consolidation_status = 'active' \
+                  ORDER BY m.created_at ASC",
                 "SELECT l.target_rid, l.source_rid, l.created_at \
                  FROM record_links l \
                  WHERE l.link_type = 'supersedes' AND l.status = 'active' \
@@ -457,6 +478,8 @@ impl YantrikDB {
                 r.get::<_, f64>(2)?,
                 r.get::<_, f64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         };
         let rec_rows = match namespace {
@@ -488,17 +511,26 @@ impl YantrikDB {
         drop(tr_stmt);
         drop(conn);
 
-        for (rid, enc_text, importance, created_at, ns) in rec_rows {
+        for (rid, enc_text, importance, created_at, ns, disputed, superseded_by) in rec_rows {
             let text = self.decrypt_text(&enc_text).unwrap_or(enc_text);
+            // `DigestEntry::current_status` is documented as chain-derived:
+            // reporting the lifecycle column here would label a superseded
+            // record Active, contradicting the `status_transitions` of the
+            // very same answer.
+            let current_status = if superseded_by.is_some() {
+                crate::types::RecordStatus::Superseded
+            } else {
+                crate::types::RecordStatus::Active
+            };
             changes.new_records.push(DigestEntry {
                 snippet: snip(&text, snippet_chars),
                 rid,
                 importance,
                 created_at,
                 namespace: ns,
-                current_status: Default::default(),
-                superseded_by: None,
-                disputed: false,
+                current_status,
+                superseded_by,
+                disputed,
             });
         }
         for (target, source, at) in tr_rows {
@@ -530,30 +562,148 @@ impl YantrikDB {
         namespace: &str,
         domain: &str,
     ) -> Result<Vec<String>> {
-        // Smaller target than the mega-blob split — auto-capture wants
-        // granular candidate facts (one thought each) for review.
-        let facts = super::split::segment_into_atomic_facts(summary, 120, 60);
-        let meta = serde_json::json!({
-            "provisional": true,
-            "kind": "session_auto_capture",
-        });
-        let mut rids = Vec::with_capacity(facts.len());
-        for fact in facts {
+        let meta = draft_metadata();
+        let mut rids = Vec::new();
+        for fact in Self::draft_facts_from_summary(summary) {
             let rid = self.record_text(
                 &fact,
-                "semantic",
-                0.5,
+                DRAFT_MEMORY_TYPE,
+                DRAFT_IMPORTANCE,
                 0.0,
-                604_800.0,
+                DRAFT_HALF_LIFE,
                 &meta,
                 namespace,
-                0.7,
+                DRAFT_CERTAINTY,
                 domain,
-                "session_auto_capture",
+                DRAFT_SOURCE,
                 None,
             )?;
             rids.push(rid);
         }
         Ok(rids)
     }
+
+    /// [`draft_memories_from_summary`] with each fact embedded by `embed`
+    /// instead of the engine's own embedder: for an embedder the engine
+    /// cannot hold (the Python binding's caller-attached one). Each fact
+    /// goes through the engine's `record_text` route with `embed` in place
+    /// of the runtime embedder, so a fact longer than the known window gets
+    /// its chunk vectors (embedded by `embed`) as it is written, and a
+    /// truncated one is counted, exactly as on the engine path. The engine
+    /// stamps no identity for these vectors.
+    ///
+    /// The route is the sync-only one: during a re-embed cutover it refuses
+    /// (`ConsolidationDeferredDuringReembed`) rather than queue a write that
+    /// the engine would later re-encode with an embedder that is not
+    /// `embed`.
+    ///
+    /// [`draft_memories_from_summary`]: Self::draft_memories_from_summary
+    pub fn draft_memories_from_summary_embedded_by<F>(
+        &self,
+        summary: &str,
+        namespace: &str,
+        domain: &str,
+        embed: F,
+    ) -> Result<Vec<String>>
+    where
+        F: Fn(&str) -> Result<Vec<f32>> + Sync,
+    {
+        let meta = draft_metadata();
+        let mut rids = Vec::new();
+        for fact in Self::draft_facts_from_summary(summary) {
+            rids.push(self.record_text_embedded_by_sync_only(
+                &fact,
+                DRAFT_MEMORY_TYPE,
+                DRAFT_IMPORTANCE,
+                0.0,
+                DRAFT_HALF_LIFE,
+                &meta,
+                namespace,
+                DRAFT_CERTAINTY,
+                domain,
+                DRAFT_SOURCE,
+                None,
+                None,
+                None,
+                None,
+                crate::payload_digest::PayloadVariant::RecordText,
+                &embed,
+            )?);
+        }
+        Ok(rids)
+    }
+
+    /// The candidate facts [`draft_memories_from_summary`] records, one
+    /// thought each, in summary order.
+    ///
+    /// [`draft_memories_from_summary`]: Self::draft_memories_from_summary
+    pub fn draft_facts_from_summary(summary: &str) -> Vec<String> {
+        // Smaller target than the mega-blob split — auto-capture wants
+        // granular candidate facts (one thought each) for review.
+        super::split::segment_into_atomic_facts(summary, 120, 60)
+    }
+
+    /// Record facts from [`draft_facts_from_summary`] with vectors the
+    /// caller embedded, with the same fields [`draft_memories_from_summary`]
+    /// writes (type, importance, half-life, certainty, source and
+    /// provisional metadata). For an embedder the engine cannot reach: the
+    /// Python binding's caller-attached one. Returns the new rids in order.
+    ///
+    /// One difference: a fact longer than the embedder's known window gets
+    /// no chunk vectors here, because the engine cannot embed windows with
+    /// an embedder it cannot reach, and no write path takes caller-made
+    /// chunk vectors yet (as with `record()` and a caller vector, #274).
+    /// The engine path chunks such a fact as it writes it. A drafted fact
+    /// runs long in two ways: the splitter never cuts a sentence, so one
+    /// sentence past the 120-character target stays whole, and past 60
+    /// facts it merges the overflow into the 60th.
+    /// `rechunk_long_records_with` backfills the chunks afterwards.
+    ///
+    /// [`draft_facts_from_summary`]: Self::draft_facts_from_summary
+    /// [`draft_memories_from_summary`]: Self::draft_memories_from_summary
+    pub fn record_drafted_facts(
+        &self,
+        drafts: &[(String, Vec<f32>)],
+        namespace: &str,
+        domain: &str,
+    ) -> Result<Vec<String>> {
+        let meta = draft_metadata();
+        let mut rids = Vec::with_capacity(drafts.len());
+        for (fact, embedding) in drafts {
+            // The engine path counts a fact its embedder truncated (in
+            // record_text); a caller-made vector goes through record(),
+            // which cannot know, so count it here against the known window.
+            self.note_possible_truncation(fact.len());
+            let rid = self.record(
+                fact,
+                DRAFT_MEMORY_TYPE,
+                DRAFT_IMPORTANCE,
+                0.0,
+                DRAFT_HALF_LIFE,
+                &meta,
+                embedding,
+                namespace,
+                DRAFT_CERTAINTY,
+                domain,
+                DRAFT_SOURCE,
+                None,
+            )?;
+            rids.push(rid);
+        }
+        Ok(rids)
+    }
+}
+
+// What a drafted session memory is: one definition for both write paths.
+const DRAFT_MEMORY_TYPE: &str = "semantic";
+const DRAFT_IMPORTANCE: f64 = 0.5;
+const DRAFT_HALF_LIFE: f64 = 604_800.0;
+const DRAFT_CERTAINTY: f64 = 0.7;
+const DRAFT_SOURCE: &str = "session_auto_capture";
+
+fn draft_metadata() -> serde_json::Value {
+    serde_json::json!({
+        "provisional": true,
+        "kind": "session_auto_capture",
+    })
 }
