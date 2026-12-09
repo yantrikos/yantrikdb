@@ -1132,6 +1132,10 @@ impl YantrikDB {
             crate::base::datetext::event_time_bounds(&new_metadata_val);
         // v50: re-stamp source_turn from the same merged plaintext metadata.
         let source_turn = crate::engine::thread::extract_source_turn(&new_metadata_val);
+        // #319: re-stamp confidence_basis from the SAME merged plaintext
+        // metadata — a correction that rewrites metadata must never leave
+        // the column describing the old JSON.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(&new_metadata_val);
 
         let next_revision_num: i64 = tx
             .query_row(
@@ -1172,7 +1176,7 @@ impl YantrikDB {
             "UPDATE memories \
              SET text = ?1, metadata = ?2, importance = ?3, valence = ?4, \
                  last_access = ?5, event_time_min = ?7, event_time_max = ?8, \
-                 source_turn = ?9 \
+                 source_turn = ?9, confidence_basis = ?10 \
              WHERE rid = ?6",
             params![
                 stored_new_text,
@@ -1186,6 +1190,8 @@ impl YantrikDB {
                 event_time_max,
                 // v50 source turn, same value.
                 source_turn,
+                // #319 confidence_basis, same value.
+                confidence_basis,
             ],
         )?;
         crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -1907,6 +1913,12 @@ impl YantrikDB {
                         crate::base::datetext::event_time_bounds(&new_metadata_val);
                     // v50: re-stamp source_turn from the same merged value.
                     let source_turn = crate::engine::thread::extract_source_turn(&new_metadata_val);
+                    // #319: re-stamp confidence_basis from the SAME merged
+                    // plaintext metadata — a correction that rewrites
+                    // metadata must never leave the column describing the
+                    // old JSON.
+                    let confidence_basis =
+                        crate::provenance::confidence_basis_column_value(&new_metadata_val);
 
                     let n: i64 = tx
                         .query_row(
@@ -1954,7 +1966,7 @@ impl YantrikDB {
                          embedding_new = NULL, embedding_new_model = NULL, \
                          updated_at = ?8, last_access = ?8, \
                          event_time_min = ?10, event_time_max = ?11, \
-                         source_turn = ?12 \
+                         source_turn = ?12, confidence_basis = ?13 \
                      WHERE rid = ?9",
                         params![
                             stored_new_text,
@@ -1972,6 +1984,8 @@ impl YantrikDB {
                             event_time_max,
                             // v50 source turn, same value.
                             source_turn,
+                            // #319 confidence_basis, same value.
+                            confidence_basis,
                         ],
                     )?;
                     crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -2374,6 +2388,13 @@ impl YantrikDB {
                     Some(canonical) => canonical,
                     None => crate::engine::thread::extract_source_turn(&new_meta_val),
                 };
+            // #319: re-stamp confidence_basis from the SAME merged plaintext
+            // metadata (both UPDATE branches below) — a replicated
+            // correction that rewrites metadata must never leave the
+            // follower's column describing the old JSON. Derived locally
+            // from the merged metadata, as event time is; no canonical
+            // scalar rides the payload for basis.
+            let confidence_basis = crate::provenance::confidence_basis_column_value(&new_meta_val);
 
             // Store the follower-local encrypted bytes (exact or re-embedded).
             let stored_emb: Option<Vec<u8>> = match &new_vec {
@@ -2485,7 +2506,7 @@ impl YantrikDB {
                              embedding = ?5, embedding_model = ?6, embedding_generation = ?7, \
                              embedding_new = NULL, embedding_new_model = NULL, last_access = ?8, \
                              event_time_min = ?10, event_time_max = ?11, \
-                             source_turn = ?12 \
+                             source_turn = ?12, confidence_basis = ?13 \
                          WHERE rid = ?9",
                         params![
                             stored_new_text,
@@ -2503,6 +2524,8 @@ impl YantrikDB {
                             event_time_max,
                             // v50 source turn, same value.
                             source_turn,
+                            // #319 confidence_basis, same value.
+                            confidence_basis,
                         ],
                     )?;
                 } else {
@@ -2510,7 +2533,7 @@ impl YantrikDB {
                         "UPDATE memories \
                          SET text = ?1, metadata = ?2, importance = ?3, valence = ?4, \
                              last_access = ?5, event_time_min = ?7, event_time_max = ?8, \
-                             source_turn = ?9 \
+                             source_turn = ?9, confidence_basis = ?10 \
                          WHERE rid = ?6",
                         params![
                             stored_new_text,
@@ -2525,6 +2548,8 @@ impl YantrikDB {
                             event_time_max,
                             // v50 source turn, same value.
                             source_turn,
+                            // #319 confidence_basis, same value.
+                            confidence_basis,
                         ],
                     )?;
                 }

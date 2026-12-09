@@ -519,6 +519,12 @@ impl YantrikDB {
         // into `meta_str` (pre-encryption) — the shared extractor is the
         // single source (engine::thread::extract_source_turn).
         let source_turn = crate::engine::thread::extract_source_turn(metadata);
+        // #319: the v37 confidence_basis column, stamped from the SAME
+        // plaintext value serialized into `meta_str` (pre-encryption) via
+        // the shared extractor — the write gate's own parse site, so the
+        // column holds exactly the validated declared basis (canonical
+        // form), or NULL when the record declares none.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
         // Chunked embeddings: encrypt the window vectors up front (CPU
         // work outside the conn lock), mint their index keys once.
         let stored_chunks: Vec<(usize, String, Vec<u8>)> = chunks
@@ -778,9 +784,10 @@ impl YantrikDB {
                   certainty, domain, source, emotional_state, embedding_generation, \
                   idempotency_key, origin_actor, synthesis_axis, synthesis_granularity, \
                   synthesis_logical_key, synthesis_evidence_version, synthesis_generation_hlc, \
-                  synthesis_state, event_time_min, event_time_max, source_turn) \
+                  synthesis_state, event_time_min, event_time_max, source_turn, \
+                  confidence_basis) \
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
                 params![
                     rid,
                     memory_type,
@@ -817,6 +824,8 @@ impl YantrikDB {
                     event_time_max,
                     // v50: source turn, same plaintext value.
                     source_turn,
+                    // #319: confidence_basis, same plaintext value.
+                    confidence_basis,
                 ],
             )?;
             crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -1649,6 +1658,10 @@ impl YantrikDB {
                     crate::base::datetext::event_time_bounds(&merged_metas[idx]);
                 // v50: source_turn from the same plaintext value.
                 let source_turn = crate::engine::thread::extract_source_turn(&merged_metas[idx]);
+                // #319: confidence_basis from the same plaintext value, via
+                // the shared extractor (the write gate's parse site).
+                let confidence_basis =
+                    crate::provenance::confidence_basis_column_value(&merged_metas[idx]);
 
                 // **Issue #41 brainstorm-4 §6.** v28 embedding_generation
                 // stamped from the batch's snapshot.
@@ -1661,9 +1674,9 @@ impl YantrikDB {
                       half_life, last_access, valence, metadata, namespace, \
                       certainty, domain, source, emotional_state, embedding_generation, \
                       idempotency_key, origin_actor, event_time_min, event_time_max, \
-                      source_turn) \
+                      source_turn, confidence_basis) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                             ?18, ?19, ?20, ?21, ?22)",
+                             ?18, ?19, ?20, ?21, ?22, ?23)",
                     params![rid, input.memory_type, stored_text, stored_emb, ts, ts,
                             calibrated, input.half_life, ts, input.valence, stored_meta,
                             namespaces[idx], input.certainty, input.domain, input.source,
@@ -1677,7 +1690,9 @@ impl YantrikDB {
                             // v48 (#149) event time.
                             event_time_min, event_time_max,
                             // v50 source turn.
-                            source_turn],
+                            source_turn,
+                            // #319 confidence_basis.
+                            confidence_basis],
                 )?;
                 crate::engine::thread::marker_restore(&conn, &marker_prior)?;
 
@@ -2189,6 +2204,13 @@ impl YantrikDB {
         let (event_time_min, event_time_max) = crate::base::datetext::event_time_bounds(metadata);
         // v50: source_turn from the same plaintext value (shared extractor).
         let source_turn = crate::engine::thread::extract_source_turn(metadata);
+        // #319: confidence_basis from the same plaintext value, via the
+        // shared extractor. This path persists a record whose metadata the
+        // caller supplies whole (origin write or deterministic replay of
+        // an existing record), so the stamped basis is the source record's
+        // declared basis carried forward — canonicalized by the same parse
+        // the write gate uses, never re-derived any other way.
+        let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
 
         // Encryption is engine-side and deterministic given the same DEK +
         // same plaintext bytes (AES-GCM is non-deterministic across IVs but
@@ -2258,9 +2280,9 @@ impl YantrikDB {
               half_life, last_access, valence, metadata, namespace, \
               certainty, domain, source, emotional_state, \
               created_at_unix_micros, embedding_model, embedding_generation, \
-              event_time_min, event_time_max, source_turn) \
+              event_time_min, event_time_max, source_turn, confidence_basis) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20)",
+                     ?18, ?19, ?20, ?21)",
             params![
                 rid, memory_type, stored_text, stored_emb,
                 ts_secs,
@@ -2272,6 +2294,8 @@ impl YantrikDB {
                 event_time_min, event_time_max,
                 // v50 source turn.
                 source_turn,
+                // #319 confidence_basis.
+                confidence_basis,
             ],
         )?;
         crate::engine::thread::marker_restore(&conn, &marker_prior)?;
