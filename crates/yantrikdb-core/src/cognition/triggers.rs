@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::params;
 
 use crate::engine::YantrikDB;
-use crate::error::Result;
+use crate::error::{Result, YantrikDbError};
 use crate::scoring;
 use crate::types::{PersistedTrigger, Trigger, TriggerType};
 
@@ -118,6 +118,10 @@ pub fn check_decay_triggers(
 }
 
 /// Trigger when there are enough active memories that consolidation might help.
+///
+/// **Store-wide** (#262): the counts cover every namespace, and the trigger
+/// says so in `context.scope`. A namespace-scoped figure would need one trigger
+/// per namespace, which is a different contract than the one callers read today.
 pub fn check_consolidation_triggers(
     db: &YantrikDB,
     min_active_memories: i64,
@@ -145,11 +149,15 @@ pub fn check_consolidation_triggers(
                 "total_active".to_string(),
                 serde_json::json!(stats.active_memories),
             );
+            // #262: this count is store-wide. A namespace that holds 138
+            // episodics used to read "18,722 are awaiting a scan" as its own
+            // figure; the marker makes the blend visible where the number is.
+            context.insert("scope".to_string(), serde_json::json!("store_wide"));
 
             triggers.push(Trigger {
                 trigger_type: "consolidation_ready".to_string(),
                 reason: format!(
-                    "{unconsolidated} active episodic memories are awaiting a bounded consolidation scan"
+                    "{unconsolidated} active episodic memories are awaiting a bounded consolidation scan (store-wide count)"
                 ),
                 urgency: (unconsolidated as f64 / 50.0).min(1.0),
                 source_rids: vec![],
@@ -268,26 +276,99 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
 /// bad suggestion. This is the same boundary `consolidate_cluster` enforces
 /// with a hard error when a cluster spans namespaces.
 pub fn check_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<Vec<Trigger>> {
-    let namespaces: Vec<String> = {
-        let conn = db.conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT namespace FROM memories \
-             WHERE consolidation_status = 'active' \
-             AND embedding IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-
     let mut triggers = Vec::new();
-    for namespace in namespaces {
-        triggers.extend(check_redundancy_in_namespace(
-            db,
-            &namespace,
-            sim_threshold,
-        )?);
+    for namespace in redundancy_namespaces(db)? {
+        let found =
+            check_redundancy_in_namespace(db, &namespace, sim_threshold).map_err(|source| {
+                YantrikDbError::NamespaceScanFailed {
+                    namespace: namespace.clone(),
+                    source: Box::new(source),
+                }
+            })?;
+        triggers.extend(found);
     }
     Ok(triggers)
+}
+
+/// The namespaces that hold at least one active, embedded memory.
+fn redundancy_namespaces(db: &YantrikDB) -> Result<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT namespace FROM memories \
+         WHERE consolidation_status = 'active' \
+         AND embedding IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// A namespace a scan could not finish, and why.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNamespace {
+    pub namespace: String,
+    pub reason: String,
+}
+
+/// What a redundancy scan produced.
+///
+/// `namespaces_scanned` counts the namespaces that were actually read to the
+/// end, so a lenient scan states its own coverage instead of leaving the caller
+/// to assume that an empty `skipped` means the whole store was seen.
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct RedundancyScan {
+    pub triggers: Vec<Trigger>,
+    pub skipped: Vec<SkippedNamespace>,
+    pub namespaces_scanned: usize,
+}
+
+/// Scan every namespace, failing on the first one that cannot be read.
+///
+/// Strict is the default because a partial scan and a complete one are
+/// indistinguishable from the triggers alone: a caller that persists findings
+/// or reports "no redundancy" would be asserting coverage it did not have.
+pub fn scan_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<RedundancyScan> {
+    scan_redundancy_with(db, false, |namespace| {
+        check_redundancy_in_namespace(db, namespace, sim_threshold)
+    })
+}
+
+/// Scan every namespace, reporting the ones that could not be read.
+///
+/// Explicit, never the default: the caller is asserting that a partial result
+/// is still useful, and it must look at `skipped` to keep that honest.
+pub fn scan_redundancy_lenient(db: &YantrikDB, sim_threshold: f64) -> Result<RedundancyScan> {
+    scan_redundancy_with(db, true, |namespace| {
+        check_redundancy_in_namespace(db, namespace, sim_threshold)
+    })
+}
+
+fn scan_redundancy_with(
+    db: &YantrikDB,
+    lenient: bool,
+    mut scan_one: impl FnMut(&str) -> Result<Vec<Trigger>>,
+) -> Result<RedundancyScan> {
+    let mut scan = RedundancyScan::default();
+    for namespace in redundancy_namespaces(db)? {
+        match scan_one(&namespace) {
+            Ok(found) => {
+                scan.namespaces_scanned += 1;
+                scan.triggers.extend(found);
+            }
+            Err(source) if lenient => scan.skipped.push(SkippedNamespace {
+                namespace,
+                reason: source.to_string(),
+            }),
+            Err(source) => {
+                return Err(YantrikDbError::NamespaceScanFailed {
+                    namespace,
+                    source: Box::new(source),
+                })
+            }
+        }
+    }
+    Ok(scan)
 }
 
 fn check_redundancy_in_namespace(
@@ -329,13 +410,44 @@ fn check_redundancy_in_namespace(
             .collect::<Result<Vec<_>>>()?
     }; // conn lock released here
 
+    // One query per row instead of two per pair, and as sets: the pair loop
+    // below is then pure in-memory work.
+    let entities: Vec<std::collections::HashSet<String>> = {
+        let conn = db.conn();
+        let mut stmt =
+            conn.prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (rid, _, _) in &rows {
+            let names: std::collections::HashSet<String> = stmt
+                .query_map(rusqlite::params![rid], |r| r.get::<_, String>(0))?
+                // Propagate: a swallowed read error would look like "no shared
+                // entities" and turn a potential conflict into a duplicate.
+                .collect::<std::result::Result<std::collections::HashSet<String>, _>>()?;
+            out.push(names);
+        }
+        out
+    };
+
+    let substitution_pairs = {
+        let conn = db.conn();
+        load_substitution_pairs(&*conn)?
+    };
+
+    // Tokenise each row ONCE. The pair loop used to do this per pair: two ADR
+    // documents carry ~2,500 distinct tokens each, and 435 pairs tokenised the
+    // same 30 texts 29 times over.
+    let word_sets: Vec<std::collections::HashSet<String>> =
+        rows.iter().map(|r| tokenize_words(&r.1)).collect();
+
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
+    let t_ns = std::time::Instant::now();
+    tracing::debug!(target: "yantrikdb::think", namespace, rows = rows.len(), "redundancy start");
 
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
-            let emb_a = crate::serde_helpers::deserialize_f32(&rows[i].2);
-            let emb_b = crate::serde_helpers::deserialize_f32(&rows[j].2);
+            let emb_a = crate::compression::decode_embedding_blob(&rows[i].2);
+            let emb_b = crate::compression::decode_embedding_blob(&rows[j].2);
             let sim = crate::consolidate::cosine_similarity(&emb_a, &emb_b);
 
             if sim > threshold {
@@ -358,26 +470,35 @@ fn check_redundancy_in_namespace(
                 context.insert("similarity".to_string(), serde_json::json!(sim));
                 context.insert("rid_a".to_string(), serde_json::json!(rows[i].0));
                 context.insert("rid_b".to_string(), serde_json::json!(rows[j].0));
+                // #262: this check runs once per namespace (#256). Say which
+                // one, so a consumer never has to resolve the rids to learn the
+                // scope of the claim.
+                context.insert("scope".to_string(), serde_json::json!("namespace"));
+                context.insert("namespace".to_string(), serde_json::json!(namespace));
 
-                // Check if the pair shares entities — if so, this is likely a
-                // contradiction (same topic, different facts) not a simple duplicate.
-                let (entities_a, entities_b) = {
-                    let conn = db.conn();
-                    let ea: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[i].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let eb: Vec<String> = conn
-                        .prepare("SELECT entity_name FROM memory_entities WHERE memory_rid = ?1")?
-                        .query_map(rusqlite::params![rows[j].0], |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    (ea, eb)
+                // Entity overlap decides duplicate-vs-contradiction.
+                //
+                // Resolved ONCE per row before the pair loop, into sets. The
+                // previous form queried twice per pair and compared with
+                // `Vec::contains`, which is O(n*m): on the `vela:adr` namespace
+                // (up to 4,399 entities per record, 435 pairs) that is ~17.6
+                // million string comparisons per pair. `think()` never returned
+                // on that namespace — measured, not inferred.
+                let shared: Vec<&String> = {
+                    let (small, large) = if entities[i].len() <= entities[j].len() {
+                        (&entities[i], &entities[j])
+                    } else {
+                        (&entities[j], &entities[i])
+                    };
+                    {
+                        // Stable output: a HashSet has no order, and this lands
+                        // in the trigger's reason and context.shared_entities.
+                        let mut v: Vec<&String> =
+                            small.iter().filter(|e| large.contains(*e)).collect();
+                        v.sort();
+                        v
+                    }
                 };
-
-                let shared: Vec<&String> = entities_a
-                    .iter()
-                    .filter(|e| entities_b.contains(e))
-                    .collect();
                 let is_potential_conflict = !shared.is_empty() && sim < 0.98;
 
                 if is_potential_conflict {
@@ -399,17 +520,11 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
-                } else if let Some((cat_name, token_a, token_b)) = {
-                    // CRITICAL: bind the conn guard inside this block so it
-                    // is dropped before conflict_exists() below tries to take
-                    // the same connection mutex. Without this scoping, the
-                    // if-let scrutinee's temporary MutexGuard lives through
-                    // the body and self-deadlocks the calling thread (the
-                    // engine's connection mutex is std::sync::Mutex, which
-                    // is non-reentrant).
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                } else if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -420,11 +535,12 @@ fn check_redundancy_in_namespace(
                         rows[i].0,
                         rows[j].0
                     );
-                    if !crate::conflict::conflict_exists(db, &rows[i].0, &rows[j].0).unwrap_or(true)
                     {
+                        // One statement checks and inserts, so concurrent
+                        // checks (detached since #271) record it once.
                         let conflict_type =
                             crate::distributed::conflict::category_to_conflict_type(&cat_name);
-                        let _ = crate::conflict::create_conflict(
+                        let _ = crate::conflict::create_conflict_if_absent(
                             db,
                             &conflict_type,
                             &rows[i].0,
@@ -473,18 +589,17 @@ fn check_redundancy_in_namespace(
     let cat_threshold = 0.65;
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
-            let emb_a = crate::serde_helpers::deserialize_f32(&rows[i].2);
-            let emb_b = crate::serde_helpers::deserialize_f32(&rows[j].2);
+            let emb_a = crate::compression::decode_embedding_blob(&rows[i].2);
+            let emb_b = crate::compression::decode_embedding_blob(&rows[j].2);
             let sim = crate::consolidate::cosine_similarity(&emb_a, &emb_b);
 
             if sim > cat_threshold && sim <= threshold {
-                // Same self-deadlock fix as the first pass above: bind the
-                // conn guard inside a scrutinee block so it drops before
-                // conflict_exists() reacquires the connection mutex.
-                if let Some((cat_name, token_a, token_b)) = {
-                    let conn = db.conn();
-                    check_substitution_category_pair(&*conn, &rows[i].1, &rows[j].1)
-                } {
+                // Same index as the first pass: no query per token pair.
+                if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
+                    &substitution_pairs,
+                    &word_sets[i],
+                    &word_sets[j],
+                ) {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
                         cat_name,
@@ -494,11 +609,12 @@ fn check_redundancy_in_namespace(
                         rows[i].0,
                         rows[j].0
                     );
-                    if !crate::conflict::conflict_exists(db, &rows[i].0, &rows[j].0).unwrap_or(true)
                     {
+                        // One statement checks and inserts, so concurrent
+                        // checks (detached since #271) record it once.
                         let conflict_type =
                             crate::distributed::conflict::category_to_conflict_type(&cat_name);
-                        let _ = crate::conflict::create_conflict(
+                        let _ = crate::conflict::create_conflict_if_absent(
                             db,
                             &conflict_type,
                             &rows[i].0,
@@ -523,6 +639,9 @@ fn check_redundancy_in_namespace(
                     context.insert("similarity".to_string(), serde_json::json!(sim));
                     context.insert("rid_a".to_string(), serde_json::json!(rows[i].0));
                     context.insert("rid_b".to_string(), serde_json::json!(rows[j].0));
+                    // #262: same namespace as the redundancy branch above.
+                    context.insert("scope".to_string(), serde_json::json!("namespace"));
+                    context.insert("namespace".to_string(), serde_json::json!(namespace));
                     context.insert("category".to_string(), serde_json::json!(cat_name));
                     context.insert("token_a".to_string(), serde_json::json!(token_a));
                     context.insert("token_b".to_string(), serde_json::json!(token_b));
@@ -540,10 +659,20 @@ fn check_redundancy_in_namespace(
     }
 
     triggers.truncate(5);
+    tracing::debug!(
+        target: "yantrikdb::think",
+        namespace,
+        rows = rows.len(),
+        ms = t_ns.elapsed().as_millis() as u64,
+        triggers = triggers.len(),
+        "redundancy done"
+    );
     Ok(triggers)
 }
 
 /// Trigger for high-degree entities (relationship hubs).
+///
+/// **Store-wide** (#262): edges are grouped without a namespace filter.
 pub fn check_relationship_insight(db: &YantrikDB) -> Result<Vec<Trigger>> {
     let conn = db.conn();
     let mut stmt = conn.prepare(
@@ -571,6 +700,7 @@ pub fn check_relationship_insight(db: &YantrikDB) -> Result<Vec<Trigger>> {
         let mut context = HashMap::new();
         context.insert("entity".to_string(), serde_json::json!(entity));
         context.insert("degree".to_string(), serde_json::json!(degree));
+        context.insert("scope".to_string(), serde_json::json!("store_wide"));
 
         triggers.push(Trigger {
             trigger_type: "relationship_insight".to_string(),
@@ -586,6 +716,8 @@ pub fn check_relationship_insight(db: &YantrikDB) -> Result<Vec<Trigger>> {
 }
 
 /// Trigger when emotional valence shifts significantly over time.
+///
+/// **Store-wide** (#262): the averages blend every namespace.
 pub fn check_valence_trend(db: &YantrikDB) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
@@ -628,6 +760,7 @@ pub fn check_valence_trend(db: &YantrikDB) -> Result<Vec<Trigger>> {
                 context.insert("baseline_avg".to_string(), serde_json::json!(baseline_avg));
                 context.insert("delta".to_string(), serde_json::json!(delta));
                 context.insert("direction".to_string(), serde_json::json!(direction));
+                context.insert("scope".to_string(), serde_json::json!("store_wide"));
 
                 triggers.push(Trigger {
                     trigger_type: "valence_trend".to_string(),
@@ -648,6 +781,8 @@ pub fn check_valence_trend(db: &YantrikDB) -> Result<Vec<Trigger>> {
 }
 
 /// Trigger for entities with contradictory edges (same src+rel_type, different dst).
+///
+/// **Store-wide** (#262): edges are grouped without a namespace filter.
 pub fn check_entity_anomaly(db: &YantrikDB) -> Result<Vec<Trigger>> {
     let conn = db.conn();
     let mut stmt = conn.prepare(
@@ -693,6 +828,7 @@ pub fn check_entity_anomaly(db: &YantrikDB) -> Result<Vec<Trigger>> {
             context.insert("entity".to_string(), serde_json::json!(entity));
             context.insert("rel_type".to_string(), serde_json::json!(rel_type));
             context.insert("distinct_values".to_string(), serde_json::json!(dst_count));
+            context.insert("scope".to_string(), serde_json::json!("store_wide"));
 
             triggers.push(Trigger {
                 trigger_type: "entity_anomaly".to_string(),
@@ -759,29 +895,34 @@ pub fn persist_trigger(db: &YantrikDB, trigger: &Trigger, ts: f64) -> Result<Opt
     let cooldown_key = build_cooldown_key(trigger);
     let cooldown_secs = trigger_type.default_cooldown_secs();
 
-    let active_exists: bool = db.conn().query_row(
-        "SELECT COUNT(*) > 0 FROM trigger_log \
-         WHERE cooldown_key = ?1 \
-         AND status IN ('pending', 'delivered') \
-         AND created_at > ?2",
-        params![cooldown_key, ts - cooldown_secs],
-        |row| row.get(0),
-    )?;
-
-    if active_exists {
-        return Ok(None);
-    }
-
     let trigger_id = crate::id::new_id();
-    let hlc_ts = db.tick_hlc();
-    let hlc_bytes = hlc_ts.to_bytes().to_vec();
     let actor_id = db.actor_id().to_string();
     let expires_at = ts + trigger_type.default_expiry_secs();
     let source_rids_json = serde_json::to_string(&trigger.source_rids)?;
     let context_json = serde_json::to_string(&trigger.context)?;
 
     {
+        // The cooldown check and the insert share ONE connection guard, so
+        // two concurrent persists of one trigger (think() and the trigger
+        // checks run with the GIL released, #271) cannot both pass the
+        // check. Nothing slow happens under the guard.
         let conn = db.conn();
+        let active_exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM trigger_log \
+             WHERE cooldown_key = ?1 \
+             AND status IN ('pending', 'delivered') \
+             AND created_at > ?2",
+            params![cooldown_key, ts - cooldown_secs],
+            |row| row.get(0),
+        )?;
+
+        if active_exists {
+            return Ok(None);
+        }
+        // Tick only for a trigger that is actually written: a suppressed
+        // one must not advance the HLC. Under the guard, per the documented
+        // lock order (conn -> hlc, CONCURRENCY.md Rule 1).
+        let hlc_bytes = db.tick_hlc().to_bytes().to_vec();
         conn.execute(
             "INSERT INTO trigger_log \
              (trigger_id, trigger_type, urgency, status, reason, suggested_action, \
@@ -1164,54 +1305,83 @@ fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persiste
     })
 }
 
+/// Words of a text, normalised the way the substitution tables store tokens.
+fn tokenize_words(text: &str) -> std::collections::HashSet<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// All substitution pairs that can conflict, loaded once.
+///
+/// Keyed by `(token_a, token_b)`; the value is the category name. 894 rows on
+/// the production store, so the whole set is cheaper than one query.
+fn load_substitution_pairs(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<(String, String), String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m1.token_normalized, m2.token_normalized, c.name
+         FROM substitution_members m1
+         JOIN substitution_members m2 ON m1.category_id = m2.category_id
+         JOIN substitution_categories c ON c.id = m1.category_id
+         WHERE m1.status = 'active' AND m2.status = 'active'
+           AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
+           AND c.status = 'active' AND c.conflict_mode = 'exclusive'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows.flatten() {
+        out.insert(r.0, r.1);
+    }
+    Ok(out)
+}
+
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
 fn check_substitution_category_pair(
-    conn: &rusqlite::Connection,
-    text_a: &str,
-    text_b: &str,
+    pairs: &std::collections::HashMap<(String, String), String>,
+    words_a: &std::collections::HashSet<String>,
+    words_b: &std::collections::HashSet<String>,
 ) -> Option<(String, String, String)> {
-    let words_a: std::collections::HashSet<String> = text_a
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
+    // Iterate the substitution pairs, not the token cross-product.
+    //
+    // The old form built `diff_a x diff_b` and probed each combination: two ADR
+    // documents carry ~2,500 distinct tokens each, so one pair meant ~6.25
+    // million probes — with an in-memory index, which is why it still took
+    // 15 s per namespace after the query-per-pair fix. The tables hold 894
+    // pairs in total; probing those against the two word sets is the same
+    // decision at 894 probes.
+    //
+    // The reported token pair may differ from the old form's first hit (that
+    // order came from HashSet iteration and was never deterministic); the
+    // decision — "these two texts hit substitution category X" — is unchanged.
+    // The category travels with the hit: no second lookup, no clone per
+    // candidate. Sorting keeps the reported pair deterministic.
+    let mut hits: Vec<(&String, &String, &String)> = pairs
+        .iter()
+        // Exactly the old `diff_a x diff_b` set: `ta` only in A, `tb` only in B.
+        // Probing all shared tokens would change the decision, not just its cost.
+        .filter(|((ta, tb), _)| {
+            words_a.contains(ta)
+                && !words_b.contains(ta)
+                && words_b.contains(tb)
+                && !words_a.contains(tb)
         })
-        .filter(|w| !w.is_empty())
+        .map(|((ta, tb), cat)| (ta, tb, cat))
         .collect();
-    let words_b: std::collections::HashSet<String> = text_b
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let diff_a: Vec<&String> = words_a.difference(&words_b).collect();
-    let diff_b: Vec<&String> = words_b.difference(&words_a).collect();
-
-    // Check each diff token pair against substitution_members
-    for ta in &diff_a {
-        for tb in &diff_b {
-            let result: std::result::Result<(String,), _> = conn.query_row(
-                "SELECT c.name FROM substitution_members m1
-                 JOIN substitution_members m2 ON m1.category_id = m2.category_id
-                 JOIN substitution_categories c ON c.id = m1.category_id
-                 WHERE m1.token_normalized = ?1 AND m2.token_normalized = ?2
-                   AND m1.status = 'active' AND m2.status = 'active'
-                   AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
-                   AND c.status = 'active' AND c.conflict_mode = 'exclusive'
-                 LIMIT 1",
-                params![ta.as_str(), tb.as_str()],
-                |row| Ok((row.get::<_, String>(0)?,)),
-            );
-            if let Ok((cat_name,)) = result {
-                return Some((cat_name, ta.to_string(), tb.to_string()));
-            }
-        }
+    hits.sort();
+    if let Some((ta, tb, cat_name)) = hits.into_iter().next() {
+        return Some((cat_name.clone(), ta.clone(), tb.clone()));
     }
-
     None
 }
 
@@ -1441,6 +1611,63 @@ mod tests {
         assert!(second.is_none());
     }
 
+    /// The cooldown must hold for concurrent callers too: think() and the
+    /// trigger checks run with the GIL released (#271), and the check and
+    /// the insert took the connection lock separately, so two persists of
+    /// one trigger could both pass the check.
+    #[test]
+    fn concurrent_persists_of_one_trigger_fire_it_once() {
+        for trial in 0..50 {
+            let db = YantrikDB::new(":memory:", 8).unwrap();
+            let trigger = Trigger {
+                trigger_type: "decay_review".to_string(),
+                reason: "test".to_string(),
+                urgency: 0.8,
+                source_rids: vec!["rid-1".to_string()],
+                suggested_action: "test".to_string(),
+                context: HashMap::new(),
+            };
+            let ts = now();
+            let barrier = std::sync::Barrier::new(4);
+            let fired: usize = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            persist_trigger(&db, &trigger, ts).unwrap().is_some() as usize
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            let rows: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM trigger_log", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((fired, rows), (1, 1), "trial {trial}");
+        }
+    }
+
+    /// A trigger its cooldown suppresses writes nothing, so it must not
+    /// advance the HLC either.
+    #[test]
+    fn a_suppressed_trigger_leaves_the_hlc_alone() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let trigger = Trigger {
+            trigger_type: "decay_review".to_string(),
+            reason: "test".to_string(),
+            urgency: 0.8,
+            source_rids: vec!["rid-1".to_string()],
+            suggested_action: "test".to_string(),
+            context: HashMap::new(),
+        };
+        let ts = now();
+        assert!(persist_trigger(&db, &trigger, ts).unwrap().is_some());
+        let before = db.hlc.lock().latest();
+        assert!(persist_trigger(&db, &trigger, ts).unwrap().is_none());
+        assert_eq!(db.hlc.lock().latest(), before);
+    }
+
     #[test]
     fn test_expiry_clears_old_triggers() {
         let db = YantrikDB::new(":memory:", 8).unwrap();
@@ -1543,6 +1770,82 @@ mod tests {
     /// inappropriate here because this is a pure sync core test. If the
     /// bug regresses, the entire test binary will hang and CI will catch
     /// it via the 60-second default cargo test timeout.
+    /// Concurrent redundancy checks record each substitution conflict once.
+    /// check_redundancy checked conflict_exists() and then created the
+    /// conflict under separate connection guards, and the trigger checks run
+    /// with the GIL released (#271), so two checks at once both wrote it.
+    #[test]
+    fn concurrent_redundancy_checks_record_each_substitution_conflict_once() {
+        use rusqlite::params;
+
+        const PAIRS: usize = 8;
+        for trial in 0..20 {
+            let db = YantrikDB::new(":memory:", 8).unwrap();
+            let ts = now();
+            let hlc_bytes = db.tick_hlc().to_bytes().to_vec();
+            db.conn()
+                .execute(
+                    "INSERT INTO substitution_categories
+                     (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)
+                     VALUES ('cat-race', 'race_category', 'exclusive', 'active', ?1, ?1, ?2, 'test')",
+                    params![ts, hlc_bytes],
+                )
+                .unwrap();
+            for p in 0..PAIRS {
+                for side in ["a", "b"] {
+                    let tok = format!("qzrace{p}{side}");
+                    let hlc_bytes = db.tick_hlc().to_bytes().to_vec();
+                    db.conn()
+                        .execute(
+                            "INSERT INTO substitution_members
+                             (id, category_id, token_normalized, token_display,
+                              confidence, source, status, created_at, updated_at,
+                              hlc, origin_actor)
+                             VALUES (?1, 'cat-race', ?2, ?2, 0.9, 'test', 'active',
+                                     ?3, ?3, ?4, 'test')",
+                            params![format!("m-{p}-{side}"), tok, ts, hlc_bytes],
+                        )
+                        .unwrap();
+                    db.record(
+                        &format!("project {p} keeps its user profiles in {tok} for auth"),
+                        "semantic",
+                        0.8,
+                        0.0,
+                        604800.0,
+                        &serde_json::json!({}),
+                        &vec_seed(1.0 + p as f32 * 3.0, 8),
+                        &format!("ns{p}"),
+                        0.9,
+                        "general",
+                        "user",
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        barrier.wait();
+                        check_redundancy(&db, 0.85).unwrap();
+                    });
+                }
+            });
+            let (rows, pairs): (i64, i64) = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*), COUNT(DISTINCT min(memory_a, memory_b) || '|' || \
+                     max(memory_a, memory_b)) FROM conflicts",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(pairs > 0, "trial {trial}: the seed produced no conflicts");
+            assert_eq!(rows, pairs, "trial {trial}: duplicate conflict rows");
+        }
+    }
+
     #[test]
     fn test_check_redundancy_no_self_deadlock_on_substitution_category() {
         use rusqlite::params;
@@ -2059,5 +2362,381 @@ mod tests {
             .remove("redundancy_sim_threshold");
         let cfg: crate::types::ThinkConfig = serde_json::from_value(old).unwrap();
         assert_eq!(cfg.redundancy_sim_threshold, 0.85);
+    }
+}
+
+#[cfg(test)]
+mod redundancy_cost_tests {
+    use super::*;
+
+    /// Entity overlap must not be quadratic.
+    ///
+    /// The `vela:adr` namespace holds records with up to 4,399 entities. The old
+    /// pair loop queried the mention table twice per pair and compared with
+    /// `Vec::contains`, so a 30-row namespace meant ~17.6 million string
+    /// comparisons per pair — `think()` never returned there.
+    ///
+    /// Discriminating: the fixture below finishes in well under a second with
+    /// sets and one query per row, and takes tens of seconds with the old form.
+    #[test]
+    fn entity_overlap_is_linear_not_quadratic() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let vec = vec![0.25f32; 8];
+        let mut rids = Vec::new();
+        for i in 0..20 {
+            let rid = db
+                .record(
+                    &format!("adr document {i}"),
+                    "semantic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &vec,
+                    "adr-test",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap();
+            rids.push(rid);
+        }
+        {
+            let conn = db.conn();
+            for rid in &rids {
+                for n in 0..3000 {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_entities \
+                         (memory_rid, entity_name, entity_name_norm) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![rid, format!("entity_{n}"), format!("entity_{n}")],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let triggers = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!triggers.is_empty(), "identical vectors are redundant");
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "entity overlap took {:.1}s — the pair loop is quadratic again",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_cost_tests {
+    use super::*;
+
+    /// The substitution check must not query per token pair.
+    ///
+    /// Two ADR-sized texts share few tokens, so the difference sets are large.
+    /// The old form ran a three-table JOIN for every (ta, tb) — 4 million on
+    /// this fixture — while the substitution tables hold 894 possible pairs in
+    /// total. The check is a hash probe now.
+    #[test]
+    fn substitution_check_is_not_query_per_token_pair() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let text_a: String = (0..2000).map(|i| format!("alpha{i} ")).collect();
+        let text_b: String = (0..2000).map(|i| format!("beta{i} ")).collect();
+        let vec = vec![0.25f32; 8];
+        for text in [&text_a, &text_b] {
+            db.record(
+                text,
+                "semantic",
+                0.5,
+                0.0,
+                604800.0,
+                &serde_json::json!({}),
+                &vec,
+                "sub-test",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let _ = check_redundancy(&db, 0.5).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 3.0,
+            "substitution check took {:.1}s — it is querying per token pair again",
+            elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[cfg(test)]
+mod substitution_semantics_tests {
+    use super::*;
+
+    fn seed_category(db: &YantrikDB) {
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO substitution_categories
+             (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)
+             VALUES ('cat1', 'colour', 'exclusive', 'active', 0.0, 0.0, x'00', 'test')",
+            [],
+        )
+        .unwrap();
+        for tok in ["red", "crimson"] {
+            conn.execute(
+                "INSERT INTO substitution_members
+                 (id, category_id, token_normalized, token_display, confidence, source,
+                  status, created_at, updated_at, hlc, origin_actor)
+                 VALUES (?1, 'cat1', ?2, ?2, 0.9, 'test', 'active', 0.0, 0.0, x'00', 'test')",
+                rusqlite::params![format!("m_{tok}"), tok],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Semantics must survive the cost fix: only tokens that occur in ONE side
+    /// count. Shared tokens are not a substitution.
+    #[test]
+    fn only_differing_tokens_match() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        seed_category(&db);
+        let pairs = {
+            let conn = db.conn();
+            load_substitution_pairs(&*conn).unwrap()
+        };
+
+        let a = tokenize_words("the car is red today");
+        let b = tokenize_words("the car is crimson today");
+        let hit = check_substitution_category_pair(&pairs, &a, &b);
+        assert!(hit.is_some(), "red vs crimson is a substitution");
+        assert_eq!(hit.unwrap().0, "colour");
+
+        // Both texts carry both tokens: nothing differs, no substitution.
+        let a2 = tokenize_words("red and crimson");
+        let b2 = tokenize_words("crimson and red");
+        assert!(
+            check_substitution_category_pair(&pairs, &a2, &b2).is_none(),
+            "shared tokens must not match"
+        );
+    }
+}
+
+#[cfg(test)]
+mod namespace_scope_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    const EMB: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    fn episodic(db: &YantrikDB, text: &str, namespace: &str) -> String {
+        db.record(
+            text,
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &EMB,
+            namespace,
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Strict is the default: the first namespace that cannot be read fails the
+    /// whole scan, and the error names the namespace while keeping the original
+    /// error reachable.
+    #[test]
+    fn a_strict_scan_names_the_failing_namespace_and_keeps_the_source() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        episodic(&db, "alpha note", "alpha");
+        episodic(&db, "beta note", "beta");
+
+        let err = scan_redundancy_with(&db, false, |namespace| {
+            if namespace == "beta" {
+                Err(YantrikDbError::Database(
+                    rusqlite::Error::QueryReturnedNoRows,
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .expect_err("a strict scan must not return a partial result");
+
+        match err {
+            YantrikDbError::NamespaceScanFailed { namespace, source } => {
+                assert_eq!(namespace, "beta");
+                assert!(
+                    matches!(*source, YantrikDbError::Database(_)),
+                    "the original error must survive the wrap: {source}"
+                );
+            }
+            other => panic!("expected NamespaceScanFailed, got {other:?}"),
+        }
+    }
+
+    /// Lenient is opt-in and states its own coverage: the skipped namespaces are
+    /// named, and `namespaces_scanned` counts only the ones read to the end.
+    #[test]
+    fn a_lenient_scan_reports_what_it_skipped_and_counts_what_it_read() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for namespace in ["alpha", "beta", "gamma"] {
+            episodic(&db, "one note", namespace);
+        }
+
+        let scan = scan_redundancy_with(&db, true, |namespace| {
+            if namespace == "alpha" {
+                Ok(Vec::new())
+            } else {
+                Err(YantrikDbError::InvalidInput(format!(
+                    "unreadable: {namespace}"
+                )))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(scan.namespaces_scanned, 1);
+        assert_eq!(scan.triggers.len(), 0);
+        let mut skipped: Vec<&str> = scan.skipped.iter().map(|s| s.namespace.as_str()).collect();
+        skipped.sort();
+        assert_eq!(skipped, ["beta", "gamma"]);
+        assert!(
+            scan.skipped
+                .iter()
+                .all(|s| s.reason.contains("unreadable:")),
+            "a skip without a reason is an empty assertion: {:?}",
+            scan.skipped
+        );
+    }
+
+    /// A lenient scan where every namespace fails is a scan of nothing, and it
+    /// has to say so rather than look like a clean store.
+    #[test]
+    fn a_lenient_scan_of_nothing_reports_zero_coverage() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        episodic(&db, "one note", "alpha");
+        episodic(&db, "one note", "beta");
+
+        let scan = scan_redundancy_with(&db, true, |_| {
+            Err(YantrikDbError::InvalidInput("locked".into()))
+        })
+        .unwrap();
+
+        assert_eq!(scan.namespaces_scanned, 0);
+        assert_eq!(scan.skipped.len(), 2);
+        assert!(scan.triggers.is_empty());
+    }
+
+    /// End to end on a real store: two namespaces, one redundant pair each.
+    #[test]
+    fn a_scan_counts_the_namespaces_it_read_on_a_real_store() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for namespace in ["alpha", "beta"] {
+            episodic(&db, "the deploy runs on fridays after lunch", namespace);
+            episodic(&db, "the deploy runs on fridays after lunch", namespace);
+        }
+
+        let scan = scan_redundancy(&db, 0.85).unwrap();
+        assert_eq!(scan.namespaces_scanned, 2);
+        assert!(scan.skipped.is_empty());
+        assert_eq!(
+            scan.triggers.len(),
+            2,
+            "one pair per namespace, never across"
+        );
+        assert_eq!(
+            check_redundancy(&db, 0.85).unwrap().len(),
+            scan.triggers.len(),
+            "the fail-fast path must see the same pairs"
+        );
+    }
+
+    /// #262: the aggregate checks are store-wide, and the trigger has to say so
+    /// where the number is. A namespace that reads only its own memories used to
+    /// take the whole store's count for its own figure.
+    #[test]
+    fn aggregate_triggers_declare_themselves_store_wide() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for i in 0..4 {
+            episodic(&db, &format!("alpha {i}"), "alpha");
+            episodic(&db, &format!("beta {i}"), "beta");
+        }
+
+        let triggers = check_consolidation_triggers(&db, 4).unwrap();
+        assert_eq!(
+            triggers.len(),
+            1,
+            "one store-wide trigger, not one per namespace"
+        );
+        let t = &triggers[0];
+        assert_eq!(
+            t.context.get("scope").and_then(|v| v.as_str()),
+            Some("store_wide"),
+            "the trigger must declare its scope"
+        );
+        assert_eq!(
+            t.context.get("episodic_count").and_then(|v| v.as_u64()),
+            Some(8),
+            "the count is the blend across both namespaces — that is the documented behaviour"
+        );
+        assert!(
+            t.reason.contains("store-wide"),
+            "the reason a human reads must carry the scope too, got {:?}",
+            t.reason
+        );
+    }
+
+    /// The counterpart: the checks #256 made namespace-pure say *which*
+    /// namespace they belong to, instead of leaving the reader to resolve the
+    /// rids.
+    #[test]
+    fn redundancy_triggers_name_their_namespace() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for ns in ["alpha", "beta"] {
+            episodic(
+                &db,
+                &format!("{ns} compression wonder: parametric walls help"),
+                ns,
+            );
+            episodic(
+                &db,
+                &format!("{ns} compression wonder: parametric walls assist"),
+                ns,
+            );
+        }
+
+        let triggers = check_redundancy(&db, 0.9).unwrap();
+        assert!(!triggers.is_empty(), "fixture must produce a trigger");
+
+        let mut seen: Vec<String> = Vec::new();
+        for t in &triggers {
+            assert_eq!(
+                t.context.get("scope").and_then(|v| v.as_str()),
+                Some("namespace"),
+                "a namespace-pure check must not claim to be store-wide"
+            );
+            let ns = t
+                .context
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("trigger carries no namespace: {:?}", t.context));
+            seen.push(ns.to_string());
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            vec!["alpha".to_string(), "beta".to_string()],
+            "each namespace gets its own trigger, labelled"
+        );
     }
 }

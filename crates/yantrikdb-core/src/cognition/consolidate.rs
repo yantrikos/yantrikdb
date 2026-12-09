@@ -240,6 +240,17 @@ pub fn consolidate_cluster(
     text: &str,
     embedding: Option<&[f32]>,
 ) -> Result<serde_json::Value> {
+    consolidate_cluster_with(db, source_rids, text, embedding.into())
+}
+
+/// [`consolidate_cluster`] with the vector's source named (see
+/// [`SummaryVector`]).
+pub fn consolidate_cluster_with(
+    db: &YantrikDB,
+    source_rids: &[String],
+    text: &str,
+    embedding: SummaryVector<'_>,
+) -> Result<serde_json::Value> {
     if source_rids.is_empty() {
         return Err(crate::error::YantrikDbError::InvalidInput(
             "consolidate_cluster: source_rids is empty".into(),
@@ -250,18 +261,11 @@ pub fn consolidate_cluster(
             "consolidate_cluster: text is empty — the caller owns the synthesis".into(),
         ));
     }
-    if let Some(v) = embedding {
+    if let SummaryVector::Explicit(v) = embedding {
         crate::validate::validate_embedding("consolidate_cluster", v, db.embedding_dim())?;
     }
     let members = load_cluster_members(db, source_rids)?;
-    commit_consolidation(
-        db,
-        &members,
-        text,
-        embedding.map(|v| v.to_vec()),
-        false,
-        None,
-    )
+    commit_consolidation(db, &members, text, embedding.into(), false, None, None)
 }
 
 /// Store a synthesis of `source_rids` BESIDE them, leaving every source live.
@@ -295,6 +299,16 @@ pub fn summarize_cluster(
     text: &str,
     embedding: Option<&[f32]>,
 ) -> Result<serde_json::Value> {
+    summarize_cluster_impl(db, source_rids, text, embedding.into(), None)
+}
+
+fn summarize_cluster_impl(
+    db: &YantrikDB,
+    source_rids: &[String],
+    text: &str,
+    embedding: SummaryVector<'_>,
+    idempotency_key: Option<&str>,
+) -> Result<serde_json::Value> {
     if source_rids.is_empty() {
         return Err(crate::error::YantrikDbError::InvalidInput(
             "summarize_cluster: source_rids is empty".into(),
@@ -305,7 +319,7 @@ pub fn summarize_cluster(
             "summarize_cluster: text is empty — the caller owns the synthesis".into(),
         ));
     }
-    if let Some(v) = embedding {
+    if let SummaryVector::Explicit(v) = embedding {
         crate::validate::validate_embedding("summarize_cluster", v, db.embedding_dim())?;
     }
     let members = load_cluster_members(db, source_rids)?;
@@ -313,9 +327,10 @@ pub fn summarize_cluster(
         db,
         &members,
         text,
-        embedding.map(|v| v.to_vec()),
+        embedding.into(),
         true,
         None,
+        idempotency_key,
     )
 }
 
@@ -466,6 +481,31 @@ pub fn record_synthesis(
     metadata: &serde_json::Value,
     idempotency_key: &str,
 ) -> Result<serde_json::Value> {
+    record_synthesis_with(
+        db,
+        source_rids,
+        text,
+        embedding.into(),
+        axis,
+        granularity,
+        metadata,
+        idempotency_key,
+    )
+}
+
+/// [`record_synthesis`] with the vector's source named (see
+/// [`SummaryVector`]).
+#[allow(clippy::too_many_arguments)]
+pub fn record_synthesis_with(
+    db: &YantrikDB,
+    source_rids: &[String],
+    text: &str,
+    embedding: SummaryVector<'_>,
+    axis: &str,
+    granularity: &str,
+    metadata: &serde_json::Value,
+    idempotency_key: &str,
+) -> Result<serde_json::Value> {
     if source_rids.is_empty() {
         return Err(crate::error::YantrikDbError::InvalidInput(
             "record_synthesis: source_rids is empty".into(),
@@ -497,7 +537,7 @@ pub fn record_synthesis(
             "record_synthesis: metadata must be an object or null".into(),
         ));
     }
-    if let Some(v) = embedding {
+    if let SummaryVector::Explicit(v) = embedding {
         crate::validate::validate_embedding("record_synthesis", v, db.embedding_dim())?;
     }
     let mut canonical_rids = source_rids.to_vec();
@@ -514,10 +554,275 @@ pub fn record_synthesis(
         db,
         &members,
         text,
-        embedding.map(|v| v.to_vec()),
+        embedding.into(),
         true,
         Some(&write),
+        None,
     )
+}
+
+/// The factor a REPLACING consolidation multiplies each source's importance
+/// by. The demotion SQL in `commit_consolidation` and the replica's
+/// `materialize_consolidate` apply it as a literal; this constant is what an
+/// INFERRED restore divides by, and a test pins the two together.
+pub const CONSOLIDATED_SOURCE_IMPORTANCE_FACTOR: f64 = 0.3;
+
+/// Where a cluster write's (summary's) vector comes from.
+#[derive(Clone, Copy)]
+pub enum SummaryVector<'a> {
+    /// The engine embeds the summary text with its own embedder.
+    Engine,
+    /// The caller supplied this vector. It is part of the write's
+    /// idempotency payload: a keyed retry must pass the same bytes.
+    Explicit(&'a [f32]),
+    /// The caller's own embedder, called on the summary text only if the
+    /// write goes ahead (an idempotent retry returns before it is called).
+    /// Digested like [`SummaryVector::Engine`]: the vector is derived from
+    /// the text, so a retry is judged on the text and fields the caller
+    /// supplied, not on a recomputed vector an embedder may not reproduce
+    /// bit for bit. For the Python binding's caller-attached embedder.
+    FromText(&'a (dyn Fn(&str) -> Result<Vec<f32>> + Sync)),
+}
+
+impl<'a> From<Option<&'a [f32]>> for SummaryVector<'a> {
+    fn from(v: Option<&'a [f32]>) -> Self {
+        match v {
+            Some(v) => SummaryVector::Explicit(v),
+            None => SummaryVector::Engine,
+        }
+    }
+}
+
+/// [`summarize_cluster`] / [`summarize_cluster_with_key`] with the vector's
+/// source named (see [`SummaryVector`]).
+pub fn summarize_cluster_with(
+    db: &YantrikDB,
+    source_rids: &[String],
+    text: &str,
+    vector: SummaryVector<'_>,
+    idempotency_key: Option<&str>,
+) -> Result<serde_json::Value> {
+    match idempotency_key {
+        Some(key) => {
+            if key.trim().is_empty() {
+                return Err(crate::error::YantrikDbError::InvalidInput(
+                    "summarize_cluster: idempotency_key is empty".into(),
+                ));
+            }
+            let mut canonical = source_rids.to_vec();
+            canonical.sort();
+            canonical.dedup();
+            summarize_cluster_impl(db, &canonical, text, vector, Some(key))
+        }
+        None => summarize_cluster_impl(db, source_rids, text, vector, None),
+    }
+}
+
+/// [`summarize_cluster`] with a caller-supplied idempotency key (#291).
+///
+/// Without a key, two identical calls store two summaries. With one, a retry
+/// returns the first summary's rid with `idempotent_replay: true`, and a call
+/// that reuses the key with different text or a different source set is
+/// rejected instead of silently writing a second record. The source list is
+/// canonicalised (sorted, de-duplicated), so a retry may name the sources in
+/// any order.
+pub fn summarize_cluster_with_key(
+    db: &YantrikDB,
+    source_rids: &[String],
+    text: &str,
+    embedding: Option<&[f32]>,
+    idempotency_key: &str,
+) -> Result<serde_json::Value> {
+    if idempotency_key.trim().is_empty() {
+        return Err(crate::error::YantrikDbError::InvalidInput(
+            "summarize_cluster: idempotency_key is empty".into(),
+        ));
+    }
+    let mut canonical = source_rids.to_vec();
+    canonical.sort();
+    canonical.dedup();
+    summarize_cluster_impl(
+        db,
+        &canonical,
+        text,
+        embedding.into(),
+        Some(idempotency_key),
+    )
+}
+
+/// Undo a REPLACING consolidation: return its sources to recall (#291).
+///
+/// Every source that `summary_rid` retired (`consolidation_status =
+/// 'consolidated'` and `consolidated_into = summary_rid`) goes back to
+/// `active` with the importance it had before the demotion. The summary
+/// itself is left in place, so the end state is exactly what
+/// [`summarize_cluster`] would have written: the synthesis BESIDE its
+/// sources. `forget()` the summary as well if it should go too.
+/// Membership rows stay, because they are provenance and a set-union CRDT.
+///
+/// The importance comes from `consolidation_members.prior_importance`,
+/// captured at demotion since schema v55. A member consolidated before v55
+/// has no stored value. Restoring it would mean dividing its current
+/// importance by [`CONSOLIDATED_SOURCE_IMPORTANCE_FACTOR`], which is wrong
+/// whenever anything adjusted the importance in between. So the call refuses,
+/// writing nothing, unless `allow_inferred` is set. Each restored source
+/// reports `basis: "stored"` or `basis: "inferred"`.
+///
+/// Never touched: members that were forgotten (tombstoned: a restore must not
+/// resurrect deleted content), members that are already active (an additive
+/// summary, or a second restore call), members since consolidated into a
+/// different summary, and members not present on this node. Each is reported
+/// under `skipped` with its reason. A second call is therefore a no-op.
+pub fn restore_from_consolidation(
+    db: &YantrikDB,
+    summary_rid: &str,
+    allow_inferred: bool,
+) -> Result<serde_json::Value> {
+    use rusqlite::OptionalExtension;
+
+    struct Member {
+        rid: String,
+        prior: Option<f64>,
+        status: Option<String>,
+        into: Option<String>,
+        importance: Option<f64>,
+    }
+
+    let members: Vec<Member> = {
+        let conn = db.conn();
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT rid FROM memories WHERE rid = ?1",
+                rusqlite::params![summary_rid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(crate::error::YantrikDbError::NotFound(format!(
+                "restore_from_consolidation: no memory {summary_rid}"
+            )));
+        }
+        let mut stmt = conn.prepare(
+            "SELECT cm.source_rid, cm.prior_importance, m.consolidation_status, \
+                    m.consolidated_into, m.importance \
+             FROM consolidation_members cm \
+             LEFT JOIN memories m ON m.rid = cm.source_rid \
+             WHERE cm.consolidation_rid = ?1 \
+             ORDER BY cm.source_rid",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![summary_rid], |row| {
+            Ok(Member {
+                rid: row.get(0)?,
+                prior: row.get(1)?,
+                status: row.get(2)?,
+                into: row.get(3)?,
+                importance: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if members.is_empty() {
+        return Err(crate::error::YantrikDbError::InvalidInput(format!(
+            "restore_from_consolidation: {summary_rid} is not a consolidation \
+             summary (it has no members)"
+        )));
+    }
+
+    let mut plan: Vec<(String, f64, &'static str)> = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for m in &members {
+        let reason = match m.status.as_deref() {
+            None => Some("not_present"),
+            Some("tombstoned") => Some("forgotten"),
+            Some("active") => Some("already_active"),
+            Some("consolidated") if m.into.as_deref() != Some(summary_rid) => {
+                Some("consolidated_elsewhere")
+            }
+            Some("consolidated") => None,
+            Some(_) => Some("unexpected_status"),
+        };
+        if let Some(reason) = reason {
+            skipped.push(serde_json::json!({"rid": m.rid, "reason": reason}));
+            continue;
+        }
+        match (m.prior, m.importance) {
+            (Some(prior), _) => plan.push((m.rid.clone(), prior, "stored")),
+            (None, Some(current)) if allow_inferred => plan.push((
+                m.rid.clone(),
+                (current / CONSOLIDATED_SOURCE_IMPORTANCE_FACTOR).min(1.0),
+                "inferred",
+            )),
+            _ => unknown.push(m.rid.clone()),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(crate::error::YantrikDbError::InvalidInput(format!(
+            "restore_from_consolidation: {} of {} sources of {summary_rid} were \
+             consolidated before their importance was recorded (schema < v55), \
+             so their original value is unknown (first: {}). Nothing was \
+             restored. Pass allow_inferred=true to restore them at current \
+             importance / {} instead.",
+            unknown.len(),
+            members.len(),
+            unknown[0],
+            CONSOLIDATED_SOURCE_IMPORTANCE_FACTOR
+        )));
+    }
+
+    if !plan.is_empty() {
+        let ts = crate::time::now_secs();
+        let conn = db.conn();
+        let tx = conn.unchecked_transaction()?;
+        // Keep only the sources this call actually restored: a concurrent
+        // restore (detached since #271) may have planned the same ones, and
+        // the guarded UPDATE changes each row once. The rest are reported
+        // as already active, as a sequential second call reports them.
+        let mut done = Vec::with_capacity(plan.len());
+        for (rid, importance, basis) in std::mem::take(&mut plan) {
+            let changed = tx.execute(
+                "UPDATE memories \
+                 SET consolidation_status = 'active', consolidated_into = NULL, \
+                     importance = ?1, updated_at = ?2 \
+                 WHERE rid = ?3 AND consolidation_status = 'consolidated' \
+                   AND consolidated_into = ?4",
+                rusqlite::params![importance, ts, rid, summary_rid],
+            )?;
+            if changed == 1 {
+                done.push((rid, importance, basis));
+            } else {
+                skipped.push(serde_json::json!({"rid": rid, "reason": "already_active"}));
+            }
+        }
+        plan = done;
+        tx.commit()?;
+        for (rid, importance, _) in &plan {
+            db.cache_mark_restored(rid, *importance);
+        }
+    } // conn lock released before log_op
+
+    let restored: Vec<serde_json::Value> = plan
+        .iter()
+        .map(|(rid, importance, basis)| {
+            serde_json::json!({"rid": rid, "importance": importance, "basis": basis})
+        })
+        .collect();
+    if !restored.is_empty() {
+        // Replicas apply the SAME values (see `materialize_consolidation_restore`):
+        // each node's own prior is not consulted on apply, so the restored
+        // state converges even where a replica never captured a prior.
+        db.log_op(
+            "consolidation_restore",
+            Some(summary_rid),
+            &serde_json::json!({"summary_rid": summary_rid, "restored": restored}),
+            None,
+        )?;
+    }
+    Ok(serde_json::json!({
+        "summary_rid": summary_rid,
+        "restored": restored,
+        "skipped": skipped,
+    }))
 }
 
 /// Load the named memories, refusing anything that would make the
@@ -696,6 +1001,7 @@ fn find_consolidation_candidates_page(
              WHERE consolidation_status = 'active' \
              AND storage_tier = 'hot' \
              AND type IN ('episodic', 'semantic') \
+             AND embedding IS NOT NULL \
              ORDER BY namespace ASC, created_at ASC, rid ASC \
              LIMIT ?1 OFFSET ?2";
         let mut stmt = conn.prepare(&sql)?;
@@ -747,7 +1053,7 @@ fn find_consolidation_candidates_page(
                     rid,
                     memory_type,
                     text,
-                    embedding: deserialize_f32(&emb_blob),
+                    embedding: crate::compression::decode_embedding_blob(&emb_blob),
                     created_at,
                     importance,
                     valence,
@@ -883,7 +1189,8 @@ pub fn consolidate(
             "SELECT COUNT(*) FROM memories \
              WHERE consolidation_status = 'active' \
              AND storage_tier = 'hot' \
-             AND type IN ('episodic', 'semantic')",
+             AND type IN ('episodic', 'semantic') \
+             AND embedding IS NOT NULL",
             [],
             |row| row.get::<_, i64>(0),
         )? as usize;
@@ -926,8 +1233,9 @@ pub fn consolidate(
             db,
             cluster,
             &summary_text,
-            Some(mean_emb),
+            ClusterVector::Explicit(mean_emb),
             false,
+            None,
             None,
         )?);
     }
@@ -957,15 +1265,45 @@ pub fn consolidate(
 /// `summary_text` with the engine's embedder — which is the point of the
 /// caller-supplied path, since a vector derived from the actual text
 /// retrieves for what the record says rather than for a cluster average.
+/// [`SummaryVector`], owned where the vector is (the default consolidate
+/// pass computes a mean vector it owns).
+enum ClusterVector<'a> {
+    Engine,
+    Explicit(Vec<f32>),
+    FromText(&'a (dyn Fn(&str) -> Result<Vec<f32>> + Sync)),
+}
+
+impl<'a> From<SummaryVector<'a>> for ClusterVector<'a> {
+    fn from(v: SummaryVector<'a>) -> Self {
+        match v {
+            SummaryVector::Engine => ClusterVector::Engine,
+            SummaryVector::Explicit(v) => ClusterVector::Explicit(v.to_vec()),
+            SummaryVector::FromText(f) => ClusterVector::FromText(f),
+        }
+    }
+}
+
+impl From<Option<Vec<f32>>> for ClusterVector<'_> {
+    fn from(v: Option<Vec<f32>>) -> Self {
+        match v {
+            Some(v) => ClusterVector::Explicit(v),
+            None => ClusterVector::Engine,
+        }
+    }
+}
+
 fn commit_consolidation(
     db: &YantrikDB,
     cluster: &[MemoryWithEmbedding],
     summary_text: &str,
-    embedding: Option<Vec<f32>>,
+    embedding: ClusterVector<'_>,
     // ADDITIVE mode keeps the sources fully live: the synthesis is stored
     // beside them rather than over them. See `summarize_cluster`.
     additive: bool,
     synthesis: Option<&SynthesisWrite<'_>>,
+    // #291: a caller-supplied key for `summarize_cluster_with_key`. A typed
+    // synthesis derives its own key from its admission and never passes one.
+    caller_key: Option<&str>,
 ) -> Result<serde_json::Value> {
     // Namespaces are tenant boundaries, and this is the single place a
     // consolidation is written — every path that commits one funnels
@@ -1011,12 +1349,15 @@ fn commit_consolidation(
         let admission = synthesis
             .map(|write| build_synthesis_admission(db, cluster, write))
             .transpose()?;
-        let effective_idempotency_key = admission.as_ref().map(|admission| {
-            format!(
-                "{}:evidence-v1:{}",
-                admission.logical_key, admission.evidence_version
-            )
-        });
+        let effective_idempotency_key = admission
+            .as_ref()
+            .map(|admission| {
+                format!(
+                    "{}:evidence-v1:{}",
+                    admission.logical_key, admission.evidence_version
+                )
+            })
+            .or_else(|| caller_key.map(|key| format!("summarize-v1:{key}")));
 
         // Availability time is the newest evidence member. The synthesis
         // must not appear in recall_as_of before all evidence it depends on
@@ -1123,7 +1464,10 @@ fn commit_consolidation(
             // Legacy unkeyed consolidation keeps its maintenance timestamp.
             // Keyed synthesis omits wall time because metadata participates in
             // the idempotency digest and must be byte-stable across retries.
-            meta_obj.insert("consolidation_time".into(), serde_json::json!(ts));
+            // A caller-keyed summary omits it for the same reason.
+            if caller_key.is_none() {
+                meta_obj.insert("consolidation_time".into(), serde_json::json!(ts));
+            }
         }
 
         let idempotency_key = effective_idempotency_key.as_deref();
@@ -1146,8 +1490,41 @@ fn commit_consolidation(
             None
         };
 
+        // The vector the FromText embedder produced for the summary text
+        // (the longest text it is asked to embed; chunk windows are
+        // shorter), kept for the oplog's embedding hash below.
+        let from_text_vector: parking_lot::Mutex<(usize, Option<Vec<f32>>)> =
+            parking_lot::Mutex::new((0, None));
         let consolidated_rid = match &embedding {
-            Some(emb) => db.record_with_idempotency_sync_only(
+            ClusterVector::FromText(embed) => {
+                let capturing = |t: &str| -> Result<Vec<f32>> {
+                    let v = embed(t)?;
+                    let mut kept = from_text_vector.lock();
+                    if t.len() >= kept.0 {
+                        *kept = (t.len(), Some(v.clone()));
+                    }
+                    Ok(v)
+                };
+                db.record_text_embedded_by_sync_only(
+                    summary_text,
+                    "semantic",
+                    consolidated_importance,
+                    mean_valence,
+                    consolidated_half_life,
+                    &meta,
+                    cluster_namespace,
+                    0.8,
+                    "general",
+                    record_source,
+                    None,
+                    idempotency_key,
+                    summary_created_at,
+                    admission.as_ref(),
+                    crate::payload_digest::PayloadVariant::Consolidation,
+                    &capturing,
+                )?
+            }
+            ClusterVector::Explicit(emb) => db.record_with_idempotency_sync_only(
                 summary_text,
                 "semantic",
                 consolidated_importance,
@@ -1163,9 +1540,10 @@ fn commit_consolidation(
                 idempotency_key,
                 summary_created_at,
                 admission.as_ref(),
+                crate::payload_digest::PayloadVariant::Consolidation,
             )?,
             // Engine-embedded: the vector comes from the synthesis itself.
-            None => db.record_text_with_idempotency_sync_only(
+            ClusterVector::Engine => db.record_text_with_idempotency_sync_only(
                 summary_text,
                 "semantic",
                 consolidated_importance,
@@ -1180,6 +1558,7 @@ fn commit_consolidation(
                 idempotency_key,
                 summary_created_at,
                 admission.as_ref(),
+                crate::payload_digest::PayloadVariant::Consolidation,
             )?,
         };
 
@@ -1196,7 +1575,7 @@ fn commit_consolidation(
                 "cluster_size": cluster.len(),
                 "summary": summary_text,
                 "importance": consolidated_importance,
-                "embedded_from_text": embedding.is_none(),
+                "embedded_from_text": !matches!(embedding, ClusterVector::Explicit(_)),
                 "first_mention_at": first_mention_at,
                 "evidence_span_end_at": evidence_span_end_at,
                 "synthesis_logical_key": admission.as_ref().map(|a| &a.logical_key),
@@ -1249,6 +1628,20 @@ fn commit_consolidation(
                 if additive {
                     continue;
                 }
+                // #291: record the value the demotion below replaces, on the
+                // membership row, BEFORE the update. Without it a restore
+                // could only divide by 0.3 and hope nothing else had touched
+                // the importance since. `IS NULL` keeps a re-applied
+                // consolidation from overwriting the first capture with an
+                // already-demoted value.
+                conn.execute(
+                    "UPDATE consolidation_members \
+                     SET prior_importance = \
+                         (SELECT importance FROM memories WHERE rid = ?2) \
+                     WHERE consolidation_rid = ?1 AND source_rid = ?2 \
+                       AND prior_importance IS NULL",
+                    rusqlite::params![consolidated_rid, source_rid],
+                )?;
                 conn.execute(
                     "UPDATE memories \
                      SET consolidation_status = 'consolidated', \
@@ -1265,10 +1658,11 @@ fn commit_consolidation(
 
         // 7. Log the operation
         let logged_emb = match &embedding {
-            Some(v) => v.clone(),
+            ClusterVector::Explicit(v) => v.clone(),
+            ClusterVector::FromText(_) => from_text_vector.lock().1.clone().unwrap_or_default(),
             // Engine-embedded path: hash the stored vector so the oplog entry
             // still identifies what was written.
-            None => db.embed(summary_text).unwrap_or_default(),
+            ClusterVector::Engine => db.embed(summary_text).unwrap_or_default(),
         };
         let emb_hash = blake3::hash(&serialize_f32(&logged_emb))
             .as_bytes()
@@ -1302,7 +1696,7 @@ fn commit_consolidation(
             "summary": summary_text,
             "importance": consolidated_importance,
             "entities_linked": all_entities.len(),
-            "embedded_from_text": embedding.is_none(),
+            "embedded_from_text": !matches!(embedding, ClusterVector::Explicit(_)),
             "first_mention_at": first_mention_at,
             "evidence_span_end_at": evidence_span_end_at,
             "idempotent_replay": false,
@@ -1792,8 +2186,9 @@ mod tests {
             &db,
             &members,
             "merged summary",
-            Some(emb.clone()),
+            Some(emb.clone()).into(),
             false,
+            None,
             None,
         )
         .expect_err("a cross-namespace cluster must be refused at commit time");
@@ -1846,8 +2241,9 @@ mod tests {
             &db,
             &members,
             "alice mail summary",
-            Some(emb.clone()),
+            Some(emb.clone()).into(),
             false,
+            None,
             None,
         )
         .unwrap();
@@ -1908,8 +2304,9 @@ mod tests {
             &db,
             &members,
             "merged summary",
-            Some(emb.clone()),
+            Some(emb.clone()).into(),
             false,
+            None,
             None,
         )
         .expect_err(
@@ -2049,5 +2446,315 @@ mod additive_summary_tests {
         let m = db.get_memory(new_rid).unwrap().unwrap();
         assert_eq!(m.text, "Initial project setup");
         assert_eq!(m.consolidation_status, "active");
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    //! #291: a replacing consolidation must be reversible from stored data,
+    //! and the additive entry point must be safe to retry.
+    use super::CONSOLIDATED_SOURCE_IMPORTANCE_FACTOR as FACTOR;
+    use crate::YantrikDB;
+
+    fn seed(db: &YantrikDB, items: &[(&str, f64)]) -> Vec<String> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, (t, imp))| {
+                let mut v = vec![0.0f32; 8];
+                v[i % 8] = 1.0;
+                db.record_with_idempotency(
+                    t,
+                    "episodic",
+                    *imp,
+                    0.0,
+                    604800.0,
+                    &serde_json::json!({}),
+                    &v,
+                    "default",
+                    0.8,
+                    "work",
+                    "user",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn prior(db: &YantrikDB, summary: &str, source: &str) -> Option<f64> {
+        db.conn()
+            .query_row(
+                "SELECT prior_importance FROM consolidation_members \
+                 WHERE consolidation_rid = ?1 AND source_rid = ?2",
+                rusqlite::params![summary, source],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The rids a DEFAULT recall (consolidated excluded) returns for `emb`.
+    fn recalled(db: &YantrikDB, emb: &[f32]) -> Vec<String> {
+        db.recall(
+            emb, 20, None, None, false, false, None, true, None, None, None, None, None, false,
+            None, None,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.rid)
+        .collect()
+    }
+
+    fn consolidated(db: &YantrikDB, rids: &[String]) -> String {
+        let out = super::consolidate_cluster(db, rids, "merged synthesis", Some(&vec![0.5f32; 8]))
+            .unwrap();
+        out["consolidated_rid"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn replacing_consolidation_records_the_value_it_demotes() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.65), ("beta fact", 0.5)]);
+        let summary = consolidated(&db, &rids);
+        for (rid, original) in rids.iter().zip([0.65, 0.5]) {
+            assert_eq!(prior(&db, &summary, rid), Some(original));
+            let m = db.get_memory(rid).unwrap().unwrap();
+            assert_eq!(m.consolidation_status, "consolidated");
+            // Pins the SQL literal to the constant an inferred restore uses.
+            assert!((m.importance - original * FACTOR).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn restore_returns_sources_to_recall_at_their_stored_importance() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.65), ("beta fact", 0.5)]);
+        let mut probe = vec![0.0f32; 8];
+        probe[0] = 1.0;
+        let summary = consolidated(&db, &rids);
+        assert!(
+            !recalled(&db, &probe).contains(&rids[0]),
+            "precondition: a consolidated source is not a default recall candidate"
+        );
+
+        let out = super::restore_from_consolidation(&db, &summary, false).unwrap();
+        assert_eq!(out["restored"].as_array().unwrap().len(), 2);
+        for (rid, original) in rids.iter().zip([0.65, 0.5]) {
+            let m = db.get_memory(rid).unwrap().unwrap();
+            assert_eq!(m.consolidation_status, "active");
+            assert_eq!(m.consolidated_into, None);
+            assert!(
+                (m.importance - original).abs() < 1e-12,
+                "{rid}: {}",
+                m.importance
+            );
+        }
+        // The use, not just the rows: the source is a recall candidate again,
+        // and the summary is still there beside it.
+        let hits = recalled(&db, &probe);
+        assert!(
+            hits.contains(&rids[0]),
+            "restored source missing from recall: {hits:?}"
+        );
+        assert_eq!(
+            db.get_memory(&summary)
+                .unwrap()
+                .unwrap()
+                .consolidation_status,
+            "active"
+        );
+
+        // A second call restores nothing and changes nothing.
+        let again = super::restore_from_consolidation(&db, &summary, false).unwrap();
+        assert!(again["restored"].as_array().unwrap().is_empty());
+        assert!(again["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["reason"] == "already_active"));
+    }
+
+    /// Two restores at once report (and replicate) each source once. The
+    /// UPDATE was already guarded, but both calls reported, cache-marked and
+    /// logged every planned source; restore runs with the GIL released
+    /// (#271), so both could plan the same sources.
+    #[test]
+    fn concurrent_restores_report_each_source_once() {
+        for trial in 0..20 {
+            let db = YantrikDB::new(":memory:", 8).unwrap();
+            let rids = seed(
+                &db,
+                &[
+                    ("alpha fact", 0.65),
+                    ("beta fact", 0.5),
+                    ("gamma fact", 0.6),
+                    ("delta fact", 0.55),
+                ],
+            );
+            let summary = consolidated(&db, &rids);
+            let barrier = std::sync::Barrier::new(3);
+            let restored: usize = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..3)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            super::restore_from_consolidation(&db, &summary, false).unwrap()
+                                ["restored"]
+                                .as_array()
+                                .unwrap()
+                                .len()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(
+                restored,
+                rids.len(),
+                "trial {trial}: sources reported restored"
+            );
+            let logged: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM oplog WHERE op_type = 'consolidation_restore'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(logged >= 1, "trial {trial}");
+            let entries: usize = {
+                let conn = db.conn();
+                let mut stmt = conn
+                    .prepare("SELECT payload FROM oplog WHERE op_type = 'consolidation_restore'")
+                    .unwrap();
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap();
+                rows.iter()
+                    .map(|p| {
+                        let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                        v["restored"].as_array().map(|a| a.len()).unwrap_or(0)
+                    })
+                    .sum()
+            };
+            assert_eq!(
+                entries,
+                rids.len(),
+                "trial {trial}: sources replicated as restored"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_refuses_an_unknown_base_unless_inference_is_allowed() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.6), ("beta fact", 0.5)]);
+        let summary = consolidated(&db, &rids);
+        // A pre-v55 consolidation: the membership rows carry no prior.
+        db.conn()
+            .execute(
+                "UPDATE consolidation_members SET prior_importance = NULL",
+                [],
+            )
+            .unwrap();
+
+        let err = super::restore_from_consolidation(&db, &summary, false).unwrap_err();
+        assert!(err.to_string().contains("allow_inferred"), "{err}");
+        for rid in &rids {
+            assert_eq!(
+                db.get_memory(rid).unwrap().unwrap().consolidation_status,
+                "consolidated",
+                "a refused restore must write nothing"
+            );
+        }
+
+        let out = super::restore_from_consolidation(&db, &summary, true).unwrap();
+        for entry in out["restored"].as_array().unwrap() {
+            assert_eq!(entry["basis"], "inferred");
+        }
+        let m = db.get_memory(&rids[0]).unwrap().unwrap();
+        assert!((m.importance - 0.6).abs() < 1e-9, "{}", m.importance);
+    }
+
+    #[test]
+    fn restore_never_resurrects_a_forgotten_source() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.6), ("beta fact", 0.5)]);
+        let summary = consolidated(&db, &rids);
+        assert!(db.forget(&rids[1]).unwrap());
+
+        let out = super::restore_from_consolidation(&db, &summary, false).unwrap();
+        let restored: Vec<&str> = out["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["rid"].as_str().unwrap())
+            .collect();
+        assert_eq!(restored, vec![rids[0].as_str()]);
+        assert_eq!(out["skipped"][0]["reason"], "forgotten");
+        assert_eq!(
+            db.get_memory(&rids[1])
+                .unwrap()
+                .unwrap()
+                .consolidation_status,
+            "tombstoned"
+        );
+    }
+
+    #[test]
+    fn additive_members_record_no_prior_and_restore_is_a_no_op() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.6), ("beta fact", 0.5)]);
+        let out = super::summarize_cluster(&db, &rids, "topic", Some(&vec![0.5f32; 8])).unwrap();
+        let summary = out["consolidated_rid"].as_str().unwrap();
+        for rid in &rids {
+            assert_eq!(prior(&db, summary, rid), None);
+        }
+        let out = super::restore_from_consolidation(&db, summary, false).unwrap();
+        assert!(out["restored"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_rejects_a_record_that_is_not_a_summary() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.6)]);
+        assert!(super::restore_from_consolidation(&db, &rids[0], false).is_err());
+        assert!(super::restore_from_consolidation(&db, "no-such-rid", false).is_err());
+    }
+
+    #[test]
+    fn keyed_summary_replays_instead_of_duplicating() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let rids = seed(&db, &[("alpha fact", 0.6), ("beta fact", 0.5)]);
+        let emb = vec![0.5f32; 8];
+        let first =
+            super::summarize_cluster_with_key(&db, &rids, "topic", Some(&emb), "k1").unwrap();
+        assert_eq!(first["idempotent_replay"], false);
+        // Same key, sources named in the other order: the same record.
+        let reversed: Vec<String> = rids.iter().rev().cloned().collect();
+        let second =
+            super::summarize_cluster_with_key(&db, &reversed, "topic", Some(&emb), "k1").unwrap();
+        assert_eq!(second["idempotent_replay"], true);
+        assert_eq!(second["consolidated_rid"], first["consolidated_rid"]);
+        let summaries: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(DISTINCT consolidation_rid) FROM consolidation_members",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(summaries, 1);
+        // Same key, different text: refused, not a second record.
+        assert!(
+            super::summarize_cluster_with_key(&db, &rids, "other topic", Some(&emb), "k1").is_err()
+        );
+        // The unkeyed form keeps its documented behaviour.
+        let unkeyed = super::summarize_cluster(&db, &rids, "topic", Some(&emb)).unwrap();
+        assert_ne!(unkeyed["consolidated_rid"], first["consolidated_rid"]);
     }
 }

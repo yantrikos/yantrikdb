@@ -331,8 +331,44 @@ fn is_prose_run(chunk: &[String]) -> bool {
 ///
 /// Names a caller deliberately created via `relate()` are NEVER judged by this
 /// — that check lives at the call site, which is the only place that knows
-/// provenance.
+/// provenance. A UUID-shaped name (#322) is the one exception by SHAPE: it is
+/// a record id, kept as a claim endpoint but never as a node.
+
+/// Is this name a UUID (8-4-4-4-12 hex, or 32 contiguous hex digits)?
+///
+/// Record ids are UUIDs and `relate()` accepts them as endpoints, so this
+/// shape turns up wherever an entity name is taken from user-supplied ids.
+/// It is the *shape* test only — the full admission rule
+/// (`is_rejected_entity_name`) lives below and applies more than this.
+///
+/// Matching is whole-name and case-insensitive. Bare hex such as `ed25519`,
+/// `face2face`, `A380` or `C0FFEE` is a real name and stays admitted.
+pub(crate) fn is_uuid_shaped(name: &str) -> bool {
+    let n = name.len();
+    if n != 36 && n != 32 {
+        return false;
+    }
+    let mut group = 0usize;
+    for (i, ch) in name.chars().enumerate() {
+        if ch == '-' {
+            // Only the canonical 8-4-4-4-12 layout has separators.
+            if n != 36 || !matches!(i, 8 | 13 | 18 | 23) {
+                return false;
+            }
+            group += 1;
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    (n == 32 && group == 0) || (n == 36 && group == 4)
+}
+
 pub fn is_rejected_entity_name(name: &str) -> bool {
+    if is_uuid_shaped(name) {
+        return true;
+    }
     let toks: Vec<String> = name.split_whitespace().map(|s| s.to_string()).collect();
     if toks.is_empty() {
         return true;
@@ -1418,6 +1454,22 @@ fn is_sentence_opener_with(token: &str, lookup: &dyn Fn(&str) -> Option<CaseStat
 
 // ── Heuristic relation extraction (RFC 006 Phase 1) ──
 
+/// The two modalities this extractor can emit.
+///
+/// They are the producer side of `STATED_MODALITIES` in `engine/graph_ops.rs`:
+/// a claim the extractor mints has to survive the cooperative writer's
+/// validation, so the accepted list is a superset of this one. A test iterates
+/// this constant, which means a third value here fails a test instead of being
+/// refused at write time.
+pub const MODALITY_ASSERTED: &str = "asserted";
+/// Emitted when a modality cue (`reportedly`, `supposedly`, …) sits between
+/// subject and predicate.
+pub const MODALITY_REPORTED: &str = "reported";
+/// Every modality this extractor can produce. Keep in sync with the two
+/// constants above; the test `every_modality_the_extractor_emits_is_accepted`
+/// iterates it.
+pub const EXTRACTOR_MODALITIES: [&str; 2] = [MODALITY_ASSERTED, MODALITY_REPORTED];
+
 /// A candidate relation extracted from text by pattern matching.
 #[derive(Debug, Clone)]
 pub struct RelationCandidate {
@@ -2131,9 +2183,9 @@ fn bind_relations(
                 1
             };
             let modality = if cues.iter().any(|c| is_modality_key(&c.key)) {
-                "reported"
+                MODALITY_REPORTED
             } else {
-                "asserted"
+                MODALITY_ASSERTED
             };
             out.relations.push(RelationCandidate {
                 src: subj_name,
@@ -2173,7 +2225,7 @@ fn bind_relations(
                     rel_type: rel.to_string(),
                     dst: a.name.clone(),
                     polarity: 1,
-                    modality: "asserted".to_string(),
+                    modality: MODALITY_ASSERTED.to_string(),
                     confidence_band: "medium".to_string(),
                     span: Some((
                         seg_start + toks[norm[a.s]].start,
@@ -3830,6 +3882,39 @@ mod entity_admission_tests {
             "Yantrikdb",
         ] {
             assert!(admit_entity(good), "{good:?} was refused");
+        }
+    }
+
+    #[test]
+    fn uuid_shaped_names_are_refused_but_real_hex_names_stay() {
+        // Both layouts, both cases, as a WHOLE name.
+        for rid in [
+            "01a1ee35-1c2d-7a00-9f00-0123456789ab",
+            "01A1EE35-1C2D-7A00-9F00-0123456789AB",
+            "01a1ee351c2d7a009f000123456789ab",
+            "01A1EE351C2D7A009F000123456789AB",
+        ] {
+            assert!(is_uuid_shaped(rid), "{rid:?} not recognised");
+            assert!(is_rejected_entity_name(rid), "{rid:?} admitted as a name");
+            assert!(!admit_entity(rid), "{rid:?} admitted as an entity");
+        }
+        // Hex-looking names are names: only the layout makes an id.
+        for name in ["ed25519", "face2face", "A380", "C0FFEE", "deadbeef"] {
+            assert!(!is_uuid_shaped(name), "{name:?} looks like a UUID");
+            assert!(admit_entity(name), "{name:?} was refused");
+        }
+        // Near misses must not match: the rule is whole-name and exact.
+        for near in [
+            "01a1ee35-1c2d-7a00-9f00-0123456789ab extra",
+            "01a1ee35-1c2d-7a00-9f00-0123456789a",
+            "01a1ee35-1c2d-7a00-9f00-0123456789abc",
+            "01a1ee351c2d7a009f000123456789abc",
+            "01a1ee35_1c2d_7a00_9f00_0123456789ab",
+            "g1a1ee35-1c2d-7a00-9f00-0123456789ab",
+            "01a1ee3-51c2d-7a00-9f00-0123456789ab",
+            "01a1ee35-1c2d-7a00-9f00-0123456789ag",
+        ] {
+            assert!(!is_uuid_shaped(near), "{near:?} matched");
         }
     }
 

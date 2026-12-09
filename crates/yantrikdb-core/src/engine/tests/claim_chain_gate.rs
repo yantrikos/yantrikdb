@@ -36,6 +36,7 @@ fn whys_for(db: &YantrikDB, query: &str, rid: &str) -> Vec<String> {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     resp.results
@@ -63,6 +64,9 @@ fn grounding_marks_cooperative_and_bound_claims() {
             rel_type: "works_at".into(),
             dst: "Google".into(),
             polarity: 1,
+            modality: None,
+            span_start: None,
+            span_end: None,
             valid_from: None,
             valid_to: None,
         }],
@@ -208,6 +212,9 @@ fn enforce_stops_the_pypi_chain_and_keeps_cooperative_evidence() {
                 rel_type: "runs".into(),
                 dst: "0.21.2".into(),
                 polarity: 1,
+                modality: None,
+                span_start: None,
+                span_end: None,
                 valid_from: None,
                 valid_to: None,
             }],

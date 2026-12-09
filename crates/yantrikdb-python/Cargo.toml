@@ -1,6 +1,6 @@
 [package]
 name = "yantrikdb-python"
-version = "0.23.6"
+version = "0.27.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Python bindings for YantrikDB cognitive memory engine"
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 yantrikdb-core = { path = "../yantrikdb-core", package = "yantrikdb" }
 pyo3 = { version = "0.28.3", features = ["extension-module", "multiple-pymethods", "abi3-py310"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde_json = "1"
 
 [features]
