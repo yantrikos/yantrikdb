@@ -47,7 +47,55 @@ this file up to date; contributors are welcome to add an entry under
   `inference`. The facet scan now skips every row a consolidation wrote
   (replacing or additive), and `recall_facets` no longer serves a facet
   whose evidence is a summary, which covers facets already built this way.
-  The source stamped on summaries is unchanged.
+  New summaries are also stamped `inference` now; see Changed.
+
+### Changed
+
+- **Consolidation summaries are stamped `source = 'inference'` (#388).** A
+  summary's text comes from whoever consolidated, often an LLM, not from the
+  user, but plain summaries were stored as `user`. Typed syntheses were
+  already `inference`. Every consolidation path now writes `inference`:
+  replacing (`consolidate_cluster`, `think()`'s consolidation), additive
+  (`summarize_cluster`), and keyed (`summarize_cluster_with_key`). A replica
+  stores the same value, both from the record op and from the consolidate
+  op's own insert. A replica's scoring cache now takes the stored row's source
+  instead of a hard-coded `user`.
+  - **Existing summaries are not migrated.** Rows already stored keep
+    `user`, so a store can hold both. The facet filters from the entry above
+    cover the old rows.
+  - `recall(source="user")` no longer returns new summaries, and
+    `recall(source="inference")` now does. Unfiltered recall is unchanged.
+  - `stats()` counts new summaries under `inference`, and they no longer
+    count toward `unverified_user_source_records`.
+  - A retry of a keyed summary that was written before this change still
+    replays to the same rid. The source is part of the idempotency digest,
+    so the retry reuses the source of the row already stored rather than
+    raising `IdempotencyConflict`.
+
+- **Forgetting a record expires the pending triggers built from it (#389).**
+  `forget` did not touch `trigger_log`, so a pending trigger whose sources
+  included a forgotten record stayed pending. `get_pending_triggers` kept
+  returning it, and with it the forgotten text in `context` (`text_a`,
+  `text_b`, `snippet_a`, `snippet_b`). Only the TTL retired it. Now every
+  pending trigger that names the forgotten record among its sources is set
+  to `expired` in the same transaction as the tombstone. Any one source is
+  enough, since a pairing trigger carries both records' text. This happens
+  on the local forget path and when a replica applies a replicated forget.
+  The row is kept, like a trigger `prune_triggers` expires: it stays in
+  `get_trigger_history` with its context unchanged.
+
+### Added
+
+- **Namespace-scoped pending triggers (#389).**
+  - Rust: `YantrikDB::get_pending_triggers_in(namespace, limit)` and
+    `triggers::get_pending_triggers_in`.
+  - Python: `get_pending_triggers(limit=10, namespace=None)`.
+  - With a namespace, only triggers built from that namespace's records are
+    listed. Source-less, store-wide triggers (`conflict_escalation` and the
+    like) are left out. This is the scope the namespaced session digest
+    already used, and both now share one predicate.
+  - `namespace=None`, the default, is the existing unscoped list, so current
+    callers see no change.
 
 - **A long `record()` through a Python embedder is chunked when it is
   written (#276, #278, by @Huy3ko).** With an embedder attached through

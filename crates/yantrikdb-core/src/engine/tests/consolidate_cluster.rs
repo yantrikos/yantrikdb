@@ -1225,3 +1225,144 @@ fn get_memory_reads_by_rid_including_consolidated() {
     assert_eq!(after.text, "theta one");
     assert_eq!(after.consolidation_status, "consolidated");
 }
+
+fn stored_source(db: &YantrikDB, rid: &str) -> String {
+    db.conn()
+        .query_row(
+            "SELECT source FROM memories WHERE rid = ?1",
+            params![rid],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// #388: a summary's text is the consolidating caller's, never a user turn,
+/// so every consolidation path stamps it `inference` — replacing and
+/// additive, keyed and unkeyed. It used to be `user`, which let a summary
+/// pass as something the user said.
+#[test]
+fn every_summary_is_stamped_inference() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["iota one", "iota two", "iota three", "iota four"]);
+
+    let replacing = crate::consolidate::consolidate_cluster(
+        &db,
+        &rids[..2],
+        "iota replacing summary",
+        Some(&vec_seed(9.0, 8)),
+    )
+    .unwrap();
+    let additive = crate::consolidate::summarize_cluster(
+        &db,
+        &rids[2..3],
+        "iota additive summary",
+        Some(&vec_seed(9.1, 8)),
+    )
+    .unwrap();
+    let keyed = crate::consolidate::summarize_cluster_with_key(
+        &db,
+        &rids[3..],
+        "iota keyed summary",
+        Some(&vec_seed(9.2, 8)),
+        "iota-key",
+    )
+    .unwrap();
+
+    for out in [&replacing, &additive, &keyed] {
+        let rid = out["consolidated_rid"].as_str().unwrap();
+        assert_eq!(stored_source(&db, rid), "inference", "summary {out}");
+        let mem = db.get_memory(rid).unwrap().unwrap();
+        assert_eq!(mem.source, "inference", "summary {out}");
+    }
+    // The sources themselves keep the source they were written with.
+    assert_eq!(stored_source(&db, &rids[0]), "user");
+}
+
+/// #388: the source is part of the idempotency digest. A keyed summary
+/// written before the change is stored `user`, with a claim digested under
+/// `user`; an honest retry of it after the change must still replay to the
+/// same rid instead of failing as a changed payload.
+#[test]
+fn a_keyed_summary_stored_as_user_still_replays() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["kappa one", "kappa two"]);
+    let text = "kappa summary";
+    let emb = vec_seed(9.3, 8);
+
+    // The metadata and clock the engine derives for this cluster, built from
+    // the sources' stored clocks (exact REALs). Read back from a stored
+    // summary instead, the floats would go through a JSON text round trip,
+    // which is not always bit-exact, and the digest would drift by an ULP.
+    let mut sorted = rids.clone();
+    sorted.sort();
+    let clocks: Vec<f64> = sorted
+        .iter()
+        .map(|rid| {
+            db.conn()
+                .query_row(
+                    "SELECT created_at FROM memories WHERE rid = ?1",
+                    params![rid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    let first = clocks.iter().copied().fold(f64::INFINITY, f64::min);
+    let created_at = clocks.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let meta = serde_json::json!({
+        "consolidated_from": sorted,
+        "evidence_ids": sorted,
+        "cluster_size": 2,
+        "first_mention_at": first,
+        "evidence_span_end_at": created_at,
+    });
+    // Same keys as a summary this engine writes for the cluster: the
+    // reconstruction is the engine's own metadata, not a guess.
+    let current =
+        crate::consolidate::summarize_cluster_with_key(&db, &rids, text, Some(&emb), "kappa-now")
+            .unwrap();
+    let current_meta = db
+        .get_memory(current["consolidated_rid"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .metadata;
+    let mut keys: Vec<&String> = current_meta.as_object().unwrap().keys().collect();
+    keys.sort();
+    let mut ours: Vec<&String> = meta.as_object().unwrap().keys().collect();
+    ours.sort();
+    assert_eq!(keys, ours);
+
+    // The row a pre-#388 engine wrote for key `kappa-old`: same payload,
+    // stamped `user`, through the same keyed write the summary path uses.
+    let legacy_rid = db
+        .record_with_idempotency_sync_only(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &meta,
+            &emb,
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+            Some("summarize-v1:kappa-old"),
+            Some(created_at),
+            None,
+            crate::payload_digest::PayloadVariant::Consolidation,
+        )
+        .unwrap();
+
+    let replay =
+        crate::consolidate::summarize_cluster_with_key(&db, &rids, text, Some(&emb), "kappa-old")
+            .expect("an honest retry of a pre-#388 keyed summary must replay");
+    assert_eq!(
+        replay["consolidated_rid"].as_str(),
+        Some(legacy_rid.as_str())
+    );
+    assert_eq!(replay["idempotent_replay"], serde_json::json!(true));
+    // Not migrated: the stored row keeps the source it was written with.
+    assert_eq!(stored_source(&db, &legacy_rid), "user");
+}

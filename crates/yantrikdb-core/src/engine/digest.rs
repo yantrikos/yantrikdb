@@ -342,9 +342,7 @@ impl YantrikDB {
         match config.namespace.as_deref() {
             Some(ns) => {
                 let conn = self.conn();
-                let scope_predicate = "EXISTS (SELECT 1 FROM trigger_source_rids tsr \
-                     JOIN memories m ON m.rid = tsr.rid \
-                     WHERE tsr.trigger_id = t.trigger_id AND m.namespace = ?1)";
+                let scope_predicate = crate::triggers::TRIGGER_NAMESPACE_SCOPE;
                 let mut stmt = conn.prepare(&format!(
                     "SELECT t.trigger_id, t.trigger_type, t.urgency, t.reason \
                      FROM trigger_log t WHERE t.status = 'pending' AND {scope_predicate} \
