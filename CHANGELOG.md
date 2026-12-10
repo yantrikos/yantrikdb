@@ -8,6 +8,16 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **Standing-instruction facets work on an encrypted store (#387).**
+  `extract_standing_instructions` judged `memories.text` as stored, which on
+  an encrypted store is ciphertext, so every directive was counted as
+  `rejected_non_directive` and no facet was ever written. The scan now
+  decrypts each candidate first. `recall_facets` decrypts the facet text
+  before it merges repeated directives and returns them; it used to return
+  ciphertext. The facet itself is still written through the sealed path.
+
 ## 0.27.0 — 2026-12-08
 
 ### Security
