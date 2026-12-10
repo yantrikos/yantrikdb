@@ -678,7 +678,10 @@ RELEASES = {
     "maintain_source_turn_backfill": lambda db, c: db.maintain_source_turn_backfill(),
     "integrity_check": lambda db, c: db.integrity_check(),
     "oplog_plaintext_rows": lambda db, c: db.oplog_plaintext_rows(),
-    "memory_plaintext_rows": lambda db, c: db.memory_plaintext_rows(),
+    # witnessed by its own test below, on an encrypted store: on the
+    # plaintext store every other witness uses it returns 0 without
+    # touching SQLite, too briefly to be seen (seen on the arm64 runner)
+    "memory_plaintext_rows": None,
     # settings stored in the database
     "set_status_read_policy": lambda db, c: db.set_status_read_policy(True),
     "synthesis_fanout_cap": lambda db, c: db.synthesis_fanout_cap(),
@@ -908,6 +911,22 @@ def test_rechunk_long_records_releases_the_gil(tmp_path):
             store.record(f"long record {i} " + "and more words about topic %d " % i * 30)
         assert store.detect_embedder_window() is not None
         assert _seen_during(lambda: store.rechunk_long_records()) >= 1
+    finally:
+        store.close()
+
+
+@needs_a_second_cpu
+def test_memory_plaintext_rows_releases_the_gil(tmp_path):
+    # #398: the check scans every memory row of an encrypted store, so it
+    # is witnessed on one with rows to scan.
+    store = YantrikDB(os.path.join(str(tmp_path), "sealed.db"), DIM,
+                      encryption_key=bytes(range(32)))
+    try:
+        store.set_embedder(Emb(), allow_unverified_embedder=True)
+        for i in range(400):
+            store.record(f"sealed record {i} about topic {i % 11} " + "words " * 40)
+        assert store.memory_plaintext_rows() == 0
+        assert _seen_during(lambda: store.memory_plaintext_rows()) >= 1
     finally:
         store.close()
 
