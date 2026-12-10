@@ -679,6 +679,19 @@ impl YantrikDB {
         crate::triggers::get_pending_triggers(self, limit)
     }
 
+    /// Pending triggers sorted by urgency, scoped to `namespace` the way the
+    /// session digest scopes them: a trigger is listed when one of its source
+    /// records is in `namespace`; source-less (global) triggers are listed
+    /// only when `namespace` is `None`, which is exactly
+    /// [`Self::get_pending_triggers`].
+    pub fn get_pending_triggers_in(
+        &self,
+        namespace: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PersistedTrigger>> {
+        crate::triggers::get_pending_triggers_in(self, namespace, limit)
+    }
+
     /// Get trigger history with optional type filter.
     pub fn get_trigger_history(
         &self,
