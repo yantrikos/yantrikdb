@@ -618,6 +618,237 @@ fn batch_rechunk_embeds_many_records_per_call() {
     assert_eq!(db.stats(None).unwrap().chunk_vectors as usize, vectors);
 }
 
+// ── caller-supplied windows (#276): a caller that embeds outside the
+// engine hands the window vectors over at write time ──
+
+/// A store whose window was probed through a caller-side embedder (the
+/// engine has none of its own, like a Python `set_embedder` store), plus
+/// that embedder.
+fn caller_embedder_store(dim: usize) -> (YantrikDB, TruncatingEmbedder) {
+    let db = YantrikDB::new(":memory:", dim).unwrap();
+    let probe = TruncatingEmbedder { window: 400, dim };
+    db.detect_embedder_window_with(|text: &str| {
+        probe
+            .embed(text)
+            .map_err(|e| crate::YantrikDbError::Inference(e.to_string()))
+    })
+    .unwrap()
+    .expect("truncation");
+    (db, probe)
+}
+
+/// `(head vector, windows)` for `text`, laid out under `window` the way
+/// a caller embedding outside the engine does it.
+fn caller_windows(
+    probe: &TruncatingEmbedder,
+    text: &str,
+    window: usize,
+) -> (Vec<f32>, Vec<(usize, Vec<f32>)>) {
+    let head = probe.embed(text).unwrap();
+    let chunks = YantrikDB::chunk_ranges_for_window(text, window)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (a, b))| (i + 1, probe.embed(&text[a..b]).unwrap()))
+        .collect();
+    (head, chunks)
+}
+
+fn record_with_windows(
+    db: &YantrikDB,
+    text: &str,
+    head: &[f32],
+    chunks: &[(usize, Vec<f32>)],
+    window: usize,
+) -> crate::error::Result<String> {
+    db.record_with_idempotency_and_chunks(
+        text,
+        "episodic",
+        0.5,
+        0.0,
+        604_800.0,
+        &serde_json::json!({}),
+        head,
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+        None,
+        None,
+        chunks,
+        window,
+    )
+}
+
+fn record_vector(db: &YantrikDB, text: &str, v: &[f32]) -> String {
+    db.record(
+        text,
+        "episodic",
+        0.5,
+        0.0,
+        604_800.0,
+        &serde_json::json!({}),
+        v,
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap()
+}
+
+fn vector_recall(db: &YantrikDB, q: &[f32], k: usize) -> Vec<crate::types::RecallResult> {
+    db.recall(
+        q, k, None, None, false, false, None, true, None, None, None, None, None, false, None, None,
+    )
+    .unwrap()
+}
+
+fn stored_chunk_rows(db: &YantrikDB) -> i64 {
+    db.conn()
+        .query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn caller_supplied_windows_make_the_tail_findable_at_write_time() {
+    // dim 256 for the same collision reason as the record_text test above.
+    let (db, probe) = caller_embedder_store(256);
+    let window = db.chunk_window().expect("probed");
+    // Decoys shaped like the long record's head, so its head vector alone
+    // cannot win a query made from its tail.
+    for i in 0..5 {
+        let decoy = format!("{}{i}", "the quick brown fox sits idle. ".repeat(11));
+        record_vector(&db, &decoy, &probe.embed(&decoy).unwrap());
+    }
+    let text = long_text_with_tail(TAIL);
+    let (head, chunks) = caller_windows(&probe, &text, window);
+    assert!(chunks.len() > 1 && chunks.len() < crate::vector::chunk::MAX_CHUNKS);
+    let rid = record_with_windows(&db, &text, &head, &chunks, window).unwrap();
+
+    // Windows exist straight after the write, no backfill.
+    assert_eq!(stored_chunk_rows(&db), chunks.len() as i64);
+    assert_eq!(db.stats(None).unwrap().embedder_chunked_writes, 1);
+
+    // Vector lane only: no query text, so the keyword lane cannot answer.
+    let hits = vector_recall(&db, &probe.embed(TAIL).unwrap(), 3);
+    assert_eq!(
+        hits.first().map(|r| r.rid.as_str()),
+        Some(rid.as_str()),
+        "a tail-only query must find the record at rank 1"
+    );
+    let (a, b) = hits[0].best_span.expect("long record carries a span");
+    assert!(
+        hits[0].text[a..b].contains("ZURICH-QUANTUM-9"),
+        "the span must land on the window that matched, got {a}..{b}"
+    );
+    // A backfill finds nothing left to do: write and backfill share geometry.
+    assert_eq!(
+        db.rechunk_long_records_with(|t: &str| probe
+            .embed(t)
+            .map_err(|e| crate::YantrikDbError::Inference(e.to_string())))
+            .unwrap(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn malformed_caller_windows_are_refused_before_any_write() {
+    let (db, probe) = caller_embedder_store(32);
+    let window = db.chunk_window().unwrap();
+    let text = long_text_with_tail(TAIL);
+    let (head, chunks) = caller_windows(&probe, &text, window);
+
+    // Indices must be exactly 1..=n.
+    let mut zero_based = chunks.clone();
+    for (i, c) in zero_based.iter_mut().enumerate() {
+        c.0 = i;
+    }
+    assert!(matches!(
+        record_with_windows(&db, &text, &head, &zero_based, window).unwrap_err(),
+        crate::YantrikDbError::InvalidEmbedding {
+            path: "record#chunk",
+            ..
+        }
+    ));
+    // Every window vector meets the embedding contract.
+    let mut wrong_dim = chunks.clone();
+    wrong_dim[0].1.push(0.0);
+    assert!(matches!(
+        record_with_windows(&db, &text, &head, &wrong_dim, window).unwrap_err(),
+        crate::YantrikDbError::InvalidEmbedding {
+            path: "record#chunk",
+            ..
+        }
+    ));
+    let mut non_finite = chunks;
+    non_finite[0].1[0] = f32::NAN;
+    assert!(record_with_windows(&db, &text, &head, &non_finite, window).is_err());
+
+    assert_eq!(
+        db.stats(None).unwrap().active_memories,
+        0,
+        "nothing written"
+    );
+    assert_eq!(stored_chunk_rows(&db), 0);
+}
+
+#[test]
+fn windows_that_do_not_match_the_stored_geometry_are_dropped_for_the_backfill() {
+    let (db, probe) = caller_embedder_store(32);
+    let window = db.chunk_window().unwrap();
+    let embed = |t: &str| {
+        probe
+            .embed(t)
+            .map_err(|e| crate::YantrikDbError::Inference(e.to_string()))
+    };
+
+    // Laid out under a window the engine no longer chunks under.
+    let text = long_text_with_tail(TAIL);
+    let stale = window + 64;
+    let (head, chunks) = caller_windows(&probe, &text, stale);
+    record_with_windows(&db, &text, &head, &chunks, stale).unwrap();
+    // The right window, but not the engine's window count for this text.
+    let text2 = format!("2 {text}");
+    let (head2, mut chunks2) = caller_windows(&probe, &text2, window);
+    chunks2.pop();
+    record_with_windows(&db, &text2, &head2, &chunks2, window).unwrap();
+    // The engine's ingest sanitizer cuts a leaked tool-call tail, so the
+    // stored text is not the text the windows were laid out over.
+    let text3 = format!("3 {text}</text>\n<parameter name=\"memory_type\">episodic");
+    let (head3, chunks3) = caller_windows(&probe, &text3, window);
+    record_with_windows(&db, &text3, &head3, &chunks3, window).unwrap();
+
+    assert_eq!(db.stats(None).unwrap().active_memories, 3);
+    assert_eq!(
+        stored_chunk_rows(&db),
+        0,
+        "a window set laid out for other geometry must not be stored"
+    );
+    assert_eq!(db.stats(None).unwrap().embedder_chunked_writes, 0);
+    // All three are head-only, so the backfill mints them under the
+    // engine's own geometry.
+    let (records, _) = db.rechunk_long_records_with(embed).unwrap();
+    assert_eq!(records, 3);
+}
+
+#[test]
+fn queued_route_drops_caller_windows_without_failing_the_write() {
+    // During a reembed cutover the record goes to the oplog and is
+    // materialized under the NEW embedder; old-space windows have no place
+    // there (the cutover deletes every chunk row in the same unit).
+    let (db, probe) = caller_embedder_store(32);
+    let window = db.chunk_window().unwrap();
+    let text = long_text_with_tail(TAIL);
+    let (head, chunks) = caller_windows(&probe, &text, window);
+    db.write_router.switch_to_queueing();
+    let rid = record_with_windows(&db, &text, &head, &chunks, window).unwrap();
+    assert!(!rid.is_empty());
+    assert_eq!(stored_chunk_rows(&db), 0);
+    assert_eq!(db.stats(None).unwrap().embedder_chunked_writes, 0);
+}
+
 // ── #277: chunk rows minted under the old (head-clustered) capped
 // geometry are dropped at open and rebuilt by the backfill ──
 

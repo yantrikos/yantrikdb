@@ -6,7 +6,8 @@ type PyObject = pyo3::Py<pyo3::PyAny>;
 use crate::py_types::*;
 
 use super::{
-    map_err, plan_embed, py_vector, query_plan, run_detached, EmbedPlan, PyReranker, PyYantrikDB,
+    map_err, plan_embed, plan_windows, py_vector, query_plan, run_detached, EmbedPlan, PyReranker,
+    PyYantrikDB,
 };
 
 /// 0.13 token diet (`snippets=True`): replace each long result's text
@@ -153,8 +154,20 @@ impl PyYantrikDB {
         // vector generation the engine cannot reproduce — same drift hazard the
         // guard existed for, still real on that path only).
         enum Prepared {
-            With { emb: Vec<f32>, key: Option<String> },
-            Text { key: Option<String> },
+            With {
+                emb: Vec<f32>,
+                key: Option<String>,
+            },
+            Text {
+                key: Option<String>,
+            },
+            /// A Python-embedder vector plus the text's window vectors, laid
+            /// out under `window` (#276).
+            Windowed {
+                emb: Vec<f32>,
+                chunks: Vec<(usize, Vec<f32>)>,
+                window: usize,
+            },
         }
         let (db, prepared) = Self::planned(slf, |snapshot| {
             // An explicit embedding outranks every embedder: it is the
@@ -182,13 +195,22 @@ impl PyYantrikDB {
                      engine embedder (bundled/named).",
                 ));
             }
-            match plan_embed(py, snapshot, &text)? {
-                EmbedPlan::Ready(emb) => Ok(Prepared::With { emb, key: None }),
+            let emb = match plan_embed(py, snapshot, &text)? {
+                EmbedPlan::Ready(emb) => emb,
                 // Unreachable today (the engine-embedder snapshot returned
                 // above); kept so the match stays total if plan_embed's
                 // routing grows a native arm for this snapshot shape.
-                EmbedPlan::Native(_) => Ok(Prepared::Text { key: None }),
-            }
+                EmbedPlan::Native(_) => return Ok(Prepared::Text { key: None }),
+            };
+            // Windows (#276): see `plan_windows`.
+            Ok(match plan_windows(py, snapshot, &text)? {
+                Some((chunks, window)) => Prepared::Windowed {
+                    emb,
+                    chunks,
+                    window,
+                },
+                None => Prepared::With { emb, key: None },
+            })
         })?;
 
         // Release the GIL for the engine call (#271): since #303 a write
@@ -213,6 +235,28 @@ impl PyYantrikDB {
                 emotional_state.as_deref(),
                 key.as_deref(),
                 created_at,
+            ),
+            Prepared::Windowed {
+                emb,
+                chunks,
+                window,
+            } => db.record_with_idempotency_and_chunks(
+                &text,
+                &memory_type,
+                importance,
+                valence,
+                half_life,
+                &meta,
+                &emb,
+                &namespace,
+                certainty,
+                &domain,
+                &source,
+                emotional_state.as_deref(),
+                None,
+                created_at,
+                &chunks,
+                window,
             ),
             Prepared::Text { key } => db.record_text_with_idempotency(
                 &text,
@@ -501,7 +545,17 @@ impl PyYantrikDB {
         created_at: Option<f64>,
     ) -> PyResult<String> {
         let py = slf.py();
-        let (db, plan) = Self::planned(slf, |e| plan_embed(py, e, text))?;
+        // A Python embedder's vector comes with the text's window vectors
+        // (#276, see `plan_windows`); the engine's own embedder chunks inside
+        // record_text itself.
+        let (db, (plan, windows)) = Self::planned(slf, |e| {
+            let plan = plan_embed(py, e, text)?;
+            let windows = match plan {
+                EmbedPlan::Ready(_) => plan_windows(py, e, text)?,
+                EmbedPlan::Native(_) => None,
+            };
+            Ok((plan, windows))
+        })?;
 
         let meta = match metadata {
             Some(d) => py_to_json(&d.as_any())?,
@@ -512,23 +566,28 @@ impl PyYantrikDB {
         // idempotency surfaces are used because they carry `created_at` (see
         // record()'s docstring for the historical-import contract).
         run_detached(py, db, move |db| match plan {
-            // The caller's Python embedder produced the vector.
-            EmbedPlan::Ready(emb) => db.record_with_idempotency(
-                text,
-                memory_type,
-                importance,
-                valence,
-                half_life,
-                &meta,
-                &emb,
-                namespace,
-                certainty,
-                domain,
-                source,
-                emotional_state,
-                None,
-                created_at,
-            ),
+            // The caller's Python embedder produced the vector and windows.
+            EmbedPlan::Ready(emb) => {
+                let (chunks, window) = windows.unwrap_or_default();
+                db.record_with_idempotency_and_chunks(
+                    text,
+                    memory_type,
+                    importance,
+                    valence,
+                    half_life,
+                    &meta,
+                    &emb,
+                    namespace,
+                    certainty,
+                    domain,
+                    source,
+                    emotional_state,
+                    None,
+                    created_at,
+                    &chunks,
+                    window,
+                )
+            }
             // The engine's embedder: let the engine embed, as record() does.
             // Its record_text path snapshots the search generation, embeds,
             // and retries if a re-embed cutover lands mid-embed; embedding

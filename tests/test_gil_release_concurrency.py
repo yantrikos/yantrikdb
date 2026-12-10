@@ -1135,9 +1135,12 @@ def test_set_embedder_named_beside_a_rechunk_does_not_deadlock(tmp_path, calls_b
     try:
         emb = _SlowTruncEmb()
         db.set_embedder(emb, allow_unverified_embedder=True)
-        assert db.detect_embedder_window() is not None
+        # Written BEFORE the probe, so they have no windows yet and the
+        # backfill has work to do: once a window is known, record() mints
+        # the windows at write time (#276).
         for i in range(30):
             db.record(f"long record {i} " + "and more words about the harbour " * 40)
+        assert db.detect_embedder_window() is not None
         if calls_back:
             emb.db = db
         out = {}

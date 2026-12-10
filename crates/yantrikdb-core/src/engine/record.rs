@@ -187,6 +187,107 @@ impl YantrikDB {
             emotional_state,
             idempotency_key,
             created_at,
+            &[],
+            true,
+            None,
+            crate::payload_digest::PayloadVariant::Record,
+        )
+    }
+
+    /// `record_with_idempotency` for a caller that embeds **outside** the engine
+    /// but knows the window geometry — the write-path counterpart to
+    /// `rechunk_long_records`.
+    ///
+    /// `chunks` is `(chunk_idx, window_vector)` with an index starting at 1
+    /// (chunk 0 is `embedding`, the head vector), one vector per range of
+    /// [`YantrikDB::chunk_ranges_for_window`]`(text, chunk_window)`, where
+    /// `chunk_window` is the [`YantrikDB::chunk_window`] the caller laid the
+    /// windows out under. The engine cannot derive these itself: a
+    /// Python-side embedder has no engine identity to probe, so the caller
+    /// that owns it must hand them over. Without them a record longer than
+    /// the window is stored with its tail in no vector at all until a
+    /// backfill runs.
+    ///
+    /// Malformed windows (indices not exactly `1..=n`, or a vector that
+    /// fails the embedding contract) are refused like a malformed
+    /// `embedding`. Windows that are well formed but laid out for a text or
+    /// window other than the one the engine stores under are DROPPED, not
+    /// refused, and the record is written head-only: `chunk_window` is no
+    /// longer the probed window (a re-probe landed in between), the window
+    /// count does not match the engine's plan, or the engine's ingest
+    /// sanitizer changed the text. Snippets index stored windows by ordinal
+    /// into the geometry recomputed from the stored text, so a mismatched
+    /// set would point them at the wrong region. A head-only record has no
+    /// chunk rows, so `rechunk_long_records*` mints its windows later.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_idempotency_and_chunks(
+        &self,
+        text: &str,
+        memory_type: &str,
+        importance: f64,
+        valence: f64,
+        half_life: f64,
+        metadata: &serde_json::Value,
+        embedding: &[f32],
+        namespace: &str,
+        certainty: f64,
+        domain: &str,
+        source: &str,
+        emotional_state: Option<&str>,
+        idempotency_key: Option<&str>,
+        created_at: Option<f64>,
+        chunks: &[(usize, Vec<f32>)],
+        chunk_window: usize,
+    ) -> Result<String> {
+        self.foreign_commit_precheck()?;
+        for (i, (idx, v)) in chunks.iter().enumerate() {
+            if *idx != i + 1 {
+                return Err(crate::error::YantrikDbError::InvalidEmbedding {
+                    path: "record#chunk",
+                    index: None,
+                    reason: format!("window {i} has chunk_idx {idx}; expected {}", i + 1),
+                });
+            }
+            crate::validate::validate_embedding("record#chunk", v, self.embedding_dim)?;
+        }
+        let chunks = if chunks.is_empty() {
+            chunks
+        } else {
+            let stored = sanitize::sanitize_tool_call_artifacts(text);
+            let planned = match self.known_window() {
+                Some(w) if w == chunk_window => self.chunk_plan(&stored).map_or(0, |r| r.len()),
+                _ => 0,
+            };
+            if stored.as_ref() != text || planned != chunks.len() {
+                tracing::debug!(
+                    supplied = chunks.len(),
+                    planned,
+                    chunk_window,
+                    sanitized = stored.as_ref() != text,
+                    "record_with_idempotency_and_chunks: windows do not match the stored \
+                     geometry; writing head-only (rechunk_long_records mints them)"
+                );
+                &[]
+            } else {
+                chunks
+            }
+        };
+        self.record_with_idempotency_routed(
+            text,
+            memory_type,
+            importance,
+            valence,
+            half_life,
+            metadata,
+            embedding,
+            namespace,
+            certainty,
+            domain,
+            source,
+            emotional_state,
+            idempotency_key,
+            created_at,
+            chunks,
             true,
             None,
             crate::payload_digest::PayloadVariant::Record,
@@ -231,6 +332,7 @@ impl YantrikDB {
             emotional_state,
             idempotency_key,
             created_at,
+            &[],
             false,
             synthesis,
             digest_variant,
@@ -254,6 +356,7 @@ impl YantrikDB {
         emotional_state: Option<&str>,
         idempotency_key: Option<&str>,
         created_at: Option<f64>,
+        chunks: &[(usize, Vec<f32>)],
         allow_queued_route: bool,
         synthesis: Option<&SynthesisAdmission>,
         // #330: which payload shape decides idempotency. `Consolidation`
@@ -400,6 +503,22 @@ impl YantrikDB {
             // Queueing state — take the queued path. Reembed cutover
             // is in flight; writes go to oplog and the post-swap
             // materializer applies them under the new embedder.
+            //
+            // Caller-supplied windows (`record_with_idempotency_and_chunks`)
+            // are DROPPED here, on purpose. They are vectors in the OLD
+            // embedder's space, laid out under the OLD embedder's window,
+            // and the cutover deletes every chunk row in the same unit as
+            // the swap (reembed.rs) for exactly that reason. The record
+            // materializes head-only, like every other record after a
+            // cutover, until the new embedder's window is probed and
+            // `rechunk_long_records*` runs.
+            if !chunks.is_empty() {
+                tracing::debug!(
+                    windows = chunks.len(),
+                    "record: reembed cutover in flight; caller-supplied window vectors \
+                     dropped (old embedder space); the record materializes head-only"
+                );
+            }
             return self.record_queued(
                 text,
                 memory_type,
@@ -421,6 +540,11 @@ impl YantrikDB {
         }
         // guard is held; RAII Drop at function exit decrements inflight.
         let guard = sync_guard.unwrap();
+        // A caller-supplied window set is an overflow HANDLED, counted the
+        // way `record_text` counts its own chunked writes.
+        if !chunks.is_empty() {
+            self.note_chunked_write();
+        }
 
         // **Issue #41 brainstorm-4 §1.** Load SearchState AFTER the
         // guard is acquired. With the guard held, reembed cannot
@@ -447,8 +571,10 @@ impl YantrikDB {
             embedding,
             // Caller-supplied vector: the engine cannot know the
             // text/vector relationship, so it never chunks here —
-            // `record_text()` is the chunking entry.
-            &[],
+            // `record_text()` is the chunking entry, and
+            // `record_with_idempotency_and_chunks` is the entry for a caller
+            // that embeds outside the engine but knows the window geometry.
+            chunks,
             namespace,
             certainty,
             domain,

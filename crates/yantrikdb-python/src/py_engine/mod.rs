@@ -1451,6 +1451,12 @@ pub(crate) struct EmbedderSnapshot {
     pub(crate) embedder: Option<PyObject>,
     /// Whether the engine has an embedder of its own.
     pub(crate) native: bool,
+    /// The probed window the engine chunks under (`YantrikDB::chunk_window`),
+    /// for a binding that embeds a long text's windows itself (#276): the
+    /// plan lays them out under this window and hands it back with the
+    /// vectors, so the engine drops a set laid out under a window a
+    /// re-probe has since replaced.
+    pub(crate) chunk_window: Option<usize>,
     epoch: u64,
 }
 
@@ -1575,6 +1581,40 @@ pub(crate) fn plan_embed<'a>(
     Err(PyRuntimeError::new_err(
         "No embedder configured. Pass an embedder to YantrikDB() or call set_embedder().",
     ))
+}
+
+/// A long text's window vectors, made with the caller-attached Python
+/// embedder for a write that embeds outside the engine (#276): `(windows,
+/// window)`, or `None` when nothing is to be added (no Python embedder, no
+/// probed window, or the text fits in one window).
+///
+/// The engine never sees a Python embedder, so it cannot chunk such a write
+/// itself, and the tail of a long record sat in no vector until someone ran
+/// `rechunk_long_records()`. The GEOMETRY still comes from the engine (the
+/// probed window and `chunk_ranges_for_window`), so a write and a later
+/// backfill mint the same windows; only the vectors are made here. Called
+/// inside a [`PyYantrikDB::planned`] closure, next to the record's own
+/// `encode()`, with nothing of the store held. The window goes back to the
+/// engine with the vectors, which drops a set laid out under a window a
+/// re-probe has since replaced.
+pub(crate) fn plan_windows(
+    py: Python<'_>,
+    snapshot: &EmbedderSnapshot,
+    text: &str,
+) -> PyResult<Option<(Vec<(usize, Vec<f32>)>, usize)>> {
+    let (Some(embedder), Some(window)) = (snapshot.embedder.as_ref(), snapshot.chunk_window) else {
+        return Ok(None);
+    };
+    let ranges = YantrikDB::chunk_ranges_for_window(text, window);
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+    let mut windows = Vec::with_capacity(ranges.len());
+    for (i, (a, b)) in ranges.into_iter().enumerate() {
+        let out = embedder.call_method1(py, "encode", (&text[a..b],))?;
+        windows.push((i + 1, py_vector(py, &out)?));
+    }
+    Ok(Some((windows, window)))
 }
 
 /// The usual query shape: a vector the caller passed wins, else `text` is
@@ -1795,6 +1835,7 @@ impl PyYantrikDB {
                 EmbedderSnapshot {
                     embedder: this.embedder.as_ref().map(|e| e.clone_ref(py)),
                     native: db.has_embedder(),
+                    chunk_window: db.chunk_window(),
                     epoch: this.embedder_epoch,
                 }
             };

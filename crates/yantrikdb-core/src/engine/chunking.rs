@@ -125,6 +125,23 @@ pub(crate) type ChunkVectors = Vec<(usize, Vec<f32>)>;
 /// A record's window byte ranges, as `chunk::chunk_ranges` returns them.
 type ChunkRanges = Vec<(usize, usize)>;
 
+/// The chunk plan for `text` under a known `window`: byte ranges for
+/// windows 1.., or `None` when the text fits in one window or the
+/// geometry yields nothing. The one geometry every write path shares:
+/// the engine's own (`chunk_plan`) and a caller that embeds outside the
+/// engine (`YantrikDB::chunk_ranges_for_window`).
+pub(crate) fn plan_ranges(text: &str, window: usize) -> Option<ChunkRanges> {
+    if text.len() <= window {
+        return None;
+    }
+    let ranges = chunk::chunk_ranges(text, window);
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges)
+    }
+}
+
 impl YantrikDB {
     /// Persist the probed window so a restart does not silently
     /// deactivate chunking. Best-effort: the window is an optimization
@@ -193,19 +210,7 @@ impl YantrikDB {
     /// when chunking does not apply (no window known, text fits, or
     /// geometry yields nothing).
     pub(crate) fn chunk_plan(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        let window = match self.embedder_window_chars.load(Ordering::Relaxed) {
-            0 | NO_TRUNCATION => return None,
-            n => n,
-        };
-        if text.len() <= window {
-            return None;
-        }
-        let ranges = chunk::chunk_ranges(text, window);
-        if ranges.is_empty() {
-            None
-        } else {
-            Some(ranges)
-        }
+        plan_ranges(text, self.known_window()?)
     }
 
     /// The window used for snippet-span geometry (engine/snippet.rs):
@@ -351,7 +356,7 @@ impl YantrikDB {
     }
 
     /// The probed window, when chunking applies at all.
-    fn known_window(&self) -> Option<usize> {
+    pub(crate) fn known_window(&self) -> Option<usize> {
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => None,
             n => Some(n),
