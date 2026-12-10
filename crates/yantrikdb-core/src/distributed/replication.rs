@@ -546,16 +546,25 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                 .is_some_and(|value| !value.is_null());
             let additive = op.payload["additive"].as_bool().unwrap_or(false);
             if !typed_synthesis && !consolidated_rid.is_empty() && !text.is_empty() {
-                let synthesis_descriptor: Option<(Option<String>, Option<String>, Option<String>)> =
-                    db.conn()
-                        .query_row(
-                            "SELECT synthesis_state, synthesis_axis, synthesis_granularity \
+                // #388: the cache row mirrors the durable row's source. It
+                // was hard-coded `user`, so a replica's recall source filter
+                // disagreed with the stored row until restart.
+                #[allow(clippy::type_complexity)]
+                let synthesis_descriptor: Option<(
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                )> = db
+                    .conn()
+                    .query_row(
+                        "SELECT synthesis_state, synthesis_axis, synthesis_granularity, source \
                          FROM memories WHERE rid = ?1",
-                            params![consolidated_rid],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                if let Some((synthesis_state, synthesis_axis, synthesis_granularity)) =
+                        params![consolidated_rid],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((synthesis_state, synthesis_axis, synthesis_granularity, row_source)) =
                     synthesis_descriptor
                 {
                     db.cache_insert(
@@ -578,7 +587,7 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                                 .to_string(),
                             certainty: 0.8,
                             domain: "general".to_string(),
-                            source: "user".to_string(),
+                            source: row_source,
                             emotional_state: None,
                         },
                     );
@@ -1275,14 +1284,17 @@ fn materialize_consolidate(
         let ts = crate::time::now_secs();
 
         let namespace = payload["namespace"].as_str().unwrap_or("default");
+        // #388: the source the origin stamped. An op from an engine that did
+        // not carry `record_source` keeps the column default it always got.
+        let source = payload["record_source"].as_str().unwrap_or("user");
         // v50: preserve the completeness marker across this stamped apply.
         let marker_prior = crate::engine::thread::marker_snapshot(conn)?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO memories \
              (rid, type, text, created_at, updated_at, importance, \
               half_life, last_access, valence, metadata, namespace, \
-              event_time_min, event_time_max, source_turn, confidence_basis) \
-             VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              event_time_min, event_time_max, source_turn, confidence_basis, source) \
+             VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 consolidated_rid,
                 text,
@@ -1301,6 +1313,7 @@ fn materialize_consolidate(
                 source_turn,
                 // #319 confidence_basis.
                 confidence_basis,
+                source,
             ],
         )?;
         // v50 replay repair: fill NULL only, never overwrite (see
@@ -3293,6 +3306,74 @@ mod tests {
             })
             .unwrap();
         assert!(count >= 2); // At least 2 source_rids
+    }
+
+    /// #388: a summary's source survives the hop — on the durable row and
+    /// in the replica's scoring cache, which the recall source filter reads.
+    /// The cache used to be hard-coded `user`.
+    #[test]
+    fn a_replicated_summary_keeps_its_inference_source() {
+        let a = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
+        let rids: Vec<String> = ["mem1", "mem2"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                a.record(
+                    t,
+                    "episodic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &empty_meta(),
+                    &vec_seed(1.0 + i as f32 * 0.1, 8),
+                    "default",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let out = crate::consolidate::consolidate_cluster(
+            &a,
+            &rids,
+            "summary of mem1 and mem2",
+            Some(&vec_seed(3.0, 8)),
+        )
+        .unwrap();
+        let summary_rid = out["consolidated_rid"].as_str().unwrap().to_string();
+        let ops = extract_ops_since(&a.conn(), None, None, None, 1000).unwrap();
+
+        let source_on = |db: &YantrikDB| -> String {
+            db.conn()
+                .query_row(
+                    "SELECT source FROM memories WHERE rid = ?1",
+                    params![summary_rid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // Every op, in order: the summary's record op lands first.
+        let b = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+        apply_ops(&b, &ops).unwrap();
+        assert_eq!(source_on(&b), "inference");
+        assert_eq!(
+            b.scoring_cache
+                .read()
+                .get(&summary_rid)
+                .map(|r| r.source.clone()),
+            Some("inference".to_string()),
+            "the replica's cache must agree with the durable row"
+        );
+
+        // The consolidate op alone: its own insert of the summary row must
+        // carry the stamped source instead of the column default.
+        let consolidate_op = ops.iter().find(|o| o.op_type == "consolidate").unwrap();
+        let c = YantrikDB::new_with_actor(":memory:", 8, "C").unwrap();
+        apply_ops(&c, std::slice::from_ref(consolidate_op)).unwrap();
+        assert_eq!(source_on(&c), "inference");
     }
 
     /// Regression test for issue #13 (yantrikos/yantrikdb-server).
