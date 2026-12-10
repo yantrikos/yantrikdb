@@ -140,7 +140,7 @@ fn events_from_py(events: &Bound<'_, PyAny>) -> PyResult<Vec<yantrikdb_core::Sys
     let mut checked = 0usize;
     for (i, item) in items.enumerate() {
         let item = item?;
-        let dict = item.downcast::<PyDict>().map_err(|_| {
+        let dict = item.cast::<PyDict>().map_err(|_| {
             PyValueError::new_err(format!(
                 "events[{i}]: expected a dict, got {}",
                 item.get_type()
