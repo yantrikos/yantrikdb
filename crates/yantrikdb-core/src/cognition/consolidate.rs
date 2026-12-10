@@ -1471,24 +1471,32 @@ fn commit_consolidation(
         }
 
         let idempotency_key = effective_idempotency_key.as_deref();
-        let record_source = if synthesis.is_some() {
-            "inference"
-        } else {
-            "user"
-        };
-        let preexisting_rid: Option<String> = if let Some(key) = idempotency_key {
+        let preexisting: Option<(String, String)> = if let Some(key) = idempotency_key {
             db.conn()
                 .query_row(
-                    "SELECT rid FROM memories \
+                    "SELECT rid, source FROM memories \
                      WHERE origin_actor = ?1 AND namespace = ?2 \
                        AND idempotency_key = ?3 LIMIT 1",
                     rusqlite::params![db.actor_id(), cluster_namespace, key],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
         } else {
             None
         };
+        // #388: every row a consolidation writes holds the consolidating
+        // caller's text (often an LLM's), never a user turn, so it is stamped
+        // `inference`. Typed syntheses always were; plain summaries used to be
+        // `user`, which let a summary pass as something the user said.
+        // A retry of a keyed write replays the source its stored row carries:
+        // the source is part of the idempotency digest, so a summary keyed
+        // before this change (stored `user`) would otherwise turn an honest
+        // retry into an IdempotencyConflict. Stored rows are not migrated.
+        let record_source: &str = match &preexisting {
+            Some((_, stored_source)) => stored_source.as_str(),
+            None => "inference",
+        };
+        let preexisting_rid: Option<String> = preexisting.as_ref().map(|(rid, _)| rid.clone());
 
         // The vector the FromText embedder produced for the summary text
         // (the longest text it is asked to embed; chunk windows are
