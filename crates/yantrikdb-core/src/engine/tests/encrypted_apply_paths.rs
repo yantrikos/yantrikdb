@@ -92,7 +92,7 @@ fn queued_reembed_drain_seals_the_row_on_an_encrypted_store() {
             0.5,
             0.0,
             604800.0,
-            &serde_json::json!({"note": CANARY}),
+            &serde_json::json!({"note": CANARY, "fact_key": "queued/sealed"}),
             "default",
             0.8,
             "general",
@@ -102,6 +102,11 @@ fn queued_reembed_drain_seals_the_row_on_an_encrypted_store() {
         .unwrap();
     drain(&db);
     assert_sealed_and_readable(&db, &rid, &text);
+    // The drain stamps the v56 column from the plaintext it seals.
+    assert_eq!(
+        db.fact_key_heads("queued/sealed", "default").unwrap(),
+        vec![rid]
+    );
 }
 
 #[test]

@@ -1183,7 +1183,8 @@ impl YantrikDB {
         // #319: confidence_basis from the same value, via the shared
         // extractor (the write gate's parse site).
         let confidence_basis = crate::provenance::confidence_basis_column_value(&metadata);
-        // v56: fact_key from the same value, same caveat.
+        // v56: fact_key from the same plaintext value (#398: now stamped on
+        // encrypted stores too).
         let fact_key = crate::fact_key::fact_key_column_value(&metadata);
         let metadata_is_plaintext = metadata.is_object();
 
