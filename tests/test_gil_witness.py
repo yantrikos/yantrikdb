@@ -901,9 +901,11 @@ def test_rechunk_long_records_releases_the_gil(tmp_path):
     store = YantrikDB(os.path.join(str(tmp_path), "rechunk.db"), DIM)
     try:
         store.set_embedder(TruncEmb(), allow_unverified_embedder=True)
-        assert store.detect_embedder_window() is not None
+        # Written BEFORE the probe, so the backfill has work to do: once a
+        # window is known, record() mints the windows at write time (#276).
         for i in range(40):
             store.record(f"long record {i} " + "and more words about topic %d " % i * 30)
+        assert store.detect_embedder_window() is not None
         assert _seen_during(lambda: store.rechunk_long_records()) >= 1
     finally:
         store.close()

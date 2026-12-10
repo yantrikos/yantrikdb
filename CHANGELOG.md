@@ -8,6 +8,27 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **A long `record()` through a Python embedder is chunked when it is
+  written (#276, #278, by @Huy3ko).** With an embedder attached through
+  `set_embedder(obj)`, `record()` stored only the head vector, so the tail
+  of a record longer than the probed window was in no vector until
+  `rechunk_long_records()` ran. The wrapper now embeds the text's windows
+  next to the record's own vector, under the engine's geometry, so a write
+  and a later backfill mint the same windows.
+  - New Rust API for a caller that embeds outside the engine:
+    `YantrikDB::chunk_window()`, `YantrikDB::chunk_ranges_for_window()` and
+    `record_with_idempotency_and_chunks(..., chunks, chunk_window)`.
+    Malformed window vectors are refused. A window set laid out for other
+    geometry (a re-probed window, a different window count, or text the
+    ingest sanitizer changed) is dropped and the record is written
+    head-only, so the backfill mints its windows.
+  - During a reembed cutover the record is queued and the windows are
+    dropped, as the cutover drops every chunk row; this is now stated in
+    the code and logged at debug level.
+  - An explicit `embedding=` is still written without windows.
+
 ## 0.27.0 — 2026-12-08
 
 ### Security

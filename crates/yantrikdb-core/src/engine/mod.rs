@@ -2881,14 +2881,26 @@ impl YantrikDB {
         Ok(n.max(0) as u64)
     }
 
-    /// Window ranges for `text` under the probed embedder window — the geometry
-    /// a caller that embeds **outside** the engine needs in order to supply
-    /// window vectors to `record_with_idempotency_and_chunks`.
+    /// The probed embedder window the write path chunks under, in chars;
+    /// `None` when no window is known (unprobed, or probed and found not to
+    /// truncate), in which case nothing is chunked.
     ///
-    /// Empty when no window is known, or when the text fits in a single window
-    /// (in which case chunk 0 is the whole record and there is nothing to add).
-    pub fn chunk_ranges(&self, text: &str) -> Vec<(usize, usize)> {
-        self.chunk_plan(text).unwrap_or_default()
+    /// For a caller that embeds **outside** the engine and supplies window
+    /// vectors to `record_with_idempotency_and_chunks`: read the window once,
+    /// lay the windows out with [`chunk_ranges_for_window`](Self::chunk_ranges_for_window),
+    /// embed them, and pass the same window back with the vectors, so the
+    /// engine can refuse vectors laid out under a window that has since
+    /// changed.
+    pub fn chunk_window(&self) -> Option<usize> {
+        self.known_window()
+    }
+
+    /// Window ranges 1.. of `text` under `window` — the same geometry the
+    /// engine's own write path and `rechunk_long_records` mint. Byte ranges
+    /// on `char` boundaries. Empty when the text fits in one window (chunk 0,
+    /// the record's own vector, then covers all of it).
+    pub fn chunk_ranges_for_window(text: &str, window: usize) -> Vec<(usize, usize)> {
+        chunking::plan_ranges(text, window).unwrap_or_default()
     }
 
     /// Whether a runtime embedder is configured. Derives from
