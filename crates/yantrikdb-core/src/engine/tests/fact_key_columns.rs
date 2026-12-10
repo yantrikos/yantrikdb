@@ -400,6 +400,7 @@ fn correct_can_name_a_fact_and_refuses_an_invalid_key() {
     assert_eq!(census_violations(&db.conn()), 0);
 }
 
+#[cfg(feature = "bundled-embedder")]
 #[test]
 fn correct_with_reembed_stamps_the_key() {
     let db = YantrikDB::with_default(":memory:").unwrap();
