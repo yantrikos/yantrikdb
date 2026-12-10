@@ -1208,20 +1208,71 @@ pub fn filter_and_persist_triggers(
     Ok(persisted)
 }
 
+/// #389: expire every pending trigger that names `rid` among its source
+/// records. Called in the same transaction that tombstones `rid`, by the
+/// local forget path and by the replicated forget alike, so a trigger built
+/// from a forgotten record stops being listed as pending. ANY source, not all:
+/// a pairing trigger carries both records' text in its `context`, so
+/// forgetting one side is enough to retire it. The row is kept with
+/// `status = 'expired'`, as `prune_triggers` keeps the triggers it retires,
+/// and stays in the trigger history. Returns how many triggers it expired.
+pub(crate) fn expire_triggers_for_forgotten(
+    conn: &rusqlite::Connection,
+    rid: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE trigger_log SET status = 'expired' \
+         WHERE status = 'pending' \
+           AND trigger_id IN (SELECT trigger_id FROM trigger_source_rids WHERE rid = ?1)",
+        params![rid],
+    )?)
+}
+
+/// The namespace scope for a pending trigger `t`, with the namespace bound
+/// to `?1`: a trigger belongs to a namespace when one of its source records
+/// does. Source-less triggers (operational alerts such as
+/// `conflict_escalation`) belong to no namespace and appear only in the
+/// unscoped view. Shared by the session digest and
+/// [`get_pending_triggers_in`] so the two scopes cannot drift.
+pub(crate) const TRIGGER_NAMESPACE_SCOPE: &str = "EXISTS (SELECT 1 FROM trigger_source_rids tsr \
+     JOIN memories m ON m.rid = tsr.rid \
+     WHERE tsr.trigger_id = t.trigger_id AND m.namespace = ?1)";
+
 /// Query persisted triggers from trigger_log.
 pub fn get_pending_triggers(db: &YantrikDB, limit: usize) -> Result<Vec<PersistedTrigger>> {
+    get_pending_triggers_in(db, None, limit)
+}
+
+/// Pending triggers, most urgent first. `namespace = None` lists every
+/// pending trigger (the unscoped view, unchanged); `Some(ns)` lists only the
+/// triggers scoped to `ns` by [`TRIGGER_NAMESPACE_SCOPE`], the same scope
+/// the session digest applies (#389).
+pub fn get_pending_triggers_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    limit: usize,
+) -> Result<Vec<PersistedTrigger>> {
     let conn = db.conn();
-    let mut stmt = conn.prepare(
-        "SELECT trigger_id, trigger_type, urgency, status, reason, suggested_action, \
-         source_rids, context, created_at, delivered_at, acknowledged_at, acted_at, expires_at \
-         FROM trigger_log \
-         WHERE status = 'pending' \
-         ORDER BY urgency DESC \
-         LIMIT ?1",
-    )?;
+    let columns = "SELECT t.trigger_id, t.trigger_type, t.urgency, t.status, t.reason, \
+         t.suggested_action, t.source_rids, t.context, t.created_at, t.delivered_at, \
+         t.acknowledged_at, t.acted_at, t.expires_at FROM trigger_log t";
+    let (sql, args): (String, Vec<rusqlite::types::Value>) = match namespace {
+        None => (
+            format!("{columns} WHERE t.status = 'pending' ORDER BY t.urgency DESC LIMIT ?1"),
+            vec![(limit as i64).into()],
+        ),
+        Some(ns) => (
+            format!(
+                "{columns} WHERE t.status = 'pending' AND {TRIGGER_NAMESPACE_SCOPE} \
+                 ORDER BY t.urgency DESC LIMIT ?2"
+            ),
+            vec![ns.to_string().into(), (limit as i64).into()],
+        ),
+    };
+    let mut stmt = conn.prepare(&sql)?;
 
     let rows = stmt
-        .query_map(params![limit as i64], |row| {
+        .query_map(rusqlite::params_from_iter(args), |row| {
             let source_rids_str: String = row.get("source_rids")?;
             let context_str: String = row.get("context")?;
             Ok(PersistedTrigger {
@@ -1724,6 +1775,186 @@ mod tests {
 
         let again = db.prune_triggers(false, 64).unwrap();
         assert_eq!(again.expired_stale, 0, "pruning is idempotent");
+    }
+
+    fn record_in(db: &YantrikDB, text: &str, namespace: &str, seed: f32) -> String {
+        db.record(
+            text,
+            "semantic",
+            0.9,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &vec_seed(seed, 8),
+            namespace,
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    /// A pairing trigger shaped like `check_redundancy`'s: it carries both
+    /// records' text in `context`.
+    fn pair_trigger(db: &YantrikDB, a: &str, b: &str) -> Trigger {
+        let text = |rid: &str| db.get_memory(rid).unwrap().unwrap().text;
+        Trigger {
+            trigger_type: "redundancy".to_string(),
+            reason: format!("{a} and {b} are near-duplicates"),
+            urgency: 0.5,
+            source_rids: vec![a.to_string(), b.to_string()],
+            suggested_action: "consolidate".to_string(),
+            context: HashMap::from([
+                ("text_a".to_string(), serde_json::json!(text(a))),
+                ("text_b".to_string(), serde_json::json!(text(b))),
+            ]),
+        }
+    }
+
+    fn single_trigger(rid: &str) -> Trigger {
+        Trigger {
+            trigger_type: "decay_review".to_string(),
+            reason: format!("{rid} is decaying"),
+            urgency: 0.8,
+            source_rids: vec![rid.to_string()],
+            suggested_action: "review".to_string(),
+            context: HashMap::new(),
+        }
+    }
+
+    fn status_of(db: &YantrikDB, trigger_id: &str) -> String {
+        db.conn()
+            .query_row(
+                "SELECT status FROM trigger_log WHERE trigger_id = ?1",
+                params![trigger_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// #389: forgetting ONE record of a pair retires the pair's pending
+    /// trigger — it carries that record's text — and leaves unrelated
+    /// triggers alone. The row is expired, not deleted or blanked: the
+    /// history keeps it.
+    #[test]
+    fn forgetting_one_record_of_a_pair_expires_its_pending_trigger() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let a = record_in(&db, "SECRET-CANARY bank PIN hint", "probe", 1.0);
+        let b = record_in(&db, "SECRET-CANARY bank PIN hint!", "probe", 1.01);
+        let c = record_in(&db, "an unrelated record", "probe", 2.0);
+        let pair = persist_trigger(&db, &pair_trigger(&db, &a, &b), now())
+            .unwrap()
+            .unwrap();
+        let other = persist_trigger(&db, &single_trigger(&c), now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(get_pending_triggers(&db, 10).unwrap().len(), 2);
+
+        assert!(db.forget(&a).unwrap());
+
+        let pending: Vec<String> = get_pending_triggers(&db, 10)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.trigger_id)
+            .collect();
+        assert_eq!(pending, vec![other.clone()]);
+        assert!(
+            !serde_json::to_string(&get_pending_triggers(&db, 10).unwrap())
+                .unwrap()
+                .contains("SECRET-CANARY"),
+            "forgotten text is still listed as pending"
+        );
+        assert_eq!(status_of(&db, &pair), "expired");
+        assert_eq!(status_of(&db, &other), "pending");
+        let history = get_trigger_history(&db, Some("redundancy"), 10).unwrap();
+        assert_eq!(history.len(), 1, "expired, not deleted");
+        assert_eq!(history[0].context["text_a"], "SECRET-CANARY bank PIN hint");
+    }
+
+    /// #389: a follower applying the forget retires the trigger too, in
+    /// `materialize_forget`, without any trigger op from the leader.
+    #[test]
+    fn a_replicated_forget_expires_the_trigger_on_the_follower() {
+        use crate::replication::{apply_ops, extract_ops_since};
+
+        let leader = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
+        let a = record_in(&leader, "SECRET-CANARY bank PIN hint", "probe", 1.0);
+        let b = record_in(&leader, "SECRET-CANARY bank PIN hint!", "probe", 1.01);
+        let pair = persist_trigger(&leader, &pair_trigger(&leader, &a, &b), now())
+            .unwrap()
+            .unwrap();
+
+        let follower = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+        let before = extract_ops_since(&leader.conn(), None, None, None, 1000).unwrap();
+        apply_ops(&follower, &before).unwrap();
+        assert_eq!(get_pending_triggers(&follower, 10).unwrap().len(), 1);
+
+        assert!(leader.forget(&b).unwrap());
+        let ops = extract_ops_since(&leader.conn(), None, None, None, 1000).unwrap();
+        let forget_op: Vec<_> = ops.into_iter().filter(|o| o.op_type == "forget").collect();
+        assert_eq!(forget_op.len(), 1);
+        apply_ops(&follower, &forget_op).unwrap();
+
+        assert!(get_pending_triggers(&follower, 10).unwrap().is_empty());
+        assert_eq!(status_of(&follower, &pair), "expired");
+    }
+
+    /// #389: the namespace-scoped listing uses the digest's scope — a trigger
+    /// belongs to the namespace of its source records, and source-less global
+    /// triggers appear only unscoped. `None` is the unscoped listing.
+    #[test]
+    fn pending_triggers_scoped_to_a_namespace() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let one = record_in(&db, "record in ns-one", "ns-one", 1.0);
+        let two = record_in(&db, "record in ns-two", "ns-two", 2.0);
+        let t_one = persist_trigger(&db, &single_trigger(&one), now())
+            .unwrap()
+            .unwrap();
+        let t_two = persist_trigger(&db, &single_trigger(&two), now())
+            .unwrap()
+            .unwrap();
+        let global = Trigger {
+            trigger_type: "conflict_escalation".to_string(),
+            reason: "26 open conflicts need attention".to_string(),
+            urgency: 1.0,
+            source_rids: vec![],
+            suggested_action: "review_conflicts".to_string(),
+            context: HashMap::new(),
+        };
+        let t_global = persist_trigger(&db, &global, now()).unwrap().unwrap();
+
+        let ids = |ns: Option<&str>| -> Vec<String> {
+            let mut v: Vec<String> = get_pending_triggers_in(&db, ns, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.trigger_id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(Some("ns-one")), vec![t_one.clone()]);
+        assert_eq!(ids(Some("ns-two")), vec![t_two.clone()]);
+        assert!(ids(Some("ns-none")).is_empty());
+
+        let mut all = vec![t_one, t_two, t_global];
+        all.sort();
+        assert_eq!(ids(None), all);
+        let mut unscoped: Vec<String> = get_pending_triggers(&db, 10)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.trigger_id)
+            .collect();
+        unscoped.sort();
+        assert_eq!(unscoped, all, "namespace=None is the existing listing");
+
+        // The scoped limit applies after the scope, as in the digest.
+        assert_eq!(
+            get_pending_triggers_in(&db, Some("ns-one"), 0)
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]

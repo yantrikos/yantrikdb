@@ -726,6 +726,11 @@ impl YantrikDB {
                 rows.collect::<std::result::Result<_, _>>()?
             };
             tx.execute("DELETE FROM memory_chunks WHERE rid = ?1", params![rid])?;
+            // #389: a pending trigger built from this record would keep
+            // listing its text. Unconditional (idempotent), so a trigger that
+            // was persisted against an already-tombstoned record is retired
+            // by the next forget of it too.
+            crate::triggers::expire_triggers_for_forgotten(&tx, rid)?;
 
             let invalidated_syntheses = if was_newly_tombstoned {
                 Self::invalidate_synthesis_dependents_in_tx(&tx, rid)?

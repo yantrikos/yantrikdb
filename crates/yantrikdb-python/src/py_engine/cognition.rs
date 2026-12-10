@@ -134,10 +134,19 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.dismiss_trigger(trigger_id))
     }
 
-    #[pyo3(signature = (limit=10))]
-    fn get_pending_triggers(slf: &Bound<'_, Self>, limit: usize) -> PyResult<Vec<PyObject>> {
+    /// `namespace=None` lists every pending trigger, as before. A namespace
+    /// lists only triggers built from that namespace's records; source-less
+    /// global triggers are left out, as the scoped session digest does (#389).
+    #[pyo3(signature = (limit=10, namespace=None))]
+    fn get_pending_triggers(
+        slf: &Bound<'_, Self>,
+        limit: usize,
+        namespace: Option<String>,
+    ) -> PyResult<Vec<PyObject>> {
         let py = slf.py();
-        let triggers = Self::detached(slf, |db| db.get_pending_triggers(limit))?;
+        let triggers = Self::detached(slf, |db| {
+            db.get_pending_triggers_in(namespace.as_deref(), limit)
+        })?;
         triggers
             .iter()
             .map(|t| persisted_trigger_to_dict(py, t))

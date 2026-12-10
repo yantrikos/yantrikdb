@@ -1221,6 +1221,9 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
          WHERE target_rid = ?1 AND status = 'active'",
         params![rid],
     )?;
+    // #389: the follower retires the forgotten record's pending triggers in
+    // the same transaction, as the leader's tombstone_inner does.
+    crate::triggers::expire_triggers_for_forgotten(&tx, rid)?;
     tx.commit()?;
 
     // HNSW vec index removal is handled by the materialize_op dispatcher

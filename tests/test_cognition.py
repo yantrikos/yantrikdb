@@ -127,6 +127,28 @@ class TestTriggerLifecycle:
         t = [t for t in pending if t["trigger_id"] == trigger_id][0]
         assert t["status"] == "pending"
 
+    def test_get_pending_triggers_namespace(self, db):
+        """#389: namespace= scopes the pending list the way the session digest
+        does; namespace=None (the default) is the unscoped list. Forgetting a
+        source record expires its pending trigger."""
+        a = [1.0] + [0.0] * (DIM - 1)
+        b = [1.0, 0.001] + [0.0] * (DIM - 2)
+        rid_a = db.record("SECRET-CANARY pin hint", embedding=a, namespace="probe", importance=0.9)
+        db.record("SECRET-CANARY pin hint!", embedding=b, namespace="probe", importance=0.9)
+        db.think({"run_consolidation": False, "run_conflict_scan": True})
+
+        scoped = db.get_pending_triggers(limit=50, namespace="probe")
+        assert [t["trigger_type"] for t in scoped] == ["redundancy"]
+        assert db.get_pending_triggers(limit=50, namespace="elsewhere") == []
+        unscoped = {t["trigger_id"] for t in db.get_pending_triggers(limit=50)}
+        assert scoped[0]["trigger_id"] in unscoped
+        assert unscoped == {t["trigger_id"] for t in db.get_pending_triggers(50, None)}
+
+        assert db.forget(rid_a) is True
+        assert db.get_pending_triggers(limit=50, namespace="probe") == []
+        history = db.get_trigger_history(trigger_type="redundancy", limit=50)
+        assert [h["status"] for h in history] == ["expired"]
+
     def test_deliver_trigger(self, db):
         trigger_id = self._create_trigger(db)
         assert db.deliver_trigger(trigger_id) is True

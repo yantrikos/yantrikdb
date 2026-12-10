@@ -72,6 +72,31 @@ this file up to date; contributors are welcome to add an entry under
     so the retry reuses the source of the row already stored rather than
     raising `IdempotencyConflict`.
 
+- **Forgetting a record expires the pending triggers built from it (#389).**
+  `forget` did not touch `trigger_log`, so a pending trigger whose sources
+  included a forgotten record stayed pending. `get_pending_triggers` kept
+  returning it, and with it the forgotten text in `context` (`text_a`,
+  `text_b`, `snippet_a`, `snippet_b`). Only the TTL retired it. Now every
+  pending trigger that names the forgotten record among its sources is set
+  to `expired` in the same transaction as the tombstone. Any one source is
+  enough, since a pairing trigger carries both records' text. This happens
+  on the local forget path and when a replica applies a replicated forget.
+  The row is kept, like a trigger `prune_triggers` expires: it stays in
+  `get_trigger_history` with its context unchanged.
+
+### Added
+
+- **Namespace-scoped pending triggers (#389).**
+  - Rust: `YantrikDB::get_pending_triggers_in(namespace, limit)` and
+    `triggers::get_pending_triggers_in`.
+  - Python: `get_pending_triggers(limit=10, namespace=None)`.
+  - With a namespace, only triggers built from that namespace's records are
+    listed. Source-less, store-wide triggers (`conflict_escalation` and the
+    like) are left out. This is the scope the namespaced session digest
+    already used, and both now share one predicate.
+  - `namespace=None`, the default, is the existing unscoped list, so current
+    callers see no change.
+
 ## 0.27.0 — 2026-12-08
 
 ### Security
