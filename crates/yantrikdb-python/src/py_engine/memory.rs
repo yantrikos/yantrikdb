@@ -1293,6 +1293,24 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.unlink(source_rid, target_rid, &lt))
     }
 
+    /// v56 named facts: the current version(s) of the fact named `key` in
+    /// `namespace`: active records with that `fact_key` that nothing
+    /// supersedes, newest first. Normally one rid; more mean two writers
+    /// raced (supersede them all on the next write); empty when the key
+    /// names nothing. A key is written as `metadata["fact_key"]` on
+    /// `record()`. Raises ValueError for a key outside
+    /// `[a-z0-9][a-z0-9._/-]{2,127}` (after lowercasing).
+    #[pyo3(signature = (key, namespace="default"))]
+    fn fact_key_heads(slf: &Bound<'_, Self>, key: &str, namespace: &str) -> PyResult<Vec<String>> {
+        // Closed is reported before the argument error, as elsewhere (#271).
+        let db = Self::engine_handle(slf)?;
+        // A bad key is the caller's argument error: ValueError, not the
+        // RuntimeError the engine's InvalidInput maps to.
+        let key = yantrikdb_core::fact_key::normalize_fact_key(key)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        run_detached(slf.py(), db, |db| db.fact_key_heads(&key, namespace))
+    }
+
     /// Traverse links from `rid`. `direction` is "outbound" | "inbound" |
     /// "both"; `link_type` filters to one type (None = all). Returns a list
     /// of dicts {rid, link_type, created_at, direction}.

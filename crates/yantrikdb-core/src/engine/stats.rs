@@ -1183,6 +1183,8 @@ impl YantrikDB {
         // #319: confidence_basis from the same value, via the shared
         // extractor (the write gate's parse site).
         let confidence_basis = crate::provenance::confidence_basis_column_value(&metadata);
+        // v56: fact_key from the same value, same caveat.
+        let fact_key = crate::fact_key::fact_key_column_value(&metadata);
         let metadata_is_plaintext = metadata.is_object();
 
         let embedding_generation: i64 = state.generation as i64;
@@ -1204,9 +1206,9 @@ impl YantrikDB {
                   half_life, last_access, valence, metadata, namespace, \
                   certainty, domain, source, emotional_state, embedding_generation, \
                   idempotency_key, origin_actor, event_time_min, event_time_max, \
-                  source_turn, confidence_basis) \
+                  source_turn, confidence_basis, fact_key) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                         ?18, ?19, ?20, ?21, ?22, ?23)",
+                         ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     rid,
                     memory_type,
@@ -1234,6 +1236,8 @@ impl YantrikDB {
                     source_turn,
                     // #319 confidence_basis.
                     confidence_basis,
+                    // v56 fact_key.
+                    fact_key,
                 ],
             )?;
             if let Some(prior) = marker_prior {

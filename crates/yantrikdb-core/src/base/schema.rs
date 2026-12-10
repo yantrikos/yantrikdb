@@ -24,7 +24,9 @@
 // v51 adds the self-mined relation template tables (learned_relation_patterns +
 // support), fed by cooperative claims and applied by the materializer.
 // v52 adds token_case_stats, the store's own lexicon for entity admission.
-pub const SCHEMA_VERSION: i32 = 55;
+// v56 adds memories.fact_key (named facts, base::fact_key) and its partial
+// lookup index.
+pub const SCHEMA_VERSION: i32 = 56;
 
 pub const SCHEMA_SQL: &str = "
 -- Memory records: the source of truth
@@ -153,6 +155,13 @@ CREATE TABLE IF NOT EXISTS memories (
     -- meta `source_turn_backfill_complete` marker, not assumed.
     source_turn INTEGER,
 
+    -- v56: named facts. The writer-declared key of the fact this record is
+    -- a version of, mirrored from metadata JSON `fact_key` by every writer
+    -- that persists the metadata column (base::fact_key is the single
+    -- source: validated, lowercased). Plaintext on encrypted stores too,
+    -- like namespace and domain. NULL for records that name no fact.
+    fact_key TEXT,
+
     -- v32 (structural query / list_records): indexed generated columns that
     -- extract JSON metadata fields for typed enumeration without scanning the
     -- opaque metadata blob. VIRTUAL = computed on read; the secondary index
@@ -194,6 +203,10 @@ CREATE INDEX IF NOT EXISTS idx_memories_event_time
 -- created_at) narrowing for plain chronological scans over the column.
 CREATE INDEX IF NOT EXISTS idx_memories_source_turn
     ON memories(namespace, created_at, source_turn);
+-- v56: keyed head lookup (YantrikDB::fact_key_heads). Partial: only the
+-- few records that name a fact are indexed.
+CREATE INDEX IF NOT EXISTS idx_memories_fact_key
+    ON memories(namespace, fact_key) WHERE fact_key IS NOT NULL;
 
 -- v37 (Item 4a): actor-scoped durable idempotency claims. The
 -- `INSERT ... ON CONFLICT` on the PK is the serialization point for same-key
@@ -3411,4 +3424,14 @@ pub const MIGRATE_V54_TO_V55: &str = "
 -- restore_from_consolidation refuses them unless the caller opts into the
 -- inferred value.
 ALTER TABLE consolidation_members ADD COLUMN prior_importance REAL;
+";
+
+pub const MIGRATE_V55_TO_V56: &str = "
+-- v56: named facts. A writer names the fact a record is a version of
+-- (metadata.fact_key, base::fact_key); every write path mirrors it here so
+-- the current version is found by an indexed lookup instead of recall.
+-- Existing rows stay NULL: no record named a fact before v56.
+ALTER TABLE memories ADD COLUMN fact_key TEXT;
+CREATE INDEX IF NOT EXISTS idx_memories_fact_key
+    ON memories(namespace, fact_key) WHERE fact_key IS NOT NULL;
 ";

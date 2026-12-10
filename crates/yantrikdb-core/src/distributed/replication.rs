@@ -885,6 +885,11 @@ fn materialize_record(
     let confidence_basis = payload
         .get("metadata")
         .and_then(crate::provenance::confidence_basis_column_value);
+    // v56: fact_key from the same payload metadata (lenient: a follower
+    // applies what the origin wrote).
+    let fact_key = payload
+        .get("metadata")
+        .and_then(crate::fact_key::fact_key_column_value);
 
     if rid.is_empty() {
         return Ok(SynthesisStateChanges::default()); // Can't materialize without a rid
@@ -1009,9 +1014,9 @@ fn materialize_record(
           certainty, domain, source, emotional_state, idempotency_key, origin_actor, \
           synthesis_axis, synthesis_granularity, synthesis_logical_key, \
           synthesis_evidence_version, synthesis_generation_hlc, synthesis_state, \
-          event_time_min, event_time_max, source_turn, confidence_basis) \
+          event_time_min, event_time_max, source_turn, confidence_basis, fact_key) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             rid,
             mem_type,
@@ -1055,6 +1060,8 @@ fn materialize_record(
             source_turn,
             // #319: confidence_basis from the payload metadata above.
             confidence_basis,
+            // v56: fact_key from the payload metadata above.
+            fact_key,
         ],
     )?;
     // v50 replay repair: when the row already existed (OR IGNORE no-op —
@@ -1077,6 +1084,14 @@ fn materialize_record(
                 "UPDATE memories SET confidence_basis = ?1 \
                  WHERE rid = ?2 AND confidence_basis IS NULL",
                 params![basis, rid],
+            )?;
+        }
+        // v56: the same fill-NULL-only repair for fact_key.
+        if let Some(key) = fact_key.as_deref() {
+            tx.execute(
+                "UPDATE memories SET fact_key = ?1 \
+                 WHERE rid = ?2 AND fact_key IS NULL",
+                params![key, rid],
             )?;
         }
     }

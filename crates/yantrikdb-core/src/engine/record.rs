@@ -407,7 +407,11 @@ impl YantrikDB {
         // describing events from December 2023 to April 2024. See
         // base::datetext for why extraction is deterministic and what it
         // deliberately refuses to parse.
-        let metadata_owned = crate::base::datetext::merge_event_dates(metadata, text);
+        let mut metadata_owned = crate::base::datetext::merge_event_dates(metadata, text);
+        // v56 named facts: refuse an invalid `fact_key` before any side
+        // effect, and store the canonical (lowercased) form so the JSON and
+        // the column agree.
+        crate::fact_key::canonicalize_fact_key_in(&mut metadata_owned)?;
         let metadata = &metadata_owned;
         // v0.7.23: coerce a blank namespace to the canonical default so no
         // consumer persists an unscoped "" partition. Shadows the param so
@@ -651,6 +655,9 @@ impl YantrikDB {
         // column holds exactly the validated declared basis (canonical
         // form), or NULL when the record declares none.
         let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
+        // v56 named facts: the fact_key column, from the SAME plaintext value
+        // (already validated and canonicalized above).
+        let fact_key = crate::fact_key::fact_key_column_value(metadata);
         // Chunked embeddings: encrypt the window vectors up front (CPU
         // work outside the conn lock), mint their index keys once.
         let stored_chunks: Vec<(usize, String, Vec<u8>)> = chunks
@@ -911,9 +918,9 @@ impl YantrikDB {
                   idempotency_key, origin_actor, synthesis_axis, synthesis_granularity, \
                   synthesis_logical_key, synthesis_evidence_version, synthesis_generation_hlc, \
                   synthesis_state, event_time_min, event_time_max, source_turn, \
-                  confidence_basis) \
+                  confidence_basis, fact_key) \
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
                 params![
                     rid,
                     memory_type,
@@ -952,6 +959,8 @@ impl YantrikDB {
                     source_turn,
                     // #319: confidence_basis, same plaintext value.
                     confidence_basis,
+                    // v56: fact_key, same plaintext value.
+                    fact_key,
                 ],
             )?;
             crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -1381,13 +1390,18 @@ impl YantrikDB {
         // downstream that record() would use it: the digest (so a keyed
         // retry across surfaces is the SAME payload, not a false conflict),
         // the stored row, and the replicated op payload.
+        // v56: each item's `fact_key` is validated and canonicalized here,
+        // before any side effect, exactly as record() does.
         let merged_metas: Vec<serde_json::Value> = inputs
             .iter()
             .zip(sanitized_texts.iter())
             .map(|(input, text)| {
-                crate::base::datetext::merge_event_dates(&input.metadata, text.as_ref())
+                let mut md =
+                    crate::base::datetext::merge_event_dates(&input.metadata, text.as_ref());
+                crate::fact_key::canonicalize_fact_key_in(&mut md)?;
+                Ok(md)
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         // ── 4a.6d-2b: per-item idempotency, prevalidated with everything else ──
         //
@@ -1788,6 +1802,8 @@ impl YantrikDB {
                 // the shared extractor (the write gate's parse site).
                 let confidence_basis =
                     crate::provenance::confidence_basis_column_value(&merged_metas[idx]);
+                // v56: fact_key from the same plaintext value.
+                let fact_key = crate::fact_key::fact_key_column_value(&merged_metas[idx]);
 
                 // **Issue #41 brainstorm-4 §6.** v28 embedding_generation
                 // stamped from the batch's snapshot.
@@ -1800,9 +1816,9 @@ impl YantrikDB {
                       half_life, last_access, valence, metadata, namespace, \
                       certainty, domain, source, emotional_state, embedding_generation, \
                       idempotency_key, origin_actor, event_time_min, event_time_max, \
-                      source_turn, confidence_basis) \
+                      source_turn, confidence_basis, fact_key) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                             ?18, ?19, ?20, ?21, ?22, ?23)",
+                             ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                     params![rid, input.memory_type, stored_text, stored_emb, ts, ts,
                             calibrated, input.half_life, ts, input.valence, stored_meta,
                             namespaces[idx], input.certainty, input.domain, input.source,
@@ -1818,7 +1834,9 @@ impl YantrikDB {
                             // v50 source turn.
                             source_turn,
                             // #319 confidence_basis.
-                            confidence_basis],
+                            confidence_basis,
+                            // v56 fact_key.
+                            fact_key],
                 )?;
                 crate::engine::thread::marker_restore(&conn, &marker_prior)?;
 
@@ -2337,6 +2355,9 @@ impl YantrikDB {
         // declared basis carried forward — canonicalized by the same parse
         // the write gate uses, never re-derived any other way.
         let confidence_basis = crate::provenance::confidence_basis_column_value(metadata);
+        // v56: fact_key carried forward the same way (lenient: a replayed
+        // record keeps whatever valid key it was written with).
+        let fact_key = crate::fact_key::fact_key_column_value(metadata);
 
         // Encryption is engine-side and deterministic given the same DEK +
         // same plaintext bytes (AES-GCM is non-deterministic across IVs but
@@ -2406,9 +2427,9 @@ impl YantrikDB {
               half_life, last_access, valence, metadata, namespace, \
               certainty, domain, source, emotional_state, \
               created_at_unix_micros, embedding_model, embedding_generation, \
-              event_time_min, event_time_max, source_turn, confidence_basis) \
+              event_time_min, event_time_max, source_turn, confidence_basis, fact_key) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21)",
+                     ?18, ?19, ?20, ?21, ?22)",
             params![
                 rid, memory_type, stored_text, stored_emb,
                 ts_secs,
@@ -2422,6 +2443,8 @@ impl YantrikDB {
                 source_turn,
                 // #319 confidence_basis.
                 confidence_basis,
+                // v56 fact_key.
+                fact_key,
             ],
         )?;
         crate::engine::thread::marker_restore(&conn, &marker_prior)?;
