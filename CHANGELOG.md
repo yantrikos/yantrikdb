@@ -47,7 +47,30 @@ this file up to date; contributors are welcome to add an entry under
   `inference`. The facet scan now skips every row a consolidation wrote
   (replacing or additive), and `recall_facets` no longer serves a facet
   whose evidence is a summary, which covers facets already built this way.
-  The source stamped on summaries is unchanged.
+  New summaries are also stamped `inference` now; see Changed.
+
+### Changed
+
+- **Consolidation summaries are stamped `source = 'inference'` (#388).** A
+  summary's text comes from whoever consolidated, often an LLM, not from the
+  user, but plain summaries were stored as `user`. Typed syntheses were
+  already `inference`. Every consolidation path now writes `inference`:
+  replacing (`consolidate_cluster`, `think()`'s consolidation), additive
+  (`summarize_cluster`), and keyed (`summarize_cluster_with_key`). A replica
+  stores the same value, both from the record op and from the consolidate
+  op's own insert. A replica's scoring cache now takes the stored row's source
+  instead of a hard-coded `user`.
+  - **Existing summaries are not migrated.** Rows already stored keep
+    `user`, so a store can hold both. The facet filters from the entry above
+    cover the old rows.
+  - `recall(source="user")` no longer returns new summaries, and
+    `recall(source="inference")` now does. Unfiltered recall is unchanged.
+  - `stats()` counts new summaries under `inference`, and they no longer
+    count toward `unverified_user_source_records`.
+  - A retry of a keyed summary that was written before this change still
+    replays to the same rid. The source is part of the idempotency digest,
+    so the retry reuses the source of the row already stored rather than
+    raising `IdempotencyConflict`.
 
 ## 0.27.0 — 2026-12-08
 
