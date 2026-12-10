@@ -34,6 +34,90 @@ pub(crate) const META_WINDOW_CHARS: &str = "embedder_window_chars";
 /// meta key: the embedder digest the window was probed under.
 pub(crate) const META_WINDOW_DIGEST: &str = "embedder_window_digest";
 
+/// meta key: the chunk GEOMETRY the store's `memory_chunks` rows were
+/// minted under. Absent on a store chunked before the key existed, which
+/// is geometry 1.
+pub(crate) const META_CHUNK_GEOMETRY: &str = "chunk_geometry_version";
+
+/// The geometry `chunk::chunk_ranges` mints today.
+///
+/// - 1: a record that needs more than `MAX_CHUNKS` windows keeps the
+///   FIRST 16 consecutive windows (head-clustered; its tail is in no
+///   vector).
+/// - 2 (#277): such a record's 16 windows are spread over the whole
+///   text, the last one ending at the end of the text.
+///
+/// Records that fit within the cap have the same windows in both.
+/// Chunk rows store no offsets: `snippet.rs` recomputes the ranges from
+/// the text and indexes them by the stored ordinal, so a row minted
+/// under another geometry points its snippet at the wrong region. Bump
+/// this whenever `chunk_ranges` changes the windows it returns for any
+/// text, and widen [`purge_stale_geometry`]'s set to every record whose
+/// windows changed.
+pub(crate) const CHUNK_GEOMETRY_VERSION: u32 = 2;
+
+/// Bring a store's chunk rows up to [`CHUNK_GEOMETRY_VERSION`], once, at
+/// open (before the vector index is built from `memory_chunks`, so no
+/// index entry has to be tombstoned).
+///
+/// Geometry 1 -> 2 changed exactly the records that needed more than
+/// `MAX_CHUNKS` windows, and every such record has exactly `MAX_CHUNKS`
+/// rows. The purge deletes the rows of every record with `MAX_CHUNKS`
+/// rows. That is a superset by one shape: a record that needed exactly
+/// 16 windows, whose windows are the same in both geometries; deleting
+/// them is harmless, since the backfill mints the same windows again.
+/// Records with fewer rows are under the cap and are not touched. The
+/// rule needs neither the text (which may be encrypted) nor the window
+/// the rows were minted under.
+///
+/// The purged records are head-only until `rechunk_long_records*` runs;
+/// their snippets fall back to the query-term scan, which is correct,
+/// instead of a stored ordinal that is not.
+///
+/// One IMMEDIATE transaction: the version is read under the write lock,
+/// the rows are deleted, the new version is written. A crash leaves
+/// either the old version and every row, or the new version and none of
+/// the stale rows; a second open, or a second process opening at the same
+/// time, finds the current version and does nothing. A fresh store has no
+/// chunk rows, so it is simply stamped current. A version NEWER than this
+/// engine's is left alone.
+///
+/// Chunk rows are derived on each node (replication never carries them;
+/// it only purges a forgotten record's windows), so every node runs this
+/// for its own rows when it opens.
+pub(crate) fn purge_stale_geometry(conn: &rusqlite::Connection) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let stored: Option<String> = YantrikDB::get_meta(&tx, META_CHUNK_GEOMETRY)?;
+    // Absent or unreadable: the rows (if any) predate the key, geometry 1.
+    let version = stored
+        .as_deref()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    if version >= CHUNK_GEOMETRY_VERSION {
+        return Ok(0);
+    }
+    let purged = tx.execute(
+        "DELETE FROM memory_chunks WHERE rid IN \
+         (SELECT rid FROM memory_chunks GROUP BY rid HAVING COUNT(*) >= ?1)",
+        params![chunk::MAX_CHUNKS as i64],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![META_CHUNK_GEOMETRY, CHUNK_GEOMETRY_VERSION.to_string()],
+    )?;
+    tx.commit()?;
+    if purged > 0 {
+        tracing::info!(
+            purged_rows = purged,
+            from = version,
+            to = CHUNK_GEOMETRY_VERSION,
+            "chunk geometry changed: dropped the window vectors of capped records; \
+             rechunk_long_records() mints them under the new geometry"
+        );
+    }
+    Ok(purged)
+}
+
 /// A record's chunk vectors, ready for the reserve/insert/publish
 /// protocol: `(chunk_idx, embedding)`, idx 1-based.
 pub(crate) type ChunkVectors = Vec<(usize, Vec<f32>)>;
