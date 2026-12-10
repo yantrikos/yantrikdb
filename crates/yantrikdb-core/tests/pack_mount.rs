@@ -1853,3 +1853,93 @@ fn a_fresh_aside_copy_of_another_process_is_left_alone() {
     assert!(outcomes.iter().all(|o| o.mounted), "{outcomes:?}");
     assert!(other.exists());
 }
+
+/// **#277.** A pack sealed before the chunk-geometry change carries its
+/// capped records' windows in the OLD (head-clustered) geometry, and a
+/// mounted pack is read-only, so the open-time purge cannot reach it.
+/// That is safe only if pack search never uses a window's ordinal: the
+/// window key must fold to its parent, and the snippet must come from the
+/// query-term scan. Here only window 7's vector points at the query, and
+/// the matching phrase sits in no window that ordinal 7 names under the
+/// host's snippet geometry, so an ordinal-based snippet would miss it.
+#[test]
+fn pack_window_hits_fold_to_the_parent_and_snippets_use_the_text_scan() {
+    let dir = tmpdir("geometry");
+    let pack = dir.join("physics.ydbpack");
+    let phrase = "OBSIDIAN-LANTERN-44 keeps the ferry ledger";
+    let filler = "background filler sentence for the pack. ";
+    let text = format!("{}{phrase} {}", filler.repeat(60), filler.repeat(300));
+    {
+        let src = dir.join("pack-src.db");
+        let mut db = YantrikDB::new(src.to_str().unwrap(), DIM).unwrap();
+        db.set_embedder(embedder("E0")).unwrap();
+        // The record's own vector points away from the query.
+        let rid = record(&db, &text, &vec_on(1, 0.05), "physics");
+        {
+            let conn = db.conn();
+            for idx in 1..=16i64 {
+                let v = if idx == 7 {
+                    vec_on(3, 0.05)
+                } else {
+                    vec_on(5, 0.05 + idx as f32 * 0.001)
+                };
+                conn.execute(
+                    "INSERT INTO memory_chunks (rid, chunk_idx, embedding) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![rid, idx, yantrikdb::serde_helpers::serialize_f32(&v)],
+                )
+                .unwrap();
+            }
+            conn.execute("DELETE FROM meta WHERE key = 'chunk_geometry_version'", [])
+                .unwrap();
+        }
+        db.adopt_embedder_identity().unwrap();
+        db.seal_pack(
+            pack.to_str().unwrap(),
+            &manifest(Some("E0")),
+            Some("physics"),
+        )
+        .unwrap();
+    }
+
+    let db = host(&dir, "E0");
+    db.mount_pack(pack.to_str().unwrap()).unwrap();
+    let hits = db
+        .recall(
+            &vec_on(3, 0.05),
+            5,
+            None,
+            None,
+            false,
+            false,
+            Some(phrase),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let from_pack: Vec<_> = hits.iter().filter(|r| r.text.contains(phrase)).collect();
+    assert_eq!(
+        from_pack.len(),
+        1,
+        "one result per record, window keys folded"
+    );
+    let hit = from_pack[0];
+    assert!(hit.pack.is_some(), "served from the mounted pack");
+    assert!(!hit.rid.contains("#c"), "a window key leaked: {}", hit.rid);
+    assert!(
+        hit.scores.similarity > 0.9,
+        "found through its window vector, not its head (similarity {})",
+        hit.scores.similarity
+    );
+    let (a, b) = hit.best_span.expect("a long pack record carries a span");
+    assert!(
+        hit.text[a..b].contains("OBSIDIAN"),
+        "snippet {a}..{b} must come from the term scan, not old ordinal 7"
+    );
+}

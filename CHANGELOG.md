@@ -10,6 +10,27 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **A record too long for 16 windows is findable by its tail (#277, by
+  @Huy3ko).** When a text needed more than `MAX_CHUNKS` (16) windows, the
+  engine embedded the first 16 consecutive ones, so everything past them
+  was in no vector: a 272,000-char record under a 7,473-char window had
+  36% of its text embedded. The 16 windows are now spread over the whole
+  text, the last one ending at its end. Records that fit in 16 windows
+  are unchanged.
+  - **Upgrade:** chunk rows store no offsets, and snippets index the
+    stored window number into ranges recomputed from the text, so rows
+    minted under the old layout would point snippets at the wrong text.
+    On the first open, the engine drops the window vectors of every
+    record with 16 windows, in one transaction, and records the new
+    layout in `meta` (`chunk_geometry_version` = 2; no schema change).
+    Those records are head-only, with correct snippets from the text
+    scan, until `rechunk_long_records()` rebuilds them. Each node does
+    this for its own rows (window vectors are not replicated). Mounted
+    packs are read-only and keep old windows; pack search never uses a
+    window's number, so their snippets are unaffected.
+  - The window spacing no longer overflows on 32-bit targets (wasm) for
+    texts over about 286 MB.
+
 - **Standing-instruction facets work on an encrypted store (#387).**
   `extract_standing_instructions` judged `memories.text` as stored, which on
   an encrypted store is ciphertext, so every directive was counted as

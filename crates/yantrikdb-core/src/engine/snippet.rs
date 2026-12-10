@@ -62,7 +62,11 @@ pub(crate) fn stamp_best_spans(
         r.best_span = match win_by_rid.get(r.rid.as_str()) {
             // The vector layer knows which window matched. Guard the
             // ordinal against geometry drift (window changed since the
-            // chunks were minted and rechunk hasn't run yet).
+            // chunks were minted and rechunk hasn't run yet). The guard
+            // only catches an ordinal past the end; rows minted under an
+            // older chunk GEOMETRY are dropped at open instead
+            // (`chunking::purge_stale_geometry`), because their ordinals
+            // stay in range while pointing at other text.
             Some(&w) if (w as usize) < windows.len() => Some(windows[w as usize]),
             _ => Some(best_term_window(&r.text, &windows, &terms)),
         };

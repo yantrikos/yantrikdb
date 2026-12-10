@@ -617,3 +617,209 @@ fn batch_rechunk_embeds_many_records_per_call() {
     );
     assert_eq!(db.stats(None).unwrap().chunk_vectors as usize, vectors);
 }
+
+// ── #277: chunk rows minted under the old (head-clustered) capped
+// geometry are dropped at open and rebuilt by the backfill ──
+
+/// The windows `chunk_ranges` returned before #277 for a text that needs
+/// more than MAX_CHUNKS windows: the first 16 consecutive ones.
+fn head_clustered_ranges(text: &str, window: usize) -> Vec<(usize, usize)> {
+    let overlap = (window / 5).max(1);
+    let stride = window - overlap;
+    (1..=crate::vector::chunk::MAX_CHUNKS)
+        .map(|k| (k * stride, (k * stride + window).min(text.len())))
+        .collect()
+}
+
+const MID: &str = "OBSIDIAN-LANTERN-44 keeps the ferry ledger";
+
+/// A capped record: ~12.6k chars under a ~400-char window needs ~40
+/// windows. MID is written into new window 3, so the term scan (which
+/// only reads the record's head and chunk windows) can find it, and an
+/// old-geometry ordinal points its snippet somewhere else.
+fn capped_text(window: usize) -> String {
+    let filler = "the quick brown fox sits idle. ";
+    let mut text = format!("{}{TAIL}", filler.repeat(402));
+    let (a, b) = crate::vector::chunk::chunk_ranges(&text, window)[2];
+    let at = a + (b - a - MID.len()) / 2;
+    text.replace_range(at..at + MID.len(), MID);
+    text
+}
+
+fn geometry_embedder() -> Box<FingerprintedTruncatingEmbedder> {
+    Box::new(FingerprintedTruncatingEmbedder {
+        inner: TruncatingEmbedder {
+            window: 400,
+            dim: 256,
+        },
+        fp: "sha256:geometry-test",
+    })
+}
+
+fn chunk_rows(db: &YantrikDB, rid: &str) -> Vec<(i64, Vec<f32>)> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare("SELECT chunk_idx, embedding FROM memory_chunks WHERE rid = ?1 ORDER BY chunk_idx")
+        .unwrap();
+    stmt.query_map([rid], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            crate::serde_helpers::deserialize_f32(&r.get::<_, Vec<u8>>(1)?),
+        ))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+fn geometry_meta(db: &YantrikDB) -> Option<String> {
+    db.conn()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'chunk_geometry_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+#[test]
+fn a_fresh_store_is_stamped_with_the_current_geometry() {
+    let db = YantrikDB::new(":memory:", 32).unwrap();
+    assert_eq!(geometry_meta(&db).as_deref(), Some("2"));
+}
+
+#[test]
+fn upgrade_drops_old_geometry_windows_and_rechunk_rebuilds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geometry.db");
+    let path = path.to_str().unwrap();
+    let probe = TruncatingEmbedder {
+        window: 400,
+        dim: 256,
+    };
+    let small = format!(
+        "{}a short tail",
+        "the quick brown fox sits idle. ".repeat(20)
+    );
+
+    // A store as an engine before #277 left it: the capped record carries
+    // the 16 head-clustered windows, and there is no geometry key.
+    let (window, text, capped, under_cap, under_cap_rows) = {
+        let mut db = YantrikDB::new(path, 256).unwrap();
+        db.set_embedder(geometry_embedder()).unwrap();
+        let window = db.detect_embedder_window().unwrap().expect("truncation");
+        let text = capped_text(window);
+        let capped = record_defaults(&db, &text);
+        let under_cap = record_defaults(&db, &small);
+        let old = head_clustered_ranges(&text, window);
+        assert_ne!(
+            old,
+            crate::vector::chunk::chunk_ranges(&text, window),
+            "the fixture must be a record whose windows #277 changed"
+        );
+        let mid = text.find(MID).unwrap();
+        for (a, b) in [(0, window), old[2]] {
+            assert!(
+                !(a <= mid && mid + MID.len() <= b),
+                "MID must not sit in the head or in old window 3"
+            );
+        }
+        {
+            let conn = db.conn();
+            conn.execute("DELETE FROM memory_chunks WHERE rid = ?1", [&capped])
+                .unwrap();
+            for (i, (a, b)) in old.iter().enumerate() {
+                let v = probe.embed(&text[*a..*b]).unwrap();
+                conn.execute(
+                    "INSERT INTO memory_chunks (rid, chunk_idx, embedding) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        capped,
+                        (i + 1) as i64,
+                        crate::serde_helpers::serialize_f32(&v)
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute("DELETE FROM meta WHERE key = 'chunk_geometry_version'", [])
+                .unwrap();
+        }
+        let under_cap_rows = chunk_rows(&db, &under_cap);
+        assert!(!under_cap_rows.is_empty() && under_cap_rows.len() < 16);
+        (window, text, capped, under_cap, under_cap_rows)
+    };
+
+    // Open with this engine.
+    let mut db = YantrikDB::new(path, 256).unwrap();
+    db.set_embedder(geometry_embedder()).unwrap();
+    assert_eq!(db.embedder_window(), Some(window));
+
+    // Right after the upgrade, the snippet lands on the text that matched.
+    let hits = db.recall_text(MID, 5).unwrap();
+    let hit = hits
+        .iter()
+        .find(|r| r.rid == capped)
+        .expect("the capped record is found");
+    let (a, b) = hit.best_span.expect("a long record carries a span");
+    assert!(
+        hit.text[a..b].contains("OBSIDIAN"),
+        "snippet {a}..{b} must cover the matched phrase"
+    );
+    assert!(
+        chunk_rows(&db, &capped).is_empty(),
+        "old-geometry rows dropped"
+    );
+    assert_eq!(
+        chunk_rows(&db, &under_cap),
+        under_cap_rows,
+        "a record under the cap keeps its windows"
+    );
+    assert_eq!(geometry_meta(&db).as_deref(), Some("2"));
+
+    // The backfill rebuilds the record under the new geometry.
+    let (records, _) = db.rechunk_long_records().unwrap();
+    assert_eq!(records, 1, "only the purged record needed windows");
+    let rebuilt = chunk_rows(&db, &capped);
+    let expected: Vec<(i64, Vec<f32>)> = crate::vector::chunk::chunk_ranges(&text, window)
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b))| ((i + 1) as i64, probe.embed(&text[*a..*b]).unwrap()))
+        .collect();
+    assert_eq!(rebuilt, expected, "rows minted under the spread geometry");
+    let hits = db.recall_text(TAIL, 3).unwrap();
+    assert_eq!(hits.first().map(|r| r.rid.as_str()), Some(capped.as_str()));
+    let (a, b) = hits[0].best_span.unwrap();
+    assert!(hits[0].text[a..b].contains("ZURICH-QUANTUM-9"));
+    drop(db);
+
+    // Idempotent: the next open finds the current version and purges nothing.
+    let db = YantrikDB::new(path, 256).unwrap();
+    assert_eq!(chunk_rows(&db, &capped), expected);
+    assert_eq!(chunk_rows(&db, &under_cap), under_cap_rows);
+}
+
+#[test]
+fn a_store_from_a_newer_geometry_is_left_alone() {
+    // An older binary opening a store a newer one stamped must neither
+    // purge its rows nor rewind the key.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer.db");
+    let path = path.to_str().unwrap();
+    let (capped, rows) = {
+        let mut db = YantrikDB::new(path, 256).unwrap();
+        db.set_embedder(geometry_embedder()).unwrap();
+        let window = db.detect_embedder_window().unwrap().expect("truncation");
+        let capped = record_defaults(&db, &capped_text(window));
+        let rows = chunk_rows(&db, &capped);
+        assert_eq!(rows.len(), crate::vector::chunk::MAX_CHUNKS);
+        db.conn()
+            .execute(
+                "UPDATE meta SET value = '3' WHERE key = 'chunk_geometry_version'",
+                [],
+            )
+            .unwrap();
+        (capped, rows)
+    };
+    let db = YantrikDB::new(path, 256).unwrap();
+    assert_eq!(chunk_rows(&db, &capped), rows);
+    assert_eq!(geometry_meta(&db).as_deref(), Some("3"));
+}
