@@ -158,7 +158,9 @@ pub fn chunk_ranges(text: &str, window: usize) -> Vec<(usize, usize)> {
         let last_start = len - window; // ends exactly at len
         let span = last_start.saturating_sub(stride);
         for i in 0..MAX_CHUNKS {
-            let s = stride + span * i / (MAX_CHUNKS - 1);
+            // u64: `span * i` overflows a 32-bit usize (wasm32) once the
+            // text passes about 286 MB.
+            let s = stride + (span as u64 * i as u64 / (MAX_CHUNKS as u64 - 1)) as usize;
             let e = (s + window).min(len);
             let a = floor_char_boundary(text, s);
             let b = floor_char_boundary(text, e).max(a);

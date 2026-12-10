@@ -1169,6 +1169,12 @@ impl YantrikDB {
             }
         }
 
+        // #277: chunk rows minted under an older chunk geometry are
+        // dropped once, before the vector index is built from them below,
+        // so no snippet indexes a stored ordinal into windows the row was
+        // not minted from. See `chunking::purge_stale_geometry`.
+        rewrap("chunk_geometry", chunking::purge_stale_geometry(&conn))?;
+
         // Populate seed substitution categories (idempotent)
         rewrap(
             "seed_categories",
