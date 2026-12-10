@@ -8,6 +8,25 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **Named facts (schema v56).** A writer can name the fact a record is a
+  version of, in metadata: `{"fact_key": "ct128/engine-version"}`. Names
+  are lowercase letters, digits and `. _ / -`, 3 to 128 characters,
+  starting with a letter or digit; input is lowercased, and an invalid
+  name is refused before anything is written. Every write path (single,
+  batch, `record_with_rid`, the queued-during-reembed drain, both
+  `correct()` paths and replication) mirrors the name into the new
+  `memories.fact_key` column. `fact_key_heads(key, namespace="default")`
+  returns the active versions nothing supersedes, newest first, through a
+  partial index. Versions are still joined by ordinary `supersedes`
+  links, so recall, history and as-of queries are unchanged. The name is
+  plaintext on encrypted stores, like `namespace` and `domain`.
+  - **Upgrade:** opening a store adds the column and index. Existing
+    records have no name. Upgrade followers before a leader writes names,
+    or their lookups miss records whose op they applied before the
+    upgrade (a re-delivered op fills the column).
+
 ### Fixed
 
 - **A record too long for 16 windows is findable by its tail (#277, by

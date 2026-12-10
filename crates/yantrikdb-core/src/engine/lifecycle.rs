@@ -1127,6 +1127,9 @@ impl YantrikDB {
         // before the revision insert / UPDATE below, inside the tx, so a refusal
         // rolls back leaving the row untouched. Warn-mode flags are counted only
         // after the commit below (4a.6b).
+        // v56: a correction may name or rename the fact; refuse an invalid
+        // fact_key and store its canonical form, as record() does.
+        crate::fact_key::canonicalize_fact_key_in(&mut new_metadata_val)?;
         let gate_verdict = self.gate_provenance(&original.source, &new_metadata_val)?;
         let stored_new_text = self.encrypt_text(&new_text_val)?;
         let stored_new_metadata = self.encrypt_text(&serde_json::to_string(&new_metadata_val)?)?;
@@ -1141,6 +1144,8 @@ impl YantrikDB {
         // metadata — a correction that rewrites metadata must never leave
         // the column describing the old JSON.
         let confidence_basis = crate::provenance::confidence_basis_column_value(&new_metadata_val);
+        // v56: re-stamp fact_key from the same merged plaintext metadata.
+        let fact_key = crate::fact_key::fact_key_column_value(&new_metadata_val);
 
         let next_revision_num: i64 = tx
             .query_row(
@@ -1181,7 +1186,7 @@ impl YantrikDB {
             "UPDATE memories \
              SET text = ?1, metadata = ?2, importance = ?3, valence = ?4, \
                  last_access = ?5, event_time_min = ?7, event_time_max = ?8, \
-                 source_turn = ?9, confidence_basis = ?10 \
+                 source_turn = ?9, confidence_basis = ?10, fact_key = ?11 \
              WHERE rid = ?6",
             params![
                 stored_new_text,
@@ -1197,6 +1202,8 @@ impl YantrikDB {
                 source_turn,
                 // #319 confidence_basis, same value.
                 confidence_basis,
+                // v56 fact_key, same value.
+                fact_key,
             ],
         )?;
         crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -1907,6 +1914,8 @@ impl YantrikDB {
                     // the outer match removes the reserved append), same design
                     // as the scalar site. `original.source` is stable —
                     // correct() cannot change source.
+                    // v56: refuse an invalid fact_key; store its canonical form.
+                    crate::fact_key::canonicalize_fact_key_in(&mut new_metadata_val)?;
                     let v = self.gate_provenance(&original.source, &new_metadata_val)?;
                     gate_verdict = Some(v);
                     let stored_new_text = self.encrypt_text(new_text)?;
@@ -1924,6 +1933,8 @@ impl YantrikDB {
                     // old JSON.
                     let confidence_basis =
                         crate::provenance::confidence_basis_column_value(&new_metadata_val);
+                    // v56: re-stamp fact_key from the same merged value.
+                    let fact_key = crate::fact_key::fact_key_column_value(&new_metadata_val);
 
                     let n: i64 = tx
                         .query_row(
@@ -1971,7 +1982,7 @@ impl YantrikDB {
                          embedding_new = NULL, embedding_new_model = NULL, \
                          updated_at = ?8, last_access = ?8, \
                          event_time_min = ?10, event_time_max = ?11, \
-                         source_turn = ?12, confidence_basis = ?13 \
+                         source_turn = ?12, confidence_basis = ?13, fact_key = ?14 \
                      WHERE rid = ?9",
                         params![
                             stored_new_text,
@@ -1991,6 +2002,8 @@ impl YantrikDB {
                             source_turn,
                             // #319 confidence_basis, same value.
                             confidence_basis,
+                            // v56 fact_key, same value.
+                            fact_key,
                         ],
                     )?;
                     crate::engine::thread::marker_restore(&tx, &marker_prior)?;
@@ -2400,6 +2413,9 @@ impl YantrikDB {
             // from the merged metadata, as event time is; no canonical
             // scalar rides the payload for basis.
             let confidence_basis = crate::provenance::confidence_basis_column_value(&new_meta_val);
+            // v56: re-stamp fact_key the same way (lenient: apply what the
+            // origin wrote).
+            let fact_key = crate::fact_key::fact_key_column_value(&new_meta_val);
 
             // Store the follower-local encrypted bytes (exact or re-embedded).
             let stored_emb: Option<Vec<u8>> = match &new_vec {
@@ -2511,7 +2527,7 @@ impl YantrikDB {
                              embedding = ?5, embedding_model = ?6, embedding_generation = ?7, \
                              embedding_new = NULL, embedding_new_model = NULL, last_access = ?8, \
                              event_time_min = ?10, event_time_max = ?11, \
-                             source_turn = ?12, confidence_basis = ?13 \
+                             source_turn = ?12, confidence_basis = ?13, fact_key = ?14 \
                          WHERE rid = ?9",
                         params![
                             stored_new_text,
@@ -2531,6 +2547,8 @@ impl YantrikDB {
                             source_turn,
                             // #319 confidence_basis, same value.
                             confidence_basis,
+                            // v56 fact_key, same value.
+                            fact_key,
                         ],
                     )?;
                 } else {
@@ -2538,7 +2556,7 @@ impl YantrikDB {
                         "UPDATE memories \
                          SET text = ?1, metadata = ?2, importance = ?3, valence = ?4, \
                              last_access = ?5, event_time_min = ?7, event_time_max = ?8, \
-                             source_turn = ?9, confidence_basis = ?10 \
+                             source_turn = ?9, confidence_basis = ?10, fact_key = ?11 \
                          WHERE rid = ?6",
                         params![
                             stored_new_text,
@@ -2555,6 +2573,8 @@ impl YantrikDB {
                             source_turn,
                             // #319 confidence_basis, same value.
                             confidence_basis,
+                            // v56 fact_key, same value.
+                            fact_key,
                         ],
                     )?;
                 }

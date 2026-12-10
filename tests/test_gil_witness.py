@@ -624,6 +624,7 @@ RELEASES = {
     "link": lambda db, c: db.link(c["rid"], c["rid2"], "supports"),
     "unlink": lambda db, c: db.unlink(c["rid"], c["rid2"], "supports"),
     "linked_records": lambda db, c: db.linked_records(c["rid"]),
+    "fact_key_heads": lambda db, c: db.fact_key_heads("witness/fact"),
     "broken_links": lambda db, c: db.broken_links(c["rid"], "both"),
     "recall_with_links": lambda db, c: db.recall_with_links(query="topic 3"),
     "reify_supersedes_links": lambda db, c: db.reify_supersedes_links(),
@@ -942,6 +943,7 @@ CLOSED_FIRST = {
         "text", [{"link_type": "supports"}]
     ),
     "linked_records": lambda db: db.linked_records("some-rid", "sideways"),
+    "fact_key_heads": lambda db: db.fact_key_heads("x"),
     "_log_op": lambda db: db._log_op("witness", None, {"x": _Unconvertible()}),
     "session_start": lambda db: db.session_start("default", "c", {"x": _Unconvertible()}),
     "apply_ops": lambda db: db.apply_ops([{}]),
