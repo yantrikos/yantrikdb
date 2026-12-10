@@ -23,7 +23,8 @@ this file up to date; contributors are welcome to add an entry under
     seals each one in place, then runs `VACUUM` and a WAL truncate so no
     copy of the plaintext stays in the file. A `meta` marker
     (`memory_seal_repair_398`) records that the scan ran.
-    `memory_plaintext_rows()` reports any plaintext field at any time.
+    `memory_plaintext_rows()` (Rust and Python) reports any plaintext
+    field at any time.
     Damaged ciphertext (base64 that fails to decrypt) is left alone.
 
 - **A record too long for 16 windows is findable by its tail (#277, by

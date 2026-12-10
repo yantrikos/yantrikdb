@@ -678,6 +678,7 @@ RELEASES = {
     "maintain_source_turn_backfill": lambda db, c: db.maintain_source_turn_backfill(),
     "integrity_check": lambda db, c: db.integrity_check(),
     "oplog_plaintext_rows": lambda db, c: db.oplog_plaintext_rows(),
+    "memory_plaintext_rows": lambda db, c: db.memory_plaintext_rows(),
     # settings stored in the database
     "set_status_read_policy": lambda db, c: db.set_status_read_policy(True),
     "synthesis_fanout_cap": lambda db, c: db.synthesis_fanout_cap(),
