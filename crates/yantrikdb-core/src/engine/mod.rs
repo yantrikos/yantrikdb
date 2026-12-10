@@ -1735,7 +1735,23 @@ impl YantrikDB {
         ));
         {
             let hook_guard = std::sync::Arc::clone(&foreign_sqlite);
-            conn.commit_hook(Some(move || hook_guard.commit_should_abort()));
+            // Issue #225: the hook is what turns "detected" into "refused".
+            // A failed registration must not leave the engine claiming a hard
+            // guarantee it does not have. In `refuse` mode this is fatal; in
+            // `warn` mode it is a visible degradation, never silence.
+            match conn.commit_hook(Some(move || hook_guard.commit_should_abort())) {
+                Ok(()) => {}
+                Err(e) if foreign_sqlite_mode == foreign_sqlite::ForeignSqliteMode::Refuse => {
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    tracing::error!(
+                        db_path = %db_path,
+                        error = %e,
+                        "commit hook NOT registered — foreign-write protection degraded"
+                    );
+                }
+            }
         }
         if foreign_sqlite.scan() {
             tracing::warn!(
