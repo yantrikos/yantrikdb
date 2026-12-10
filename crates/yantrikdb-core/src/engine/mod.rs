@@ -110,6 +110,10 @@ use crate::graph_index::GraphIndex;
 use crate::hlc::{HLCTimestamp, HLC};
 use crate::hnsw::HnswIndex;
 use crate::provenance::GateVerdict;
+
+/// #398: meta marker set once the open-time scan for memory rows written
+/// in plaintext on an encrypted store has run (and sealed any it found).
+const META_MEMORY_SEAL_REPAIR: &str = "memory_seal_repair_398";
 use crate::schema::{
     MIGRATE_V10_TO_V11, MIGRATE_V11_TO_V12, MIGRATE_V12_TO_V13, MIGRATE_V13_TO_V14,
     MIGRATE_V14_TO_V15, MIGRATE_V15_TO_V16, MIGRATE_V16_TO_V17, MIGRATE_V17_TO_V18,
@@ -772,6 +776,18 @@ impl YantrikDB {
                 error = %e,
                 "oplog payload encryption migration FAILED — pre-0.13.2 plaintext \
                  may remain on disk; see oplog_plaintext_rows()"
+            );
+        }
+        // #398: seal memory rows that the queued-reembed drain or a
+        // replicated apply wrote in plaintext. Same shape as the oplog
+        // seal above: every open of an encrypted store, a no-op once
+        // healed, best-effort at the call site, checkable through
+        // `memory_plaintext_rows()`.
+        if let Err(e) = db.migrate_plaintext_memory_rows() {
+            tracing::error!(
+                error = %e,
+                "memory row encryption repair FAILED — rows written in plaintext \
+                 (#398) may remain on disk; see memory_plaintext_rows()"
             );
         }
     }
@@ -2657,6 +2673,123 @@ impl YantrikDB {
             "oplog payload encryption migration COMPLETE — rows sealed and \
              freed pages erased"
         );
+        Ok(n)
+    }
+
+    /// #398: the memory rows of an encrypted store whose `text` or
+    /// `metadata` is stored in plaintext: `(rid, text_is_plain,
+    /// metadata_is_plain)`. A sealed field is standard base64, so a field
+    /// holding any character outside `[A-Za-z0-9+/=]` cannot be ciphertext.
+    /// The SQL GLOB and `is_plain` apply that one test (the GLOB to narrow
+    /// the scan, `is_plain` to say which field matched). A field made only
+    /// of base64 characters is never listed: if it fails to decrypt it is
+    /// damaged ciphertext, not plaintext, and sealing it would hide that.
+    fn plaintext_memory_fields(conn: &Connection) -> Result<Vec<(String, bool, bool)>> {
+        let is_plain = |s: &str| {
+            s.bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='))
+        };
+        let mut stmt = conn.prepare(
+            "SELECT rid, text, metadata FROM memories \
+             WHERE text GLOB '*[^A-Za-z0-9+/=]*' \
+                OR metadata GLOB '*[^A-Za-z0-9+/=]*'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rid, text, metadata) = row?;
+            let text_plain = is_plain(&text);
+            let meta_plain = metadata.as_deref().is_some_and(is_plain);
+            if text_plain || meta_plain {
+                out.push((rid, text_plain, meta_plain));
+            }
+        }
+        Ok(out)
+    }
+
+    /// #398: how many memory rows of an encrypted store still hold a
+    /// plaintext `text` or `metadata`. Always 0 on a plaintext store. The
+    /// operator's check that the open-time repair did its job, as
+    /// [`Self::oplog_plaintext_rows`] is for the oplog seal.
+    pub fn memory_plaintext_rows(&self) -> Result<usize> {
+        if self.enc.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        Ok(Self::plaintext_memory_fields(&conn)?.len())
+    }
+
+    /// #398: seal memory rows written in plaintext on an encrypted store.
+    ///
+    /// Before #398 the queued-during-reembed drain and the replicated
+    /// record/consolidate applies stored `text` and `metadata` as received,
+    /// so on an encrypted store those rows sat on disk in plaintext and
+    /// could not be read back (`get` failed to decrypt them). Each
+    /// plaintext field is encrypted in place, in one transaction; the
+    /// `text` update re-indexes the row's FTS entry through the existing
+    /// trigger. Then, as in [`Self::migrate_oplog_payload_encryption`],
+    /// VACUUM and a WAL truncate erase the freed pages that still hold the
+    /// plaintext. Runs on every open of an encrypted store; a no-op once
+    /// healed and on plaintext stores.
+    pub(crate) fn migrate_plaintext_memory_rows(&self) -> Result<usize> {
+        let Some(enc) = self.enc.as_ref() else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock();
+        // The scan reads every row's text, so it runs once per store: an
+        // engine with the #398 fix writes no new plaintext rows. The
+        // marker is set only after a scan (and any repair) succeeds.
+        if Self::get_meta(&conn, META_MEMORY_SEAL_REPAIR)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let found = Self::plaintext_memory_fields(&conn)?;
+        let mark_done = |c: &Connection| -> Result<()> {
+            c.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                rusqlite::params![META_MEMORY_SEAL_REPAIR],
+            )?;
+            Ok(())
+        };
+        if found.is_empty() {
+            mark_done(&conn)?;
+            return Ok(0);
+        }
+        let n = found.len();
+        tracing::warn!(
+            rows = n,
+            "memory row encryption repair STARTING — sealing rows written in \
+             plaintext (#398), then rewriting the file to erase freed pages"
+        );
+        let tx = conn.unchecked_transaction()?;
+        for (rid, text_plain, meta_plain) in &found {
+            let (text, metadata): (String, Option<String>) = tx.query_row(
+                "SELECT text, metadata FROM memories WHERE rid = ?1",
+                rusqlite::params![rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if *text_plain {
+                tx.execute(
+                    "UPDATE memories SET text = ?1 WHERE rid = ?2",
+                    rusqlite::params![enc.encrypt_string(&text)?, rid],
+                )?;
+            }
+            if let (true, Some(m)) = (*meta_plain, metadata.as_deref()) {
+                tx.execute(
+                    "UPDATE memories SET metadata = ?1 WHERE rid = ?2",
+                    rusqlite::params![enc.encrypt_string(m)?, rid],
+                )?;
+            }
+        }
+        mark_done(&tx)?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        tracing::warn!(rows = n, "memory row encryption repair COMPLETE");
         Ok(n)
     }
 
