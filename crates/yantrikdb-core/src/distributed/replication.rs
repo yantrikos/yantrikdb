@@ -397,6 +397,7 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
         "record" | "record_with_rid" => {
             let synthesis_changes = materialize_record(
                 &*db.conn(),
+                db.encryption(),
                 &op.payload,
                 db.embedding_dim(),
                 &op.origin_actor,
@@ -536,7 +537,13 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             }
         }
         "consolidate" => {
-            materialize_consolidate(&*db.conn(), &op.payload, &op.hlc, &op.origin_actor)?;
+            materialize_consolidate(
+                &*db.conn(),
+                db.encryption(),
+                &op.payload,
+                &op.hlc,
+                &op.origin_actor,
+            )?;
             // Cache: insert consolidated memory + mark sources
             let consolidated_rid = op.payload["consolidated_rid"].as_str().unwrap_or_default();
             let text = op.payload["text"].as_str().unwrap_or("");
@@ -805,8 +812,22 @@ fn reverify_synthesis_dependents_in_tx(
     Ok(changes)
 }
 
+/// #398: the at-rest form of a text or metadata field on this store:
+/// ciphertext when the store is encrypted, the value itself otherwise.
+/// Replicated payloads are always plaintext.
+fn seal_for_store(
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    plaintext: &str,
+) -> Result<String> {
+    match enc {
+        Some(e) => e.encrypt_string(plaintext),
+        None => Ok(plaintext.to_string()),
+    }
+}
+
 fn materialize_record(
     conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
     payload: &serde_json::Value,
     _embedding_dim: usize,
     source_actor: &str,
@@ -970,6 +991,16 @@ fn materialize_record(
         "unverified"
     });
 
+    // #398: the payload is plaintext (peers of an encrypted store share the
+    // DEK and `extract_ops_since_enc` hands over the decrypted payload), so
+    // the follower seals text and metadata with its own provider before the
+    // row reaches disk, as the origin did. Before #398 an encrypted follower
+    // stored them as-is: plaintext at rest, and `get` failed to decrypt.
+    // Only the stored copies are sealed; `text` / `metadata` stay plaintext
+    // for everything derived below.
+    let stored_text = seal_for_store(enc, text)?;
+    let stored_metadata = seal_for_store(enc, &metadata)?;
+
     // Add-Wins Set: INSERT OR IGNORE means first writer wins (UUIDv7 = no collisions)
     let tx = conn.unchecked_transaction()?;
     // v50: preserve the completeness marker across this stamped apply (the
@@ -989,14 +1020,14 @@ fn materialize_record(
         params![
             rid,
             mem_type,
-            text,
+            stored_text,
             created_at,
             updated_at,
             importance,
             half_life,
             created_at,
             valence,
-            metadata,
+            stored_metadata,
             namespace,
             certainty,
             domain,
@@ -1249,6 +1280,7 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
 /// Materialize a "consolidate" op: insert into consolidation_members (set-union).
 fn materialize_consolidate(
     conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
     payload: &serde_json::Value,
     hlc: &[u8],
     actor_id: &str,
@@ -1305,6 +1337,9 @@ fn materialize_consolidate(
         // #388: the source the origin stamped. An op from an engine that did
         // not carry `record_source` keeps the column default it always got.
         let source = payload["record_source"].as_str().unwrap_or("user");
+        // #398: sealed with the follower's provider, as in materialize_record.
+        let stored_text = seal_for_store(enc, text)?;
+        let stored_metadata = seal_for_store(enc, &metadata)?;
         // v50: preserve the completeness marker across this stamped apply.
         let marker_prior = crate::engine::thread::marker_snapshot(conn)?;
         let inserted = conn.execute(
@@ -1315,14 +1350,14 @@ fn materialize_consolidate(
              VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 consolidated_rid,
-                text,
+                stored_text,
                 ts,
                 ts,
                 importance,
                 half_life,
                 ts,
                 valence,
-                metadata,
+                stored_metadata,
                 namespace,
                 // v48 (#149) event time.
                 event_time_min,
@@ -2109,6 +2144,41 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_follower_seals_a_replicated_consolidation() {
+        // #398: the consolidated row a follower materializes is sealed with
+        // the follower's provider, and reads back through the engine.
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+        let b = YantrikDB::new_encrypted(":memory:", 8, &key).unwrap();
+        let source_rid = rec(&b, "source memory");
+        let payload = serde_json::json!({
+            "consolidated_rid": "consol-398",
+            "source_rids": [source_rid],
+            "additive": true,
+            "text": "CONSOLIDATE-CANARY summary",
+            "importance": 0.6,
+            "metadata": {"note": "CONSOLIDATE-CANARY-META"},
+            "namespace": "default",
+        });
+        materialize_consolidate(&*b.conn(), b.encryption(), &payload, &[], "A").unwrap();
+        let (text, meta): (String, String) = b
+            .conn()
+            .query_row(
+                "SELECT text, metadata FROM memories WHERE rid = 'consol-398'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!text.contains("CANARY") && !meta.contains("CANARY"));
+        let mem = b.get("consol-398").unwrap().unwrap();
+        assert_eq!(mem.text, "CONSOLIDATE-CANARY summary");
+        assert_eq!(mem.metadata["note"], "CONSOLIDATE-CANARY-META");
+        assert_eq!(b.memory_plaintext_rows().unwrap(), 0);
+    }
+
+    #[test]
     fn test_materialize_consolidate_stamps_confidence_basis() {
         // #319: the consolidated row materialized from a "consolidate" op
         // carries the basis its payload metadata declares, canonicalized
@@ -2126,7 +2196,7 @@ mod tests {
             "metadata": {"confidence_basis": "Asserted"},
             "namespace": "default",
         });
-        materialize_consolidate(&*b.conn(), &payload, &[], "A").unwrap();
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
         let basis: Option<String> = b
             .conn()
             .query_row(
@@ -2146,7 +2216,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        materialize_consolidate(&*b.conn(), &payload, &[], "A").unwrap();
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
         let basis: Option<String> = b
             .conn()
             .query_row(
@@ -2163,7 +2233,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        materialize_consolidate(&*b.conn(), &payload, &[], "A").unwrap();
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
         let basis: Option<String> = b
             .conn()
             .query_row(

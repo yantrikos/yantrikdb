@@ -29,6 +29,23 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **Encrypted stores: records written by three apply paths were stored in
+  plaintext and could not be read back (#398).** The queued-during-reembed
+  drain, the replicated record apply and the replicated consolidation
+  apply stored the payload's text and metadata as received. Payloads are
+  plaintext, so on an encrypted store those rows sat on disk unencrypted,
+  and `get` failed on them with `Encryption("base64 decode: ...")`. All
+  three now seal text and metadata with the store's key, as every other
+  write path does.
+  - **Upgrade:** the first open of an encrypted store scans `memories`
+    once for fields holding a character no ciphertext can contain. It
+    seals each one in place, then runs `VACUUM` and a WAL truncate so no
+    copy of the plaintext stays in the file. A `meta` marker
+    (`memory_seal_repair_398`) records that the scan ran.
+    `memory_plaintext_rows()` (Rust and Python) reports any plaintext
+    field at any time.
+    Damaged ciphertext (base64 that fails to decrypt) is left alone.
+
 - **A record too long for 16 windows is findable by its tail (#277, by
   @Huy3ko).** When a text needed more than `MAX_CHUNKS` (16) windows, the
   engine embedded the first 16 consecutive ones, so everything past them

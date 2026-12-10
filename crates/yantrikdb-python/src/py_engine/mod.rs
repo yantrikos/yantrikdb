@@ -617,6 +617,15 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.oplog_plaintext_rows())
     }
 
+    /// #398: memory rows of an encrypted store whose `text` or `metadata`
+    /// is stored in plaintext. Must be `0` after open on a fixed engine
+    /// (the open-time repair seals rows that the queued-reembed drain or
+    /// a replicated apply wrote in plaintext before the fix). Always `0`
+    /// on an unencrypted store.
+    fn memory_plaintext_rows(slf: &Bound<'_, Self>) -> PyResult<usize> {
+        Self::detached(slf, |db| db.memory_plaintext_rows())
+    }
+
     /// Whether ANY embedder is configured (Rust-native or Python-side).
     ///
     /// **v0.7.10 fix for issue yantrikos/yantrikdb-hermes-plugin#4

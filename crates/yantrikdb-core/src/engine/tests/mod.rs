@@ -32,6 +32,7 @@ mod fact_key_columns;
 mod merge_idempotency;
 // 0.13.2: 'encrypted means encrypted', verified against the raw file
 // bytes rather than against the engine's own claim.
+mod encrypted_apply_paths;
 #[cfg(feature = "bundled-embedder")]
 mod encryption_canary;
 #[cfg(feature = "bundled-embedder")]
