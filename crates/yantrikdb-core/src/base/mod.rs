@@ -3,6 +3,7 @@ pub mod compression;
 pub mod datetext;
 pub mod encryption;
 pub mod error;
+pub mod fact_key;
 pub mod fitting;
 pub mod hlc;
 pub mod payload_digest;
