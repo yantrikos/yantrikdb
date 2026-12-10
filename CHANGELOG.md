@@ -8,6 +8,18 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **A consolidation summary no longer becomes a standing instruction
+  (#388).** A plain consolidation summary is stored with `source = 'user'`,
+  although its text is written by the consolidating caller, often an LLM. A
+  summary that started with "Always ..." was therefore extracted as the
+  user's own standing instruction, even when every record it summarised was
+  `inference`. The facet scan now skips every row a consolidation wrote
+  (replacing or additive), and `recall_facets` no longer serves a facet
+  whose evidence is a summary, which covers facets already built this way.
+  The source stamped on summaries is unchanged.
+
 ## 0.27.0 — 2026-12-08
 
 ### Security
