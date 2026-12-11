@@ -14,6 +14,7 @@ mod claims_lane;
 pub use claims_lane::ChainGateMode;
 pub(crate) mod foreign_sqlite;
 pub use foreign_sqlite::{ForeignSqliteMode, SQLITE_CONSTRAINT_COMMITHOOK};
+pub use rerank::RERANK_MAX_SCORED;
 mod cognition;
 mod coherence;
 pub mod conflict;
@@ -64,6 +65,7 @@ pub mod reembed;
 pub mod reextract;
 pub mod repair;
 mod replay_engine;
+mod rerank;
 mod reservation;
 mod sanitize;
 mod savepoint;
@@ -108,6 +110,10 @@ use crate::graph_index::GraphIndex;
 use crate::hlc::{HLCTimestamp, HLC};
 use crate::hnsw::HnswIndex;
 use crate::provenance::GateVerdict;
+
+/// #398: meta marker set once the open-time scan for memory rows written
+/// in plaintext on an encrypted store has run (and sealed any it found).
+const META_MEMORY_SEAL_REPAIR: &str = "memory_seal_repair_398";
 use crate::schema::{
     MIGRATE_V10_TO_V11, MIGRATE_V11_TO_V12, MIGRATE_V12_TO_V13, MIGRATE_V13_TO_V14,
     MIGRATE_V14_TO_V15, MIGRATE_V15_TO_V16, MIGRATE_V16_TO_V17, MIGRATE_V17_TO_V18,
@@ -120,8 +126,8 @@ use crate::schema::{
     MIGRATE_V41_TO_V42, MIGRATE_V42_TO_V43, MIGRATE_V44_TO_V45, MIGRATE_V45_TO_V46,
     MIGRATE_V46_TO_V47, MIGRATE_V47_TO_V48, MIGRATE_V48_TO_V49, MIGRATE_V49_TO_V50,
     MIGRATE_V4_TO_V5, MIGRATE_V50_TO_V51, MIGRATE_V51_TO_V52, MIGRATE_V52_TO_V53,
-    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7, MIGRATE_V7_TO_V8,
-    MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10, SCHEMA_SQL, SCHEMA_VERSION,
+    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V55_TO_V56, MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7,
+    MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10, SCHEMA_SQL, SCHEMA_VERSION,
 };
 use crate::types::*;
 
@@ -314,6 +320,10 @@ pub struct YantrikDB {
     /// Optional text-to-embedding converter. When set, enables `record_text()`
     /// and `recall_text()` which auto-embed text without an external server.
     embedder: Option<Box<dyn crate::types::Embedder + Send + Sync>>,
+    /// Optional reranker for the opt-in rerank stage of recall
+    /// ([`Self::recall_reranked`]). Read once per reranked recall; the
+    /// reranker is called with no engine lock held.
+    pub(crate) reranker: RwLock<Option<std::sync::Arc<dyn crate::types::Reranker>>>,
     /// Cache of active sessions: namespace → session_id
     pub(crate) active_sessions: RwLock<HashMap<String, String>>,
     /// **Issue #41 reembed primitive.** Synchronized cutover barrier
@@ -371,12 +381,43 @@ pub struct YantrikDB {
     /// request, so mounting or unmounting never blocks a recall in
     /// flight.
     pub(crate) packs: parking_lot::RwLock<Vec<std::sync::Arc<crate::engine::pack::MountedPack>>>,
+    /// Serialises `distributed::replication::apply_ops` (#271 review). Each
+    /// op is checked against the oplog, materialized, then inserted, under
+    /// separate connection locks (materialization takes the lock itself), so
+    /// two callers applying the same batch both applied, and both counted,
+    /// the ops they raced on. The GIL used to serialise the Python callers.
+    ///
+    /// Lock order (Rule 1): taken before `conn`; held across the whole
+    /// batch, which takes `conn` and later locks itself.
+    pub(crate) apply_ops_lock: Mutex<()>,
+    /// Serialises pack installs (#271 review): an install unmounts, copies
+    /// (or converts) and remounts one file, and two installs of the same
+    /// pack interleaving those steps double-mounted it or read a
+    /// half-copied file.
+    ///
+    /// Lock order (Rule 1): taken before `conn` and the `packs` registry;
+    /// held across the whole install, uninstall or remount.
+    pub(crate) pack_install_lock: Mutex<()>,
+    /// Serialises chunk backfills (`rechunk_long_records*`): two runs at
+    /// once both embedded and wrote every window. Ending consistent, at
+    /// twice the cost; the second now finds nothing left to do.
+    ///
+    /// Lock order (Rule 1): taken before `conn`; held across the whole
+    /// backfill. The Python binding's embed callback re-takes the GIL
+    /// while it is held, so it must never be taken with the GIL held: the
+    /// binding releases the GIL before calling into the backfill.
+    pub(crate) rechunk_lock: Mutex<()>,
 
     /// Whether this database's embedder identity is already on disk.
     /// Keeps `stamp_embedder_identity_once` to a relaxed atomic load on
     /// the `record_text` hot path after the first write.
     pub(crate) embedder_identity_stamped: std::sync::atomic::AtomicBool,
 }
+
+/// An embedder the engine does not hold, called on a write's text: the
+/// Python binding's caller-attached one (see
+/// `record_text_embedded_by_sync_only`).
+pub(crate) type TextEmbedder<'a> = dyn Fn(&str) -> Result<Vec<f32>> + Sync + 'a;
 
 impl YantrikDB {
     /// Acquire a read connection from the pool. Round-robin across pool
@@ -586,14 +627,19 @@ impl YantrikDB {
         )
         .ok()?;
 
+        // Prefer a hot row, and decode a compressed (cold-tier) blob before
+        // measuring: its byte length says nothing about the dimension, and
+        // a store whose first row was archived failed to reopen with
+        // "embedding dimension mismatch".
         let measured = conn
             .query_row(
-                "SELECT length(embedding) FROM memories WHERE embedding IS NOT NULL LIMIT 1",
+                "SELECT embedding FROM memories WHERE embedding IS NOT NULL \
+                 ORDER BY (storage_tier = 'cold') LIMIT 1",
                 [],
-                |r| r.get::<_, i64>(0),
+                |r| r.get::<_, Vec<u8>>(0),
             )
             .ok()
-            .map(|bytes| bytes as usize / std::mem::size_of::<f32>())
+            .map(|blob| crate::compression::decode_embedding_blob(&blob).len())
             .filter(|d| *d > 0);
         let claimed = match Self::read_embedder_identity(&conn) {
             Ok(Some((_, _, dim))) if dim > 0 => Some(dim),
@@ -648,9 +694,22 @@ impl YantrikDB {
     /// error — `set_embedder_named` is atomic.
     #[cfg(feature = "embedder-download")]
     pub fn set_embedder_named(&mut self, name: &str) -> Result<()> {
-        use crate::embedder::DownloadedEmbedder;
-        let downloaded = DownloadedEmbedder::fetch(name)?;
+        let downloaded = crate::embedder::DownloadedEmbedder::fetch(name)?;
+        self.set_downloaded_embedder(downloaded)
+    }
+
+    /// The second half of [`Self::set_embedder_named`]: install a model
+    /// already fetched with `DownloadedEmbedder::fetch(name)`, under the same
+    /// dimension contract. A host that cannot block while it holds exclusive
+    /// access (the Python binding, #271) fetches first (network, SHA-256
+    /// verification, load) and takes `&mut self` only for this swap.
+    #[cfg(feature = "embedder-download")]
+    pub fn set_downloaded_embedder(
+        &mut self,
+        downloaded: crate::embedder::DownloadedEmbedder,
+    ) -> Result<()> {
         if downloaded.dim() != self.embedding_dim() {
+            let name = crate::Embedder::name(&downloaded).unwrap_or_default();
             return Err(crate::error::YantrikDbError::InvalidInput(format!(
                 "embedder {name:?} dim={} but engine was opened with dim={}; \
                  either reopen with `YantrikDB::new(path, {})` or pick a \
@@ -717,6 +776,18 @@ impl YantrikDB {
                 error = %e,
                 "oplog payload encryption migration FAILED — pre-0.13.2 plaintext \
                  may remain on disk; see oplog_plaintext_rows()"
+            );
+        }
+        // #398: seal memory rows that the queued-reembed drain or a
+        // replicated apply wrote in plaintext. Same shape as the oplog
+        // seal above: every open of an encrypted store, a no-op once
+        // healed, best-effort at the call site, checkable through
+        // `memory_plaintext_rows()`.
+        if let Err(e) = db.migrate_plaintext_memory_rows() {
+            tracing::error!(
+                error = %e,
+                "memory row encryption repair FAILED — rows written in plaintext \
+                 (#398) may remain on disk; see memory_plaintext_rows()"
             );
         }
     }
@@ -804,7 +875,18 @@ impl YantrikDB {
             })
         }
 
-        let conn = at("open", Connection::open(db_path))?;
+        let mut conn = at("open", Connection::open(db_path))?;
+
+        // Every transaction on the write connection starts with the write
+        // lock (BEGIN IMMEDIATE), not DEFERRED (#298). A deferred transaction
+        // that reads before it writes has to upgrade a read lock to a write
+        // lock, and SQLite never runs the busy handler for that upgrade:
+        // sqlite3BtreeBeginTrans retries only while the connection holds no
+        // transaction at all. So while another process held the write lock,
+        // record() failed at once with "database is locked" instead of waiting
+        // busy_timeout. Taking the lock up front makes the wait apply. The
+        // savepoint guard does the same for an outermost savepoint.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
 
         // Enforce SQLite pragmas for durability + performance.
         // See CONCURRENCY.md and ops/runbooks/disk-full.md.
@@ -821,6 +903,11 @@ impl YantrikDB {
         //   under concurrent access (e.g., oplog GC + consolidation).
         // wal_autocheckpoint=1000: auto-checkpoint after 1000 pages (~4MB).
         //   Prevents unbounded WAL growth under sustained write load.
+        // journal_size_limit=4194304: once a checkpoint has reset the WAL,
+        //   truncate the -wal file back to 4MB (one autocheckpoint band).
+        //   A passive checkpoint resets the write offset but never shrinks
+        //   the file, so without this the WAL keeps its high-water mark for
+        //   the life of the process (issue #299).
         at(
             "pragmas",
             conn.execute_batch(
@@ -828,7 +915,8 @@ impl YantrikDB {
                  PRAGMA synchronous=NORMAL; \
                  PRAGMA foreign_keys=ON; \
                  PRAGMA busy_timeout=5000; \
-                 PRAGMA wal_autocheckpoint=1000;",
+                 PRAGMA wal_autocheckpoint=1000; \
+                 PRAGMA journal_size_limit=4194304;",
             ),
         )?;
 
@@ -924,6 +1012,7 @@ impl YantrikDB {
             (52, MIGRATE_V52_TO_V53),
             (53, MIGRATE_V53_TO_V54),
             (54, MIGRATE_V54_TO_V55),
+            (55, MIGRATE_V55_TO_V56),
         ];
         if let Some(v) = existing_version {
             for &(from_v, sql) in migrations {
@@ -1102,6 +1191,12 @@ impl YantrikDB {
                 }
             }
         }
+
+        // #277: chunk rows minted under an older chunk geometry are
+        // dropped once, before the vector index is built from them below,
+        // so no snippet indexes a stored ordinal into windows the row was
+        // not minted from. See `chunking::purge_stale_geometry`.
+        rewrap("chunk_geometry", chunking::purge_stale_geometry(&conn))?;
 
         // Populate seed substitution categories (idempotent)
         rewrap(
@@ -1656,6 +1751,10 @@ impl YantrikDB {
             );
         }
         foreign_sqlite.note_data_version(&conn);
+        // Seed the shm identity now, not at the first write: a foreign
+        // connection that opens and closes before that first write would
+        // otherwise unlink the shm behind an empty slot (issue #339 scenario B).
+        foreign_sqlite.seed_shm_identity();
 
         // Missing is the v42-upgrade-compatible default. A malformed or zero
         // persisted value fails open() loudly: silently disabling a write-
@@ -1727,6 +1826,7 @@ impl YantrikDB {
             graph_index: RwLock::new(graph_index),
             enc,
             embedder: None,
+            reranker: RwLock::new(None),
             active_sessions: RwLock::new(active_sessions),
             // Issue #41: WriteRouter starts in Normal state. Reembed
             // is the only path that flips it to Queueing; until then,
@@ -1772,6 +1872,9 @@ impl YantrikDB {
             })),
             index_write_lock: parking_lot::Mutex::new(()),
             packs: parking_lot::RwLock::new(Vec::new()),
+            apply_ops_lock: Mutex::new(()),
+            pack_install_lock: Mutex::new(()),
+            rechunk_lock: Mutex::new(()),
             embedder_identity_stamped: std::sync::atomic::AtomicBool::new(
                 persisted_embedder_present,
             ),
@@ -2247,9 +2350,7 @@ impl YantrikDB {
         source: &str,
         metadata: &serde_json::Value,
     ) -> Result<GateVerdict> {
-        use crate::provenance::{
-            check_provenance_consistency_opt, ClaimKind, ConfidenceBasis, GateMode, Source,
-        };
+        use crate::provenance::{check_provenance_consistency_opt, ClaimKind, GateMode, Source};
         let mode = self.provenance_gate_mode();
         if mode == GateMode::Off {
             return Ok(GateVerdict::Clean);
@@ -2283,10 +2384,10 @@ impl YantrikDB {
             let Ok(src) = Source::parse(source) else {
                 return Ok(());
             };
-            let basis = match metadata.get("confidence_basis").and_then(|v| v.as_str()) {
-                Some(b) => Some(ConfidenceBasis::parse(b)?),
-                None => None,
-            };
+            // The single parse site for the declared basis (issue #319):
+            // the write paths stamp the `confidence_basis` column from
+            // this same parse, so gate and column cannot disagree.
+            let basis = crate::provenance::declared_confidence_basis(metadata)?;
             let kind = ClaimKind::parse(metadata.get("kind").and_then(|v| v.as_str()));
             let override_kind = metadata
                 .get("override_kind")
@@ -2582,6 +2683,123 @@ impl YantrikDB {
         Ok(n)
     }
 
+    /// #398: the memory rows of an encrypted store whose `text` or
+    /// `metadata` is stored in plaintext: `(rid, text_is_plain,
+    /// metadata_is_plain)`. A sealed field is standard base64, so a field
+    /// holding any character outside `[A-Za-z0-9+/=]` cannot be ciphertext.
+    /// The SQL GLOB and `is_plain` apply that one test (the GLOB to narrow
+    /// the scan, `is_plain` to say which field matched). A field made only
+    /// of base64 characters is never listed: if it fails to decrypt it is
+    /// damaged ciphertext, not plaintext, and sealing it would hide that.
+    fn plaintext_memory_fields(conn: &Connection) -> Result<Vec<(String, bool, bool)>> {
+        let is_plain = |s: &str| {
+            s.bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='))
+        };
+        let mut stmt = conn.prepare(
+            "SELECT rid, text, metadata FROM memories \
+             WHERE text GLOB '*[^A-Za-z0-9+/=]*' \
+                OR metadata GLOB '*[^A-Za-z0-9+/=]*'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rid, text, metadata) = row?;
+            let text_plain = is_plain(&text);
+            let meta_plain = metadata.as_deref().is_some_and(is_plain);
+            if text_plain || meta_plain {
+                out.push((rid, text_plain, meta_plain));
+            }
+        }
+        Ok(out)
+    }
+
+    /// #398: how many memory rows of an encrypted store still hold a
+    /// plaintext `text` or `metadata`. Always 0 on a plaintext store. The
+    /// operator's check that the open-time repair did its job, as
+    /// [`Self::oplog_plaintext_rows`] is for the oplog seal.
+    pub fn memory_plaintext_rows(&self) -> Result<usize> {
+        if self.enc.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock();
+        Ok(Self::plaintext_memory_fields(&conn)?.len())
+    }
+
+    /// #398: seal memory rows written in plaintext on an encrypted store.
+    ///
+    /// Before #398 the queued-during-reembed drain and the replicated
+    /// record/consolidate applies stored `text` and `metadata` as received,
+    /// so on an encrypted store those rows sat on disk in plaintext and
+    /// could not be read back (`get` failed to decrypt them). Each
+    /// plaintext field is encrypted in place, in one transaction; the
+    /// `text` update re-indexes the row's FTS entry through the existing
+    /// trigger. Then, as in [`Self::migrate_oplog_payload_encryption`],
+    /// VACUUM and a WAL truncate erase the freed pages that still hold the
+    /// plaintext. Runs on every open of an encrypted store; a no-op once
+    /// healed and on plaintext stores.
+    pub(crate) fn migrate_plaintext_memory_rows(&self) -> Result<usize> {
+        let Some(enc) = self.enc.as_ref() else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock();
+        // The scan reads every row's text, so it runs once per store: an
+        // engine with the #398 fix writes no new plaintext rows. The
+        // marker is set only after a scan (and any repair) succeeds.
+        if Self::get_meta(&conn, META_MEMORY_SEAL_REPAIR)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let found = Self::plaintext_memory_fields(&conn)?;
+        let mark_done = |c: &Connection| -> Result<()> {
+            c.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                rusqlite::params![META_MEMORY_SEAL_REPAIR],
+            )?;
+            Ok(())
+        };
+        if found.is_empty() {
+            mark_done(&conn)?;
+            return Ok(0);
+        }
+        let n = found.len();
+        tracing::warn!(
+            rows = n,
+            "memory row encryption repair STARTING — sealing rows written in \
+             plaintext (#398), then rewriting the file to erase freed pages"
+        );
+        let tx = conn.unchecked_transaction()?;
+        for (rid, text_plain, meta_plain) in &found {
+            let (text, metadata): (String, Option<String>) = tx.query_row(
+                "SELECT text, metadata FROM memories WHERE rid = ?1",
+                rusqlite::params![rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if *text_plain {
+                tx.execute(
+                    "UPDATE memories SET text = ?1 WHERE rid = ?2",
+                    rusqlite::params![enc.encrypt_string(&text)?, rid],
+                )?;
+            }
+            if let (true, Some(m)) = (*meta_plain, metadata.as_deref()) {
+                tx.execute(
+                    "UPDATE memories SET metadata = ?1 WHERE rid = ?2",
+                    rusqlite::params![enc.encrypt_string(m)?, rid],
+                )?;
+            }
+        }
+        mark_done(&tx)?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        tracing::warn!(rows = n, "memory row encryption repair COMPLETE");
+        Ok(n)
+    }
+
     /// Close the database connection. After this, the engine cannot be used.
     ///
     /// parking_lot::Mutex::into_inner returns T directly (no PoisonError),
@@ -2809,6 +3027,28 @@ impl YantrikDB {
         Ok(n.max(0) as u64)
     }
 
+    /// The probed embedder window the write path chunks under, in chars;
+    /// `None` when no window is known (unprobed, or probed and found not to
+    /// truncate), in which case nothing is chunked.
+    ///
+    /// For a caller that embeds **outside** the engine and supplies window
+    /// vectors to `record_with_idempotency_and_chunks`: read the window once,
+    /// lay the windows out with [`chunk_ranges_for_window`](Self::chunk_ranges_for_window),
+    /// embed them, and pass the same window back with the vectors, so the
+    /// engine can refuse vectors laid out under a window that has since
+    /// changed.
+    pub fn chunk_window(&self) -> Option<usize> {
+        self.known_window()
+    }
+
+    /// Window ranges 1.. of `text` under `window` — the same geometry the
+    /// engine's own write path and `rechunk_long_records` mint. Byte ranges
+    /// on `char` boundaries. Empty when the text fits in one window (chunk 0,
+    /// the record's own vector, then covers all of it).
+    pub fn chunk_ranges_for_window(text: &str, window: usize) -> Vec<(usize, usize)> {
+        chunking::plan_ranges(text, window).unwrap_or_default()
+    }
+
     /// Whether a runtime embedder is configured. Derives from
     /// SearchState — single source of truth after #41 layer 2.
     pub fn has_embedder(&self) -> bool {
@@ -2967,6 +3207,8 @@ impl YantrikDB {
             created_at,
             true,
             None,
+            crate::payload_digest::PayloadVariant::RecordText,
+            None,
         )
     }
 
@@ -2989,6 +3231,7 @@ impl YantrikDB {
         idempotency_key: Option<&str>,
         created_at: Option<f64>,
         synthesis: Option<&SynthesisAdmission>,
+        digest_variant: crate::payload_digest::PayloadVariant,
     ) -> Result<String> {
         self.record_text_with_idempotency_routed(
             text,
@@ -3006,6 +3249,57 @@ impl YantrikDB {
             created_at,
             false,
             synthesis,
+            digest_variant,
+            None,
+        )
+    }
+
+    /// [`Self::record_text_with_idempotency_sync_only`] with the text
+    /// embedded by `text_embedder` instead of the engine's own embedder:
+    /// for an embedder the engine cannot hold (the Python binding's
+    /// caller-attached one). Everything else is the engine path's: the
+    /// RecordText digest (the vector is not part of the payload, so a retry
+    /// is judged on what the caller supplied), the pre-admission probe (an
+    /// idempotent retry returns before `text_embedder` is ever called), the
+    /// chunk plan, and the reembed revalidation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_text_embedded_by_sync_only(
+        &self,
+        text: &str,
+        memory_type: &str,
+        importance: f64,
+        valence: f64,
+        half_life: f64,
+        metadata: &serde_json::Value,
+        namespace: &str,
+        certainty: f64,
+        domain: &str,
+        source: &str,
+        emotional_state: Option<&str>,
+        idempotency_key: Option<&str>,
+        created_at: Option<f64>,
+        synthesis: Option<&SynthesisAdmission>,
+        digest_variant: crate::payload_digest::PayloadVariant,
+        text_embedder: &TextEmbedder<'_>,
+    ) -> Result<String> {
+        self.record_text_with_idempotency_routed(
+            text,
+            memory_type,
+            importance,
+            valence,
+            half_life,
+            metadata,
+            namespace,
+            certainty,
+            domain,
+            source,
+            emotional_state,
+            idempotency_key,
+            created_at,
+            false,
+            synthesis,
+            digest_variant,
+            Some(text_embedder),
         )
     }
 
@@ -3027,6 +3321,12 @@ impl YantrikDB {
         created_at: Option<f64>,
         allow_queued_route: bool,
         synthesis: Option<&SynthesisAdmission>,
+        // #330: which payload shape decides idempotency. `Consolidation`
+        // leaves the engine-derived half_life out — see `PayloadVariant`.
+        digest_variant: crate::payload_digest::PayloadVariant,
+        // An embedder the engine does not hold, used in place of the
+        // runtime one (see `record_text_embedded_by_sync_only`).
+        text_embedder: Option<&TextEmbedder<'_>>,
     ) -> Result<String> {
         self.foreign_commit_precheck()?;
         // v0.9.3 contract gate: scalars validated BEFORE calibration mutates
@@ -3056,7 +3356,10 @@ impl YantrikDB {
         // after acquiring and revalidating the sync guard: a queue-mode
         // deferral must not mutate durable metadata while claiming that no
         // durable state changed.
-        if allow_queued_route {
+        // A vector the caller's embedder made is not the engine embedder's:
+        // stamping the engine's identity would label the store with a model
+        // that did not build its vectors (#304 review 3).
+        if allow_queued_route && text_embedder.is_none() {
             self.stamp_embedder_identity_once();
         }
         // Task 29 (Ingest Integrity): strip any leaked tool-call
@@ -3111,7 +3414,7 @@ impl YantrikDB {
                     });
                 }
                 let view = crate::payload_digest::PayloadView {
-                    variant: crate::payload_digest::PayloadVariant::RecordText,
+                    variant: digest_variant,
                     namespace,
                     text,
                     memory_type,
@@ -3146,11 +3449,27 @@ impl YantrikDB {
             let state_for_embed = self.search_state.load_full();
             let gen_pre = state_for_embed.generation;
             let digest_pre = state_for_embed.runtime_embedder_digest.clone();
-            let embedder = state_for_embed
-                .embedder
-                .as_ref()
-                .ok_or(YantrikDbError::NoEmbedder)?
-                .clone();
+            // The caller's embedder when given, else the runtime one; the
+            // caller's needs no engine embedder at all.
+            let engine_embedder = match text_embedder {
+                Some(_) => None,
+                None => Some(
+                    state_for_embed
+                        .embedder
+                        .as_ref()
+                        .ok_or(YantrikDbError::NoEmbedder)?
+                        .clone(),
+                ),
+            };
+            let embed_one = |t: &str| -> Result<Vec<f32>> {
+                match (text_embedder, engine_embedder.as_ref()) {
+                    (Some(f), _) => f(t),
+                    (None, Some(e)) => e
+                        .embed(t)
+                        .map_err(|err| YantrikDbError::Inference(err.to_string())),
+                    (None, None) => Err(YantrikDbError::NoEmbedder),
+                }
+            };
             // v0.9.3: capture the snapshot's dim for output validation below
             // (authoritative for THIS generation; the step-5 revalidation
             // retries if a swap lands mid-embed).
@@ -3162,9 +3481,7 @@ impl YantrikDB {
             drop(state_for_embed);
 
             // Step 2: embed OUTSIDE any guard. Slow step.
-            let embedding = embedder
-                .embed(text)
-                .map_err(|e| YantrikDbError::Inference(e.to_string()))?;
+            let embedding = embed_one(text)?;
             // v0.9.3 contract gate: validate the embedder's output before
             // committing (this loop bypasses `self.embed()`, so it needs
             // its own gate — an external embedder can emit NaN, issue #60).
@@ -3180,9 +3497,7 @@ impl YantrikDB {
                 Some(ranges) => {
                     let mut cv = Vec::with_capacity(ranges.len());
                     for (i, (a, b)) in ranges.iter().enumerate() {
-                        let v = embedder
-                            .embed(&text[*a..*b])
-                            .map_err(|e| YantrikDbError::Inference(e.to_string()))?;
+                        let v = embed_one(&text[*a..*b])?;
                         crate::validate::validate_embedding("record_text#chunk", &v, dim_pre)?;
                         cv.push((i + 1, v));
                     }
@@ -3259,7 +3574,7 @@ impl YantrikDB {
                 continue;
             }
 
-            if !allow_queued_route {
+            if !allow_queued_route && text_embedder.is_none() {
                 self.stamp_embedder_identity_once();
             }
 
