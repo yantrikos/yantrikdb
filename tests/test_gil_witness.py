@@ -677,6 +677,7 @@ RELEASES = {
     "last_maintenance_cycle": lambda db, c: db.last_maintenance_cycle(),
     "auto_relate": lambda db, c: db.auto_relate(),
     "maintain_source_turn_backfill": lambda db, c: db.maintain_source_turn_backfill(),
+    "maintain_confidence_basis_backfill": lambda db, c: db.maintain_confidence_basis_backfill(),
     "integrity_check": lambda db, c: db.integrity_check(),
     "oplog_plaintext_rows": lambda db, c: db.oplog_plaintext_rows(),
     # witnessed by its own test below, on an encrypted store: on the
