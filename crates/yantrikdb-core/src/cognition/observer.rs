@@ -307,10 +307,36 @@ pub struct ObserverConfig {
     pub batch_persist_threshold: usize,
     /// Batch persistence interval — persist after this many seconds.
     pub batch_persist_interval_secs: f64,
-    /// Maximum events per second across all kinds (rate limiting).
+    /// Maximum events per second **per namespace** (rate limiting).
+    ///
+    /// Scoped, not global: one noisy namespace must not spend another
+    /// namespace's budget and have its drops attributed elsewhere.
     pub max_events_per_sec: f64,
     /// Sliding window size for rate calculations (seconds).
     pub rate_window_secs: f64,
+    /// How many namespaces may hold observer storage at once.
+    ///
+    /// The store-wide ceiling on scopes, and a capacity limit, not an eviction
+    /// rule: a write that would create a scope beyond it is refused with
+    /// `YantrikDbError::ObserverNamespaceLimit` and writes nothing. No scope's
+    /// data is ever deleted to make room.
+    ///
+    /// `default` is always admitted, and its slot is part of this count — so at
+    /// most `max_namespaces - 1` other scopes can exist. A first guess, not a
+    /// measurement; it is config, not a wire format.
+    #[serde(default = "ObserverConfig::default_max_namespaces")]
+    pub max_namespaces: usize,
+    /// Buffer capacity for any namespace other than `default`.
+    ///
+    /// `default` keeps `buffer_capacity` (10,000) for compatibility; a second
+    /// scope starts smaller. The effective value is the smaller of this and
+    /// `buffer_capacity` — **under the store-wide config**. A per-scope
+    /// `config:{ns}` override of `buffer_capacity` or of this field raises that
+    /// scope's capacity, so the store-wide figure
+    /// `buffer_capacity + (max_namespaces - 1) × non_default_buffer_capacity`
+    /// holds only while no scope carries such an override.
+    #[serde(default = "ObserverConfig::default_non_default_buffer_capacity")]
+    pub non_default_buffer_capacity: usize,
 }
 
 impl Default for ObserverConfig {
@@ -323,14 +349,33 @@ impl Default for ObserverConfig {
             batch_persist_interval_secs: 60.0,
             max_events_per_sec: 100.0,
             rate_window_secs: 300.0, // 5-minute window
+            max_namespaces: Self::default_max_namespaces(),
+            non_default_buffer_capacity: Self::default_non_default_buffer_capacity(),
         }
     }
 }
 
 impl ObserverConfig {
+    fn default_max_namespaces() -> usize {
+        32
+    }
+
+    fn default_non_default_buffer_capacity() -> usize {
+        2_000
+    }
+
     /// Check whether an event kind is enabled.
     pub fn is_enabled(&self, kind: EventKind) -> bool {
         !self.disabled_kinds.contains(&kind)
+    }
+
+    /// The buffer capacity this namespace may use.
+    pub fn capacity_for(&self, namespace: &str) -> usize {
+        if namespace == "default" {
+            self.buffer_capacity
+        } else {
+            self.buffer_capacity.min(self.non_default_buffer_capacity)
+        }
     }
 }
 

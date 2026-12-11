@@ -296,6 +296,10 @@ impl YantrikDB {
 /// Apply remote ops to a local YantrikDB instance. Idempotent via INSERT OR IGNORE on op_id.
 /// Returns the number of ops actually applied (newly inserted).
 pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
+    // One batch at a time: the exists-check, materialization and oplog insert
+    // below are separate steps, and two overlapping callers would each apply
+    // (and count) the ops they race on.
+    let _serial = db.apply_ops_lock.lock();
     // **Item 4a single-origin ingress guard.** If an authoritative origin is
     // configured, PREFLIGHT the whole batch before any HLC merge / oplog /
     // materialization: a single foreign-origin protected write rejects the
@@ -393,6 +397,7 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
         "record" | "record_with_rid" => {
             let synthesis_changes = materialize_record(
                 &*db.conn(),
+                db.encryption(),
                 &op.payload,
                 db.embedding_dim(),
                 &op.origin_actor,
@@ -532,7 +537,13 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             }
         }
         "consolidate" => {
-            materialize_consolidate(&*db.conn(), &op.payload, &op.hlc, &op.origin_actor)?;
+            materialize_consolidate(
+                &*db.conn(),
+                db.encryption(),
+                &op.payload,
+                &op.hlc,
+                &op.origin_actor,
+            )?;
             // Cache: insert consolidated memory + mark sources
             let consolidated_rid = op.payload["consolidated_rid"].as_str().unwrap_or_default();
             let text = op.payload["text"].as_str().unwrap_or("");
@@ -542,16 +553,25 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                 .is_some_and(|value| !value.is_null());
             let additive = op.payload["additive"].as_bool().unwrap_or(false);
             if !typed_synthesis && !consolidated_rid.is_empty() && !text.is_empty() {
-                let synthesis_descriptor: Option<(Option<String>, Option<String>, Option<String>)> =
-                    db.conn()
-                        .query_row(
-                            "SELECT synthesis_state, synthesis_axis, synthesis_granularity \
+                // #388: the cache row mirrors the durable row's source. It
+                // was hard-coded `user`, so a replica's recall source filter
+                // disagreed with the stored row until restart.
+                #[allow(clippy::type_complexity)]
+                let synthesis_descriptor: Option<(
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                )> = db
+                    .conn()
+                    .query_row(
+                        "SELECT synthesis_state, synthesis_axis, synthesis_granularity, source \
                          FROM memories WHERE rid = ?1",
-                            params![consolidated_rid],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                if let Some((synthesis_state, synthesis_axis, synthesis_granularity)) =
+                        params![consolidated_rid],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((synthesis_state, synthesis_axis, synthesis_granularity, row_source)) =
                     synthesis_descriptor
                 {
                     db.cache_insert(
@@ -574,7 +594,7 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                                 .to_string(),
                             certainty: 0.8,
                             domain: "general".to_string(),
-                            source: "user".to_string(),
+                            source: row_source,
                             emotional_state: None,
                         },
                     );
@@ -792,8 +812,22 @@ fn reverify_synthesis_dependents_in_tx(
     Ok(changes)
 }
 
+/// #398: the at-rest form of a text or metadata field on this store:
+/// ciphertext when the store is encrypted, the value itself otherwise.
+/// Replicated payloads are always plaintext.
+fn seal_for_store(
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    plaintext: &str,
+) -> Result<String> {
+    match enc {
+        Some(e) => e.encrypt_string(plaintext),
+        None => Ok(plaintext.to_string()),
+    }
+}
+
 fn materialize_record(
     conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
     payload: &serde_json::Value,
     _embedding_dim: usize,
     source_actor: &str,
@@ -843,6 +877,19 @@ fn materialize_record(
                 .get("metadata")
                 .and_then(crate::engine::thread::extract_source_turn),
         };
+    // #319: confidence_basis from the payload's source-row metadata, via
+    // the shared extractor — the follower stamps exactly the basis the
+    // origin record declared, canonicalized by the write gate's own
+    // parse. (No canonical scalar rides the payload for basis; the
+    // payload metadata is the authority, as it is for event time.)
+    let confidence_basis = payload
+        .get("metadata")
+        .and_then(crate::provenance::confidence_basis_column_value);
+    // v56: fact_key from the same payload metadata (lenient: a follower
+    // applies what the origin wrote).
+    let fact_key = payload
+        .get("metadata")
+        .and_then(crate::fact_key::fact_key_column_value);
 
     if rid.is_empty() {
         return Ok(SynthesisStateChanges::default()); // Can't materialize without a rid
@@ -944,6 +991,16 @@ fn materialize_record(
         "unverified"
     });
 
+    // #398: the payload is plaintext (peers of an encrypted store share the
+    // DEK and `extract_ops_since_enc` hands over the decrypted payload), so
+    // the follower seals text and metadata with its own provider before the
+    // row reaches disk, as the origin did. Before #398 an encrypted follower
+    // stored them as-is: plaintext at rest, and `get` failed to decrypt.
+    // Only the stored copies are sealed; `text` / `metadata` stay plaintext
+    // for everything derived below.
+    let stored_text = seal_for_store(enc, text)?;
+    let stored_metadata = seal_for_store(enc, &metadata)?;
+
     // Add-Wins Set: INSERT OR IGNORE means first writer wins (UUIDv7 = no collisions)
     let tx = conn.unchecked_transaction()?;
     // v50: preserve the completeness marker across this stamped apply (the
@@ -957,20 +1014,20 @@ fn materialize_record(
           certainty, domain, source, emotional_state, idempotency_key, origin_actor, \
           synthesis_axis, synthesis_granularity, synthesis_logical_key, \
           synthesis_evidence_version, synthesis_generation_hlc, synthesis_state, \
-          event_time_min, event_time_max, source_turn) \
+          event_time_min, event_time_max, source_turn, confidence_basis, fact_key) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             rid,
             mem_type,
-            text,
+            stored_text,
             created_at,
             updated_at,
             importance,
             half_life,
             created_at,
             valence,
-            metadata,
+            stored_metadata,
             namespace,
             certainty,
             domain,
@@ -1001,18 +1058,40 @@ fn materialize_record(
             event_time_max,
             // v50: the canonical scalar (or legacy-fallback parse) above.
             source_turn,
+            // #319: confidence_basis from the payload metadata above.
+            confidence_basis,
+            // v56: fact_key from the payload metadata above.
+            fact_key,
         ],
     )?;
     // v50 replay repair: when the row already existed (OR IGNORE no-op —
     // re-delivery, or a pre-v50 row) a NULL column may be FILLED from the
     // canonical scalar, but a non-NULL value is NEVER overwritten — the
     // existing value came from a write at least as new as this replay.
+    // #319 extends the same fill-NULL-only repair to confidence_basis
+    // (a pre-#319 row re-delivered by a fixed peer gains its basis; a
+    // stamped row is never rewritten by a replay).
     if inserted == 0 {
         if let Some(turn) = source_turn {
             tx.execute(
                 "UPDATE memories SET source_turn = ?1 \
                  WHERE rid = ?2 AND source_turn IS NULL",
                 params![turn, rid],
+            )?;
+        }
+        if let Some(basis) = confidence_basis.as_deref() {
+            tx.execute(
+                "UPDATE memories SET confidence_basis = ?1 \
+                 WHERE rid = ?2 AND confidence_basis IS NULL",
+                params![basis, rid],
+            )?;
+        }
+        // v56: the same fill-NULL-only repair for fact_key.
+        if let Some(key) = fact_key.as_deref() {
+            tx.execute(
+                "UPDATE memories SET fact_key = ?1 \
+                 WHERE rid = ?2 AND fact_key IS NULL",
+                params![key, rid],
             )?;
         }
     }
@@ -1188,6 +1267,9 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
          WHERE target_rid = ?1 AND status = 'active'",
         params![rid],
     )?;
+    // #389: the follower retires the forgotten record's pending triggers in
+    // the same transaction, as the leader's tombstone_inner does.
+    crate::triggers::expire_triggers_for_forgotten(&tx, rid)?;
     tx.commit()?;
 
     // HNSW vec index removal is handled by the materialize_op dispatcher
@@ -1198,6 +1280,7 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
 /// Materialize a "consolidate" op: insert into consolidation_members (set-union).
 fn materialize_consolidate(
     conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
     payload: &serde_json::Value,
     hlc: &[u8],
     actor_id: &str,
@@ -1242,43 +1325,66 @@ fn materialize_consolidate(
         let source_turn = payload
             .get("metadata")
             .and_then(crate::engine::thread::extract_source_turn);
+        // #319: confidence_basis from the same payload metadata, through
+        // the shared extractor — the consolidated row carries the basis
+        // its payload declares, canonicalized by the gate's parse.
+        let confidence_basis = payload
+            .get("metadata")
+            .and_then(crate::provenance::confidence_basis_column_value);
         let ts = crate::time::now_secs();
 
         let namespace = payload["namespace"].as_str().unwrap_or("default");
+        // #388: the source the origin stamped. An op from an engine that did
+        // not carry `record_source` keeps the column default it always got.
+        let source = payload["record_source"].as_str().unwrap_or("user");
+        // #398: sealed with the follower's provider, as in materialize_record.
+        let stored_text = seal_for_store(enc, text)?;
+        let stored_metadata = seal_for_store(enc, &metadata)?;
         // v50: preserve the completeness marker across this stamped apply.
         let marker_prior = crate::engine::thread::marker_snapshot(conn)?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO memories \
              (rid, type, text, created_at, updated_at, importance, \
               half_life, last_access, valence, metadata, namespace, \
-              event_time_min, event_time_max, source_turn) \
-             VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              event_time_min, event_time_max, source_turn, confidence_basis, source) \
+             VALUES (?1, 'semantic', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 consolidated_rid,
-                text,
+                stored_text,
                 ts,
                 ts,
                 importance,
                 half_life,
                 ts,
                 valence,
-                metadata,
+                stored_metadata,
                 namespace,
                 // v48 (#149) event time.
                 event_time_min,
                 event_time_max,
                 // v50 source turn.
                 source_turn,
+                // #319 confidence_basis.
+                confidence_basis,
+                source,
             ],
         )?;
         // v50 replay repair: fill NULL only, never overwrite (see
-        // materialize_record).
+        // materialize_record). #319 extends the same repair to
+        // confidence_basis.
         if inserted == 0 {
             if let Some(turn) = source_turn {
                 conn.execute(
                     "UPDATE memories SET source_turn = ?1 \
                      WHERE rid = ?2 AND source_turn IS NULL",
                     params![turn, consolidated_rid],
+                )?;
+            }
+            if let Some(basis) = confidence_basis.as_deref() {
+                conn.execute(
+                    "UPDATE memories SET confidence_basis = ?1 \
+                     WHERE rid = ?2 AND confidence_basis IS NULL",
+                    params![basis, consolidated_rid],
                 )?;
             }
         }
@@ -1890,6 +1996,68 @@ mod tests {
         assert_eq!(r2.ops_skipped, ops.len());
     }
 
+    /// Two threads applying the same batch must apply each op once between
+    /// them. The Python binding runs apply_ops with the GIL released (#271),
+    /// so two callers can now overlap; each checked "exists", materialized
+    /// and inserted under separate locks, and both counted the op.
+    #[test]
+    fn concurrent_apply_ops_applies_each_op_once() {
+        let a = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
+        for i in 0..15 {
+            a.record(
+                &format!("from A, memory {i} about alice and acme"),
+                "episodic",
+                0.5,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(1.0 + i as f32, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+            a.relate(&format!("Alice{i}"), "Acme", "works_at", 1.0)
+                .unwrap();
+        }
+        let ops = extract_ops_since(&a.conn(), None, None, None, 1000).unwrap();
+
+        for trial in 0..6 {
+            let b = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (r1, r2) = std::thread::scope(|s| {
+                let t1 = s.spawn(|| {
+                    barrier.wait();
+                    apply_ops(&b, &ops).unwrap()
+                });
+                let t2 = s.spawn(|| {
+                    barrier.wait();
+                    apply_ops(&b, &ops).unwrap()
+                });
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+            assert_eq!(
+                r1.ops_applied + r2.ops_applied,
+                ops.len(),
+                "trial {trial}: {} + {} ops applied for a batch of {}",
+                r1.ops_applied,
+                r2.ops_applied,
+                ops.len()
+            );
+            let rows: i64 = b
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM oplog WHERE origin_actor = 'A'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows as usize, ops.len(), "trial {trial}: oplog rows");
+        }
+    }
+
     #[test]
     fn test_materialize_record() {
         let a = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
@@ -1973,6 +2141,112 @@ mod tests {
             "emotional_state must survive replication"
         );
         assert_eq!(mem.namespace, "work");
+    }
+
+    #[test]
+    fn encrypted_follower_seals_a_replicated_consolidation() {
+        // #398: the consolidated row a follower materializes is sealed with
+        // the follower's provider, and reads back through the engine.
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+        let b = YantrikDB::new_encrypted(":memory:", 8, &key).unwrap();
+        let source_rid = rec(&b, "source memory");
+        let payload = serde_json::json!({
+            "consolidated_rid": "consol-398",
+            "source_rids": [source_rid],
+            "additive": true,
+            "text": "CONSOLIDATE-CANARY summary",
+            "importance": 0.6,
+            "metadata": {"note": "CONSOLIDATE-CANARY-META"},
+            "namespace": "default",
+        });
+        materialize_consolidate(&*b.conn(), b.encryption(), &payload, &[], "A").unwrap();
+        let (text, meta): (String, String) = b
+            .conn()
+            .query_row(
+                "SELECT text, metadata FROM memories WHERE rid = 'consol-398'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!text.contains("CANARY") && !meta.contains("CANARY"));
+        let mem = b.get("consol-398").unwrap().unwrap();
+        assert_eq!(mem.text, "CONSOLIDATE-CANARY summary");
+        assert_eq!(mem.metadata["note"], "CONSOLIDATE-CANARY-META");
+        assert_eq!(b.memory_plaintext_rows().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_materialize_consolidate_stamps_confidence_basis() {
+        // #319: the consolidated row materialized from a "consolidate" op
+        // carries the basis its payload metadata declares, canonicalized
+        // by the shared extractor — the same stamp every other writer
+        // applies. Before the fix this insert (like all the others) left
+        // the v37 column NULL.
+        let b = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+        let source_rid = rec(&b, "source memory");
+        let payload = serde_json::json!({
+            "consolidated_rid": "consol-319",
+            "source_rids": [source_rid],
+            "additive": true,
+            "text": "consolidated summary",
+            "importance": 0.6,
+            "metadata": {"confidence_basis": "Asserted"},
+            "namespace": "default",
+        });
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
+        let basis: Option<String> = b
+            .conn()
+            .query_row(
+                "SELECT confidence_basis FROM memories WHERE rid = 'consol-319'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(basis.as_deref(), Some("asserted"));
+
+        // Replay repair, mirroring materialize_record: a pre-#319
+        // consolidated row (column NULL) gains the basis on re-delivery,
+        // and a stamped row is never overwritten by a replay.
+        b.conn()
+            .execute(
+                "UPDATE memories SET confidence_basis = NULL WHERE rid = 'consol-319'",
+                [],
+            )
+            .unwrap();
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
+        let basis: Option<String> = b
+            .conn()
+            .query_row(
+                "SELECT confidence_basis FROM memories WHERE rid = 'consol-319'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(basis.as_deref(), Some("asserted"), "replay fills NULL");
+        b.conn()
+            .execute(
+                "UPDATE memories SET confidence_basis = 'verification' \
+                 WHERE rid = 'consol-319'",
+                [],
+            )
+            .unwrap();
+        materialize_consolidate(&*b.conn(), None, &payload, &[], "A").unwrap();
+        let basis: Option<String> = b
+            .conn()
+            .query_row(
+                "SELECT confidence_basis FROM memories WHERE rid = 'consol-319'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            basis.as_deref(),
+            Some("verification"),
+            "replay never overwrites a stamped basis"
+        );
     }
 
     // ── Item 4a.1 single-origin ingress guard ──
@@ -3120,6 +3394,74 @@ mod tests {
             })
             .unwrap();
         assert!(count >= 2); // At least 2 source_rids
+    }
+
+    /// #388: a summary's source survives the hop — on the durable row and
+    /// in the replica's scoring cache, which the recall source filter reads.
+    /// The cache used to be hard-coded `user`.
+    #[test]
+    fn a_replicated_summary_keeps_its_inference_source() {
+        let a = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
+        let rids: Vec<String> = ["mem1", "mem2"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                a.record(
+                    t,
+                    "episodic",
+                    0.5,
+                    0.0,
+                    604800.0,
+                    &empty_meta(),
+                    &vec_seed(1.0 + i as f32 * 0.1, 8),
+                    "default",
+                    0.8,
+                    "general",
+                    "user",
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let out = crate::consolidate::consolidate_cluster(
+            &a,
+            &rids,
+            "summary of mem1 and mem2",
+            Some(&vec_seed(3.0, 8)),
+        )
+        .unwrap();
+        let summary_rid = out["consolidated_rid"].as_str().unwrap().to_string();
+        let ops = extract_ops_since(&a.conn(), None, None, None, 1000).unwrap();
+
+        let source_on = |db: &YantrikDB| -> String {
+            db.conn()
+                .query_row(
+                    "SELECT source FROM memories WHERE rid = ?1",
+                    params![summary_rid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // Every op, in order: the summary's record op lands first.
+        let b = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+        apply_ops(&b, &ops).unwrap();
+        assert_eq!(source_on(&b), "inference");
+        assert_eq!(
+            b.scoring_cache
+                .read()
+                .get(&summary_rid)
+                .map(|r| r.source.clone()),
+            Some("inference".to_string()),
+            "the replica's cache must agree with the durable row"
+        );
+
+        // The consolidate op alone: its own insert of the summary row must
+        // carry the stamped source instead of the column default.
+        let consolidate_op = ops.iter().find(|o| o.op_type == "consolidate").unwrap();
+        let c = YantrikDB::new_with_actor(":memory:", 8, "C").unwrap();
+        apply_ops(&c, std::slice::from_ref(consolidate_op)).unwrap();
+        assert_eq!(source_on(&c), "inference");
     }
 
     /// Regression test for issue #13 (yantrikos/yantrikdb-server).

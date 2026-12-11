@@ -132,30 +132,73 @@ impl YantrikDB {
             0
         };
 
-        // Phase 0: Expire old triggers
+        // Phase 0: expire old triggers.
+        //
+        // The count is public: it reaches the Python result dict, the CLI's
+        // "Expired triggers:", the MCP tool and maintenance.think_triggers_expired.
+        // It is timed separately here instead of inside the run_check! block.
+        let phase_t0 = crate::time::Instant::now();
         let expired = crate::triggers::expire_triggers(self, ts)?;
+        tracing::debug!(
+            target: "yantrikdb::think",
+            phase = "expire_triggers",
+            ms = phase_t0.elapsed().as_millis() as u64,
+            "think phase"
+        );
 
         // Phase 1: Run all trigger checks
+        //
+        // These run UNCONDITIONALLY — they are not behind the run_* switches —
+        // so a "think with everything off" still executes them. The timing
+        // below exists to name the one that dominates on a large store.
         let mut all_triggers = Vec::new();
-        all_triggers.extend(crate::triggers::check_decay_triggers(
-            self,
-            config.importance_threshold,
-            config.decay_threshold,
-            config.max_triggers,
-        )?);
-        all_triggers.extend(crate::triggers::check_consolidation_triggers(
-            self,
-            config.min_active_memories,
-        )?);
-        all_triggers.extend(crate::triggers::check_conflict_escalation(self)?);
-        all_triggers.extend(crate::triggers::check_temporal_drift(self)?);
-        all_triggers.extend(crate::triggers::check_redundancy(
-            self,
-            config.redundancy_sim_threshold,
-        )?);
-        all_triggers.extend(crate::triggers::check_relationship_insight(self)?);
-        all_triggers.extend(crate::triggers::check_valence_trend(self)?);
-        all_triggers.extend(crate::triggers::check_entity_anomaly(self)?);
+        macro_rules! run_check {
+            ($label:expr, $call:expr) => {{
+                let t0 = crate::time::Instant::now();
+                let out = $call;
+                tracing::debug!(
+                    target: "yantrikdb::think",
+                    phase = $label,
+                    ms = t0.elapsed().as_millis() as u64,
+                    "think phase"
+                );
+                all_triggers.extend(out);
+            }};
+        }
+        run_check!(
+            "decay",
+            crate::triggers::check_decay_triggers(
+                self,
+                config.importance_threshold,
+                config.decay_threshold,
+                config.max_triggers,
+            )?
+        );
+        run_check!(
+            "consolidation",
+            crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
+        );
+        run_check!(
+            "conflict_escalation",
+            crate::triggers::check_conflict_escalation(self)?
+        );
+        run_check!(
+            "temporal_drift",
+            crate::triggers::check_temporal_drift(self)?
+        );
+        run_check!(
+            "redundancy",
+            crate::triggers::check_redundancy(self, config.redundancy_sim_threshold)?
+        );
+        run_check!(
+            "relationship_insight",
+            crate::triggers::check_relationship_insight(self)?
+        );
+        run_check!("valence_trend", crate::triggers::check_valence_trend(self)?);
+        run_check!(
+            "entity_anomaly",
+            crate::triggers::check_entity_anomaly(self)?
+        );
 
         // Phase 1.9 (v0.7.23 prototype): bridge free-text attribute-value
         // facts into the claim layer so the conflict scan below can see
@@ -636,6 +679,19 @@ impl YantrikDB {
         crate::triggers::get_pending_triggers(self, limit)
     }
 
+    /// Pending triggers sorted by urgency, scoped to `namespace` the way the
+    /// session digest scopes them: a trigger is listed when one of its source
+    /// records is in `namespace`; source-less (global) triggers are listed
+    /// only when `namespace` is `None`, which is exactly
+    /// [`Self::get_pending_triggers`].
+    pub fn get_pending_triggers_in(
+        &self,
+        namespace: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PersistedTrigger>> {
+        crate::triggers::get_pending_triggers_in(self, namespace, limit)
+    }
+
     /// Get trigger history with optional type filter.
     pub fn get_trigger_history(
         &self,
@@ -670,5 +726,114 @@ impl YantrikDB {
         limit: usize,
     ) -> Result<Vec<Pattern>> {
         crate::patterns::get_patterns(self, pattern_type, status, limit)
+    }
+
+    /// `(total, tombstoned)` evidence rows for one pattern, read at query time.
+    pub fn pattern_evidence_counts(&self, pattern_id: &str) -> Result<(i64, i64)> {
+        crate::patterns::pattern_evidence_counts(self, pattern_id)
+    }
+
+    /// The tokens that may not carry an `entity_bridge` or `entity_hub`
+    /// pattern in this store (#324): the built-in default, this store's
+    /// `add` and `keep`, and the effective list the miners apply.
+    pub fn pattern_entity_stopwords(&self) -> Result<crate::types::PatternEntityStopwords> {
+        let conn = self.conn();
+        let (add, keep) = crate::patterns::read_store_stopwords(&conn)?;
+        let effective = crate::patterns::effective_stopwords(&add, &keep);
+        Ok(crate::types::PatternEntityStopwords {
+            builtin: crate::patterns::BUILTIN_PATTERN_ENTITY_STOPWORDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            add,
+            keep,
+            effective: effective.into_iter().collect(),
+        })
+    }
+
+    /// Durably set this store's pattern-entity stopwords (#324), replacing
+    /// both lists. `add` extends the built-in default; `keep` exempts tokens
+    /// from it (`keep=["pdf"]` where a PDF is a real subject). Calling it
+    /// twice with the same lists changes nothing.
+    ///
+    /// Entries are trimmed, whitespace-collapsed and lowercased, and match a
+    /// whole entity name case-insensitively: `json` refuses `JSON` and `Json`
+    /// but not `JSON Schema`. Refused: an empty entry, one with no letter, one
+    /// over 64 characters, more than 2,000 entries in total, and a token in
+    /// both lists. On error the stored value is unchanged.
+    ///
+    /// Only patterns change: the entities, their links, claims and recall are
+    /// untouched. The next mining run retires active bridge and hub patterns
+    /// on a refused token (status `stale`, `context.retired_reason`), and
+    /// brings back, as the same row, any whose token is no longer refused.
+    pub fn set_pattern_entity_stopwords(&self, add: &[String], keep: &[String]) -> Result<()> {
+        let add = crate::patterns::validate_stopwords("add", add)?;
+        let keep = crate::patterns::validate_stopwords("keep", keep)?;
+        if add.len() + keep.len() > crate::patterns::STOPWORD_MAX_ENTRIES {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {} entries, at most {} allowed",
+                add.len() + keep.len(),
+                crate::patterns::STOPWORD_MAX_ENTRIES
+            )));
+        }
+        if let Some(both) = add.iter().find(|t| keep.contains(t)) {
+            return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                "pattern entity stopwords: {both:?} is in both `add` and `keep`"
+            )));
+        }
+        let value = serde_json::json!({ "add": add, "keep": keep }).to_string();
+        self.conn().execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![crate::patterns::PATTERN_ENTITY_STOPWORDS_META, value],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod think_expiry_tests {
+    use super::*;
+
+    /// `think()` must report how many triggers it expired.
+    ///
+    /// The count is public: it reaches the Python result dict, the CLI's
+    /// "Expired triggers:", the MCP tool and `maintenance.think_triggers_expired`.
+    /// When Phase 0 moved into the timing macro the count was dropped and
+    /// nothing in the suite noticed.
+    #[test]
+    fn think_reports_the_expired_trigger_count() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let past = crate::time::now_secs() - 3600.0;
+        {
+            let conn = db.conn();
+            for i in 0..3 {
+                conn.execute(
+                    "INSERT INTO trigger_log
+                     (trigger_id, trigger_type, urgency, status, reason, suggested_action,
+                      source_rids, context, created_at, expires_at, hlc, origin_actor)
+                     VALUES (?1, 'decay', 0.5, 'pending', 'test', 'review',
+                             '[]', '{}', ?2, ?3, x'00', 'test')",
+                    rusqlite::params![format!("trig_{i}"), past - 60.0, past],
+                )
+                .unwrap();
+            }
+        }
+
+        let config = ThinkConfig {
+            run_consolidation: false,
+            run_conflict_scan: false,
+            run_pattern_mining: false,
+            run_personality: false,
+            ..Default::default()
+        };
+        let result = db.think(&config).unwrap();
+        assert_eq!(
+            result.expired_triggers, 3,
+            "the expiry count must reach the caller"
+        );
+
+        // And it is a real count: a second run has nothing left to expire.
+        let again = db.think(&config).unwrap();
+        assert_eq!(again.expired_triggers, 0);
     }
 }

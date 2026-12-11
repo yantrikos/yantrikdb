@@ -1,0 +1,470 @@
+# Changelog
+
+All notable changes to YantrikDB, starting with 0.25. Earlier releases are
+described in the [GitHub release notes](https://github.com/yantrikos/yantrikdb/releases).
+Format: [Keep a Changelog](https://keepachangelog.com/). The maintainers keep
+this file up to date; contributors are welcome to add an entry under
+`Unreleased`, but it is not required.
+
+## Unreleased
+
+## 0.28.0 — 2026-12-10
+
+### Added
+
+- **Named facts (schema v56).** A writer can name the fact a record is a
+  version of, in metadata: `{"fact_key": "ct128/engine-version"}`. Names
+  are lowercase letters, digits and `. _ / -`, 3 to 128 characters,
+  starting with a letter or digit; input is lowercased, and an invalid
+  name is refused before anything is written. Every write path (single,
+  batch, `record_with_rid`, the queued-during-reembed drain, both
+  `correct()` paths and replication) mirrors the name into the new
+  `memories.fact_key` column. `fact_key_heads(key, namespace="default")`
+  returns the active versions nothing supersedes, newest first, through a
+  partial index. Versions are still joined by ordinary `supersedes`
+  links, so recall, history and as-of queries are unchanged. The name is
+  plaintext on encrypted stores, like `namespace` and `domain`.
+  - **Upgrade:** opening a store adds the column and index. Existing
+    records have no name. Upgrade followers before a leader writes names,
+    or their lookups miss records whose op they applied before the
+    upgrade (a re-delivered op fills the column).
+
+- **Namespace-scoped pending triggers (#389).**
+  - Rust: `YantrikDB::get_pending_triggers_in(namespace, limit)` and
+    `triggers::get_pending_triggers_in`.
+  - Python: `get_pending_triggers(limit=10, namespace=None)`.
+  - With a namespace, only triggers built from that namespace's records are
+    listed. Source-less, store-wide triggers (`conflict_escalation` and the
+    like) are left out. This is the scope the namespaced session digest
+    already used, and both now share one predicate.
+  - `namespace=None`, the default, is the existing unscoped list, so current
+    callers see no change.
+
+- **A long `record()` through a Python embedder is chunked when it is
+  written (#276, #278, by @Huy3ko).** With an embedder attached through
+  `set_embedder(obj)`, `record()` stored only the head vector, so the tail
+  of a record longer than the probed window was in no vector until
+  `rechunk_long_records()` ran. The wrapper now embeds the text's windows
+  next to the record's own vector, under the engine's geometry, so a write
+  and a later backfill mint the same windows.
+  - New Rust API for a caller that embeds outside the engine:
+    `YantrikDB::chunk_window()`, `YantrikDB::chunk_ranges_for_window()` and
+    `record_with_idempotency_and_chunks(..., chunks, chunk_window)`.
+    Malformed window vectors are refused. A window set laid out for other
+    geometry (a re-probed window, a different window count, or text the
+    ingest sanitizer changed) is dropped and the record is written
+    head-only, so the backfill mints its windows.
+  - During a reembed cutover the record is queued and the windows are
+    dropped, as the cutover drops every chunk row; this is now stated in
+    the code and logged at debug level.
+  - An explicit `embedding=` is still written without windows.
+
+- **`maintain_confidence_basis_backfill(batch=10000)` (Rust and Python,
+  #319).** Stamps `confidence_basis` on rows written before the fix below,
+  from the basis each row's own metadata declares, decrypting it on an
+  encrypted store. A row that declares no valid basis keeps NULL: the
+  backfill never invents one. It does not run on open. Call it until the
+  result's `complete` is true; an interrupted run resumes where it stopped,
+  and a re-run changes nothing.
+
+### Fixed
+
+- **Encrypted stores: records written by three apply paths were stored in
+  plaintext and could not be read back (#398).** The queued-during-reembed
+  drain, the replicated record apply and the replicated consolidation
+  apply stored the payload's text and metadata as received. Payloads are
+  plaintext, so on an encrypted store those rows sat on disk unencrypted,
+  and `get` failed on them with `Encryption("base64 decode: ...")`. All
+  three now seal text and metadata with the store's key, as every other
+  write path does.
+  - **Upgrade:** the first open of an encrypted store scans `memories`
+    once for fields holding a character no ciphertext can contain. It
+    seals each one in place, then runs `VACUUM` and a WAL truncate so no
+    copy of the plaintext stays in the file. A `meta` marker
+    (`memory_seal_repair_398`) records that the scan ran.
+    `memory_plaintext_rows()` (Rust and Python) reports any plaintext
+    field at any time.
+    Damaged ciphertext (base64 that fails to decrypt) is left alone.
+
+- **A record too long for 16 windows is findable by its tail (#277, by
+  @Huy3ko).** When a text needed more than `MAX_CHUNKS` (16) windows, the
+  engine embedded the first 16 consecutive ones, so everything past them
+  was in no vector: a 272,000-char record under a 7,473-char window had
+  36% of its text embedded. The 16 windows are now spread over the whole
+  text, the last one ending at its end. Records that fit in 16 windows
+  are unchanged.
+  - **Upgrade:** chunk rows store no offsets, and snippets index the
+    stored window number into ranges recomputed from the text, so rows
+    minted under the old layout would point snippets at the wrong text.
+    On the first open, the engine drops the window vectors of every
+    record with 16 windows, in one transaction, and records the new
+    layout in `meta` (`chunk_geometry_version` = 2; no schema change).
+    Those records are head-only, with correct snippets from the text
+    scan, until `rechunk_long_records()` rebuilds them. Each node does
+    this for its own rows (window vectors are not replicated). Mounted
+    packs are read-only and keep old windows; pack search never uses a
+    window's number, so their snippets are unaffected.
+  - The window spacing no longer overflows on 32-bit targets (wasm) for
+    texts over about 286 MB.
+
+- **Standing-instruction facets work on an encrypted store (#387).**
+  `extract_standing_instructions` judged `memories.text` as stored, which on
+  an encrypted store is ciphertext, so every directive was counted as
+  `rejected_non_directive` and no facet was ever written. The scan now
+  decrypts each candidate first. `recall_facets` decrypts the facet text
+  before it merges repeated directives and returns them; it used to return
+  ciphertext. The facet itself is still written through the sealed path.
+
+- **A consolidation summary no longer becomes a standing instruction
+  (#388).** A plain consolidation summary is stored with `source = 'user'`,
+  although its text is written by the consolidating caller, often an LLM. A
+  summary that started with "Always ..." was therefore extracted as the
+  user's own standing instruction, even when every record it summarised was
+  `inference`. The facet scan now skips every row a consolidation wrote
+  (replacing or additive), and `recall_facets` no longer serves a facet
+  whose evidence is a summary, which covers facets already built this way.
+  New summaries are also stamped `inference` now; see Changed.
+
+- **`confidence_basis` is stamped on every write (#319, #352, by
+  @jgray-gcs3).** The v37 `memories.confidence_basis` column was never
+  written, so it was NULL on every row, even when the metadata declared a
+  basis. Every insert path (single, batch, `record_with_rid`, the
+  queued-during-reembed drain), both `correct()` paths and replication now
+  store the canonical basis the write gate validated, or NULL when the
+  record declares none. A `correct()` whose metadata merge changes the
+  declared basis updates the column.
+  - Rows written before this keep NULL until
+    `maintain_confidence_basis_backfill` runs; see Added.
+
+### Changed
+
+- **Consolidation summaries are stamped `source = 'inference'` (#388).** A
+  summary's text comes from whoever consolidated, often an LLM, not from the
+  user, but plain summaries were stored as `user`. Typed syntheses were
+  already `inference`. Every consolidation path now writes `inference`:
+  replacing (`consolidate_cluster`, `think()`'s consolidation), additive
+  (`summarize_cluster`), and keyed (`summarize_cluster_with_key`). A replica
+  stores the same value, both from the record op and from the consolidate
+  op's own insert. A replica's scoring cache now takes the stored row's source
+  instead of a hard-coded `user`.
+  - **Existing summaries are not migrated.** Rows already stored keep
+    `user`, so a store can hold both. The facet filters from the entry above
+    cover the old rows.
+  - `recall(source="user")` no longer returns new summaries, and
+    `recall(source="inference")` now does. Unfiltered recall is unchanged.
+  - `stats()` counts new summaries under `inference`, and they no longer
+    count toward `unverified_user_source_records`.
+  - A retry of a keyed summary that was written before this change still
+    replays to the same rid. The source is part of the idempotency digest,
+    so the retry reuses the source of the row already stored rather than
+    raising `IdempotencyConflict`.
+
+- **Forgetting a record expires the pending triggers built from it (#389).**
+  `forget` did not touch `trigger_log`, so a pending trigger whose sources
+  included a forgotten record stayed pending. `get_pending_triggers` kept
+  returning it, and with it the forgotten text in `context` (`text_a`,
+  `text_b`, `snippet_a`, `snippet_b`). Only the TTL retired it. Now every
+  pending trigger that names the forgotten record among its sources is set
+  to `expired` in the same transaction as the tombstone. Any one source is
+  enough, since a pairing trigger carries both records' text. This happens
+  on the local forget path and when a replica applies a replicated forget.
+  The row is kept, like a trigger `prune_triggers` expires: it stays in
+  `get_trigger_history` with its context unchanged.
+
+The store schema moves to v56 (named facts). There are no breaking
+changes to the Rust API.
+
+## 0.27.0 — 2026-12-08
+
+### Security
+
+- **Bundled SQLite 3.54 (RUSTSEC-2026-0459, CVE-2026-119375).** `rusqlite`
+  0.37 → 0.43, which bundles `libsqlite3-sys` 0.40. SQLite before 3.54.0 can
+  return uninitialised page-cache memory when it opens a database together
+  with a crafted `-wal` file of a different page size.
+  - **Breaking for Rust dependents:** the engine's public API takes and returns
+    `rusqlite` types (`YantrikDB::conn()`, the `vault` functions), and a
+    process can link only one `libsqlite3-sys`. A crate that depends on the
+    engine and on `rusqlite` directly must move to `rusqlite` 0.43 in the
+    same change. Python users are not affected.
+  - The engine enables `rusqlite`'s `fallible_uint` feature, which keeps
+    `usize`/`u64` parameters working as before: a value above `i64::MAX` is an
+    error, not a silent cast.
+  - The engine turns off `rusqlite`'s default features and re-enables `cache`.
+    The other default, `ffi-sqlite-wasm-rs`, would move the
+    `wasm32-unknown-unknown` build from `libsqlite3-sys` to `sqlite-wasm-rs`;
+    the browser build keeps the SQLite it was made for.
+- **`ed25519-dalek` 2 → 3 (RUSTSEC-2026-0620).** This resolves
+  `curve25519-dalek` 5.1. The advisory concerns its AVX-512 backend, which
+  version 4.1.3 selects only on nightly builds. Signatures are unchanged: a
+  new test pins signing and verification to the RFC 8032 test vectors.
+  `generate_pack_keypair()` now draws the 32 secret-key bytes from the OS RNG
+  directly instead of through `ed25519-dalek`'s `rand_core` integration.
+
+### Fixed
+
+- **A forgotten record no longer breaks standing-instruction extraction
+  (#385).** `extract_standing_instructions` filtered candidates on a status
+  the engine never writes (`forgotten`; `forget` sets `tombstoned`), so a
+  forgotten "Always ..." record was still a candidate: the dry-run audit
+  counted it in `would_write`, and the live run failed for the whole
+  namespace when the write path refused it. A `consolidated` record failed
+  the same way. Candidates are now active records only; a skipped record
+  is not counted anywhere in the audit.
+- **Generic tokens no longer become bridge or hub patterns (#324).** Pattern
+  mining no longer builds an `entity_bridge` or `entity_hub` pattern on a
+  record id, on a name that entity admission refuses (`PROCEDURE`, `2026`), or
+  on a generic token from a short built-in list (`json`, `api`, `url`, language
+  literals such as `true` and `null`, and stream and argument names). Matching
+  is whole-name and case-insensitive. The entity itself, its links, claims and
+  recall behaviour are unchanged; only the pattern is refused.
+  - Each mining run retires active bridge and hub patterns on a refused name:
+    status `stale`, with `context.retired_reason` (`stopword`, `inadmissible`
+    or `record_id`). Nothing is deleted. If the name is allowed again, the same
+    row comes back with its history, and without the retirement note.
+  - Refused names no longer use up the ten hub slots or the bridge slots, so a
+    store with junk on top now reports its full quota of real patterns.
+- **A stale pattern found again is revived, not duplicated (#324, #382).**
+- **A re-persisted cognitive node keeps its `created_at` and its tombstone
+  (#359, #371, @nsknojj).** Persisting a cognitive node rewrote `created_at`
+  to the current time and reset `tombstoned` to 0, so writing back a stale
+  in-memory copy revived a tombstoned node. The three `INSERT OR REPLACE`
+  sites in `engine/graph_state.rs` now share one upsert that leaves both
+  columns alone on an existing row; attributes, `hlc` and `origin_actor` are
+  still updated.
+- **The ranking learner counts only evidence it can train on (#363, #375).**
+  - The rid-diversity gate counted every label in the store; it now counts
+    the rids in training pairs, after the train/validation split.
+  - A record could be paired against itself (two labels on one rid), which
+    has zero gradient and counted as "no worse" in validation. Two labels of
+    the same record are never paired, and an episode left without a pair is
+    dropped before any gate counts it.
+  - New `LearningReport.conflicting_labels`: `(episode_id, rid)` pairs
+    labelled with both polarities. Both labels stay in storage.
+- **A redundancy-scan error names the namespace (#377).** `check_redundancy`
+  keeps its fail-fast contract, but its error is now
+  `YantrikDbError::NamespaceScanFailed { namespace, source }`, with the
+  original error as `source`.
+
+### Added
+
+- **Per-store pattern stopwords.** `set_pattern_entity_stopwords(add, keep)`
+  and `pattern_entity_stopwords()` (Rust and Python). `add` extends the
+  built-in list for this store; `keep` exempts entries from it, for a store
+  where, say, `json` is a real subject. Stored in `meta`, so every caller of
+  `think()` sees the same list. The getter reports `builtin`, `add`, `keep`
+  and `effective`.
+- **Namespaced observer intake and a reader for autonomous beliefs (#376,
+  belief chain slice 1).**
+  - Python: `observe_batch(events, namespace="default")`,
+    `observer_start_session(namespace)`, `observer_summary(namespace)` and
+    `autonomous_beliefs(namespace)`, and the exception
+    `ObserverNamespaceLimit` (a `RuntimeError`).
+  - Rust: `*_for(namespace)`, `observe_in` and `observe_batch_in` variants of
+    the observer methods; the existing unscoped methods use `default`.
+  - Buffers, state and counters are kept per namespace. A write that would
+    create a namespace beyond `ObserverConfig::max_namespaces` (read from the
+    store-wide config only) is refused and writes nothing; `default` is
+    always admitted and its slot is part of the count.
+- **Redundancy scans that report their coverage (#377).** `scan_redundancy`
+  (strict: the first unreadable namespace fails the call) and
+  `scan_redundancy_lenient` return `RedundancyScan { triggers, skipped,
+  namespaces_scanned }`. Both structs are `#[non_exhaustive]`.
+
+### Performance
+
+- `recall` with a large `top_k` is much faster. The MMR diversity step
+  recomputed every candidate's similarity to every pick on every step, which
+  is cubic in `top_k` (its pool is `10 * top_k`). It now keeps each
+  candidate's running maximum. On a 9.5k-record store a plain `top_k=100`
+  recall went from 3.9 s to 0.4 s, and a reranked recall at pool 100 from
+  5.0 s to 1.7 s. Results are unchanged.
+
+### Breaking (Rust API)
+
+Besides the `rusqlite` 0.43 requirement above:
+
+- `YantrikDbError` gains `ObserverNamespaceLimit` and `NamespaceScanFailed`.
+  The enum is not `#[non_exhaustive]`, so an exhaustive `match` needs an arm.
+- `ObserverConfig` gains `max_namespaces` and `engine::learning::LearningReport`
+  gains `conflicting_labels`. A struct literal needs the new field or
+  `..Default::default()`; both types implement `Default`.
+- `check_redundancy` errors arrive wrapped in `NamespaceScanFailed`.
+
+The store schema is unchanged (v55).
+
+## 0.26.0 — 2026-12-02
+
+### Added
+
+- **Opt-in rerank stage for recall.** Attach a reranker (a cross-encoder, or
+  anything that scores `(query, document)` pairs) and recall lets it reorder
+  the engine's own candidate pool.
+  - Rust: the `Reranker` trait, `set_reranker`, `has_reranker`,
+    `recall_reranked` and `recall_with_response_reranked`.
+  - Python: `db.set_reranker(obj)`, where `obj` has `score(query, docs) ->
+    list[float]`, then `recall(..., rerank=True)` or
+    `recall_with_response(..., rerank=True)`.
+  - Every filter and status rule still decides what is eligible, so the
+    reranker can only reorder records plain recall would admit.
+  - Reinforcement and impressions land only on the records returned.
+  - If the reranker fails, the result is exactly what plain recall returns,
+    and the fallback is reported.
+  - Results carry `rerank_score` and `pre_rerank_rank`; the response carries
+    a `rerank` report.
+  - Tuning: `YANTRIKDB_RERANK_POOL` (default 50) and
+    `YANTRIKDB_RERANK_DOC_CHARS` (default 2000). At most `RERANK_MAX_SCORED`
+    (200) records are scored per recall.
+  - Measured on a 10.7k-record production store with ms-marco-MiniLM-L6-v2
+    at pool 50, against plain recall:
+    - 100 hand-labeled questions: 9 wins and 1 loss, then 11 wins and 1 loss
+      on an independent holdout set.
+    - Exact-wording self-retrieval: MRR@10 0.958 → 0.998.
+    - Cost: about 1.7 s per recall on a desktop CPU.
+- **Timeline rule in the rerank stage.** When a reranked query asks for the
+  current state, the first five results are put newest first.
+  - The trigger is one of a fixed list of English words and phrases, matched
+    as whole words: "current", "currently", "latest", "newest", "now", "right
+    now", "these days", "at the moment", "today", "still", "anymore", "this
+    week", "presently".
+  - It only reorders the returned results: the same records come back, with
+    the same side effects.
+  - Pack rows keep their positions, so a pack row never passes one of your
+    own rows.
+  - It runs only when the reranker decided the order and `order` is
+    relevance, so plain recall and fallbacks are unchanged.
+  - The rerank report has a `timeline` field (`{trigger, window, moved}`, or
+    `None` when the rule did not fire), and each moved result says why in
+    `why_retrieved`.
+  - On by default with rerank. Turn it off with `YANTRIKDB_RERANK_TIMELINE=off`.
+  - Measured on a blind 160-question holdout over a 10.7k-record production
+    store. The trigger fired on 17 questions. Against the same reranker
+    without the rule:
+    - ms-marco-MiniLM-L6 (int8, pool 100): 4 wins, 0 losses.
+    - The same model at 512 tokens: 3 wins, 0 losses.
+    - ColBERT GTE: 3 wins, 0 losses.
+  - Applied to every question instead of only triggered ones, it lost 13.
+    On plain recall it changed nothing.
+
+### Changed
+
+- The demand ledger records the best engine score among a recall's results,
+  not the first row's. With `order="recency"` (or `certainty`,
+  `first_mention`) the first row is not the best match, so those recalls
+  under-reported how well the query was answered.
+- `yantrikdb.recall_reranked` (the Python helper) is deprecated in favour of
+  `set_reranker` plus `recall(..., rerank=True)`. The helper reinforces its
+  whole candidate pool; the engine stage reinforces only what it returns.
+
+### Breaking (Rust API)
+
+- `RecallResponse` gains a `rerank: Option<RerankReport>` field. Code that
+  builds `RecallResponse` with a struct literal must add `rerank: None`.
+
+## 0.25.0 — 2026-11-29
+
+### Breaking (Rust API)
+
+- `Evidence`, `BeliefPayload` and `EvidenceEntry` are `#[non_exhaustive]`. Build
+  them with `Evidence::new(..)` (plus `.with_observation_id(..)` and
+  `.with_propagation()`), `BeliefPayload::new(..)` and `EvidenceEntry::new(..)`
+  instead of struct literals (#313).
+- `recall_with_response` and `recall_with_seq` take a new trailing
+  `include_superseded: bool`; pass `false` for the previous behaviour. The Python
+  `recall_with_response` keeps it as an optional keyword (default `False`), so
+  Python callers are unaffected (#354).
+- `PatternConfig` is `#[non_exhaustive]`; it gains fields as miners are
+  added, and each addition used to break struct-literal callers (#343).
+
+### Fixed
+
+- A short-lived foreign SQLite connection in the same process could unlink the
+  store's `-shm` between guard scans; the next `record()` returned a rid and
+  wrote nothing. The guard now records the shm identity at open and refuses the
+  write (#340, fixes #339).
+- `think()` could run for minutes or never return on namespaces with many entity
+  mentions per record (three quadratic loops in the redundancy scan). It now
+  completes in under a second on the reporter's 24k-record store (#342).
+- `recall(top_k=1)` could return a keyword-matched record instead of the best
+  match: the keyword reserve evicted the only slot (#351, fixes #126).
+- `reinforce_procedural` moved `certainty` from `importance`; it now moves each
+  from itself (#346, fixes #89).
+- `what_changed_since()` reported a record created and superseded in the same
+  window as `active` in `new_records`; it now reports its chain status (#310).
+- Claims: modality and span are carried through the cooperative path, and
+  qualifier collisions are refused (#318).
+- Belief evidence: stable evidence identity, one vote per observation, and
+  time-based decay (#313).
+- Temporal pattern labels were three weekdays off (the Unix epoch is a
+  Thursday); they now name the real UTC weekday (#326).
+- An honest retry of `record_synthesis` / keyed `summarize_cluster` after a
+  recall, an importance recalibration or a `correct()` is accepted as the same
+  payload instead of being rejected (#332, fixes #330).
+- `resolve_conflict(strategy="merge")` could create the merged record twice
+  (after a crash, or with two concurrent callers); it now writes it once (#335).
+- A record id is never admitted as a graph entity; `reextract_entities()`
+  drops existing phantom entity rows while keeping their claims (#331, refs
+  #322 and #56).
+
+### Added
+
+- `resolve_conflict` leaves a trace: `keep_a`/`keep_b` write
+  `supersedes(winner → loser)`, `merge` writes `derived_from(merged → source)`
+  (#336).
+- `broken_links(rid, direction)` reads edges whose target was forgotten, without
+  changing the active view (#337).
+- `get_patterns` reports evidence support counts, including how much of it is
+  still live (#327).
+- `contradicts` links now appear in recall's `disputed_with`, capped at three per
+  hit together with the conflict ledger, and only within the hit's namespace
+  (#347, fixes #110).
+- Triggers declare their scope: aggregate triggers carry
+  `context.scope = "store_wide"`, namespace-scoped ones carry
+  `context.scope = "namespace"` and `context.namespace` (#350, refs #262).
+- `recall_with_response` / `recall_with_seq` accept `include_superseded`, like
+  `recall` (#354, fixes #109).
+
+### Changed — pattern mining (`run_pattern_mining`, #343)
+
+Pattern mining is off by default; the entries below only affect hosts that opt
+in.
+
+- **Evidence decides confirmation.** `occurrence_count` and `last_confirmed` no
+  longer count a run. A pattern is confirmed only when new evidence appears
+  (a mention not seen before), decays when evidence is lost, and is *touched*
+  when the same evidence is seen again. Every miner records the true
+  observation count as `context.mentions`; the capped `evidence_rids` list is
+  what is shown, not what is counted.
+- **Evidence comes from one namespace.** Triggers whose rids span namespaces
+  are dropped downstream, so the sample is drawn from the namespace that
+  mentions the entity most. Ties break on the namespace name, which keeps two
+  runs over the same store identical.
+- **Bridge `context` keys changed.** `bridge_score`, `entropy` and `idf` are
+  out; `balance`, `support`, `breadth`, `mentions` and `idf` (bounded to
+  `[0, 1]`) are in. `confidence` is capped at 0.99 instead of clipping to
+  1.0, so rows written by the old formula can be told apart and re-scored.
+- **`entity_bridge_min_confidence` / `entity_bridge_max`** are new knobs: a
+  floor under the persisted confidence and the number of *new* bridges a run
+  takes in.
+
+### Changed
+
+- Pattern rendering: `co_occurrence` labels name entities instead of record
+  ids, record ids are skipped as hub/bridge subjects, and a re-mined pattern
+  refreshes its description in place (#328).
+
+### Known issues
+
+- After a foreign SQLite connection has unlinked the `-shm`, the tainted engine
+  can still crash with `SIGBUS` when it next touches the mapping (seen on
+  aarch64). The guard refuses the write, so this is a crash, not a silent loss;
+  reopen the engine after a `ForeignSqliteInstance` error (#345).
+
+### Internal
+
+- `keyword_lane_boost` is split into a pure formula and the weight resolution,
+  so the lexical tests no longer depend on `YANTRIKDB_KEYWORD_BOOST` in the
+  environment (#349, fixes #348).
+- The foreign-SQLite scenario tests record the stage a child process reached; a
+  #345 `SIGBUS` between the foreign close and an accepted write is an `xfail`
+  (#353).

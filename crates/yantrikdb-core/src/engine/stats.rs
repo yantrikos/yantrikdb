@@ -1160,26 +1160,32 @@ impl YantrikDB {
         let emb_blob = serialize_f32(&new_emb);
         let stored_emb = self.encrypt_embedding(&emb_blob)?;
 
-        // The payload's text/metadata are already in engine-stored
-        // form (record_queued passed them through). Don't double-
-        // encrypt; just hand back as stored.
-        let stored_text = text.to_string();
-        let stored_meta = serde_json::to_string(&metadata)?;
-        // v48 (#149): event-time columns from the SAME value `stored_meta`
-        // is serialized from. On an encrypted store the queued payload's
-        // metadata is the stored (ciphertext-string) form; bounds are then
-        // None, matching a blob that exposes no extractable event time.
+        // #398: the payload's text and metadata are PLAINTEXT —
+        // `record_queued` has always put the caller's text and merged
+        // metadata in it (the oplog row itself is sealed at rest on an
+        // encrypted store; the decoded payload is not). They are encrypted
+        // here exactly as every other write path encrypts them; before
+        // #398 this path stored them as-is, so on an encrypted store the
+        // row sat on disk in plaintext and `get` could not decrypt it.
+        // `encrypt_text` is the identity on a plaintext store.
+        let stored_text = self.encrypt_text(text)?;
+        let stored_meta = self.encrypt_text(&serde_json::to_string(&metadata)?)?;
+        // v48 (#149): event-time columns from the SAME plaintext value
+        // `stored_meta` is serialized from.
         let (event_time_min, event_time_max) = crate::base::datetext::event_time_bounds(&metadata);
-        // v50: source_turn from the same value `stored_meta` is serialized
-        // from. On an encrypted store that value is ciphertext (a JSON
-        // string), the extractor sees no keys, and the column stays NULL —
-        // which is exactly why the completeness marker must NOT be restored
-        // in that case: this write may have persisted an (encrypted) turn
-        // the column does not carry, so the trigger's '0' legitimately
-        // stands and `maintain_source_turn_backfill` owes the row a
-        // decrypt-and-stamp. Only a plaintext-visible metadata object was
-        // stamped faithfully and may preserve the marker.
+        // v50: source_turn from the same plaintext value. A legacy op
+        // whose payload metadata is not a JSON object yields no keys and
+        // the column stays NULL — which is why the completeness marker is
+        // restored only for an object: a row whose turn the column may not
+        // carry must leave the trigger's '0' standing so
+        // `maintain_source_turn_backfill` revisits it.
         let source_turn = crate::engine::thread::extract_source_turn(&metadata);
+        // #319: confidence_basis from the same value, via the shared
+        // extractor (the write gate's parse site).
+        let confidence_basis = crate::provenance::confidence_basis_column_value(&metadata);
+        // v56: fact_key from the same plaintext value (#398: now stamped on
+        // encrypted stores too).
+        let fact_key = crate::fact_key::fact_key_column_value(&metadata);
         let metadata_is_plaintext = metadata.is_object();
 
         let embedding_generation: i64 = state.generation as i64;
@@ -1201,9 +1207,9 @@ impl YantrikDB {
                   half_life, last_access, valence, metadata, namespace, \
                   certainty, domain, source, emotional_state, embedding_generation, \
                   idempotency_key, origin_actor, event_time_min, event_time_max, \
-                  source_turn) \
+                  source_turn, confidence_basis, fact_key) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                         ?18, ?19, ?20, ?21, ?22)",
+                         ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     rid,
                     memory_type,
@@ -1229,6 +1235,10 @@ impl YantrikDB {
                     event_time_max,
                     // v50 source turn.
                     source_turn,
+                    // #319 confidence_basis.
+                    confidence_basis,
+                    // v56 fact_key.
+                    fact_key,
                 ],
             )?;
             if let Some(prior) = marker_prior {
@@ -1638,6 +1648,7 @@ impl YantrikDB {
                     span_end,
                     1.0,
                     crate::engine::claims_lane::GROUNDING_EXTRACTOR_BOUND,
+                    crate::engine::graph_ops::QualifierCollision::Overwrite,
                 )
                 .is_ok(),
             );
@@ -1692,6 +1703,7 @@ impl YantrikDB {
                         span_end,
                         1.0,
                         crate::engine::claims_lane::GROUNDING_EXTRACTOR_BOUND,
+                        crate::engine::graph_ops::QualifierCollision::Overwrite,
                     )
                     .is_ok(),
                 );

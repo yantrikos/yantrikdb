@@ -473,6 +473,83 @@ impl YantrikDB {
                 ));
             }
         }
+
+        // #110 — a caller-asserted contradiction is a `record_links` row, not a
+        // ledger entry. The `conflicts` table is written only by the detection
+        // paths, so a record linked with `link_type = 'contradicts'` never
+        // surfaced as disputed, however faithfully the caller recorded it.
+        //
+        // Read once over the result rids (the table is indexed on both
+        // endpoints) instead of a second lookup per hit. The counterpart is
+        // emitted from the link row whether or not that record was returned:
+        // after a consolidation it usually is not, and restricting the stamp to
+        // pairs where both sides are hits would reproduce the same silence in a
+        // new shape.
+        let rids: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
+        let mut linked: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for chunk in rids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            // The namespace of both endpoints comes from `memories`: a
+            // `contradicts` link is not namespace-gated at write time (only
+            // `supersedes` is), and recall is namespace-scoped. Stamping a rid
+            // from another namespace would be a small cross-namespace
+            // disclosure — the same thing `drop_cross_namespace_triggers`
+            // prevents on the trigger side.
+            let sql = format!(
+                "SELECT l.source_rid, l.target_rid, ms.namespace, mt.namespace \
+                 FROM record_links l \
+                 JOIN memories ms ON ms.rid = l.source_rid \
+                 JOIN memories mt ON mt.rid = l.target_rid \
+                 WHERE l.link_type = 'contradicts' AND l.status = 'active' \
+                 AND (l.source_rid IN ({placeholders}) OR l.target_rid IN ({placeholders})) \
+                 ORDER BY l.created_at, l.source_rid, l.target_rid"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().chain(chunk.iter()).copied()),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (a, b, ns_a, ns_b) = row?;
+                linked.entry(a.clone()).or_default().push((b.clone(), ns_b));
+                linked.entry(b).or_default().push((a, ns_a));
+            }
+        }
+        // Three disputes per hit, ledger first (it carries a priority), the
+        // remaining slots from links. Both sources share the cap and the prose
+        // notes; the field stays a bounded signal rather than a listing.
+        const MAX_DISPUTES: usize = 3;
+        for r in results.iter_mut() {
+            let Some(others) = linked.get(&r.rid) else {
+                continue;
+            };
+            for (other, other_ns) in others.iter() {
+                if other_ns != &r.namespace {
+                    continue;
+                }
+                if r.disputed_with.len() >= MAX_DISPUTES {
+                    break;
+                }
+                if !r.disputed_with.contains(other) {
+                    r.disputed_with.push(other.clone());
+                }
+                // The ledger stamp above already names this counterpart when
+                // both sources know about it; keep one note per counterpart.
+                if !r.why_retrieved.iter().any(|w| w.contains(other)) {
+                    r.why_retrieved.push(format!(
+                        "⚠ recorded contradiction with {other} — verify before relying"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -556,6 +633,45 @@ impl YantrikDB {
         Ok(report)
     }
 
+    /// Best-effort provenance for a resolution.
+    ///
+    /// The edge is an audit trail; it must not be able to veto the decision the
+    /// `conflicts` row already records. `link()` runs the supersedes gate, which
+    /// legitimately refuses an edge when the target already has a selected
+    /// successor, when the edge would close a chain, or when the endpoints are
+    /// in different namespaces or already tombstoned, or when the chain walk hits its cap. On `main` those conflicts
+    /// resolve; they must keep resolving.
+    ///
+    /// Only the gate's own refusals are absorbed. Anything else — a database
+    /// error, a lock, a corrupt row — propagates, because swallowing that would
+    /// turn a broken store into a silent "no provenance".
+    fn link_provenance(&self, source: &str, target: &str, link_type: LinkType) -> Result<()> {
+        match self.link(
+            source,
+            &RecordLink {
+                target_rid: target.to_string(),
+                link_type,
+            },
+        ) {
+            Ok(_) => Ok(()),
+            Err(
+                e @ (YantrikDbError::SupersedeConflict { .. }
+                | YantrikDbError::SupersedeCycle { .. }
+                | YantrikDbError::ChainTraversalLimit { .. }
+                | YantrikDbError::InvalidLinkEndpoints { .. }),
+            ) => {
+                tracing::warn!(
+                    target: "yantrikdb::conflict",
+                    source,
+                    target_rid = target,
+                    "provenance edge refused by the supersedes gate; the resolution stands ({e})"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Resolve a conflict with a chosen strategy.
     ///
     /// Strategies:
@@ -612,6 +728,12 @@ impl YantrikDB {
                 } else {
                     &conflict.memory_a
                 };
+                // Provenance before the tombstone. The resolution decides that
+                // one record beats the other, and that decision is what
+                // `record_links` exists for: `forget` marks the edge
+                // broken_target_forgotten instead of deleting it, so the audit
+                // trail survives while the edge leaves the active view.
+                self.link_provenance(winner, loser, LinkType::Supersedes)?;
                 self.forget(loser)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
@@ -623,6 +745,12 @@ impl YantrikDB {
                 } else {
                     &conflict.memory_b
                 };
+                // Provenance before the tombstone. The resolution decides that
+                // one record beats the other, and that decision is what
+                // `record_links` exists for: `forget` marks the edge
+                // broken_target_forgotten instead of deleting it, so the audit
+                // trail survives while the edge leaves the active view.
+                self.link_provenance(winner, loser, LinkType::Supersedes)?;
                 self.forget(loser)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
@@ -647,7 +775,17 @@ impl YantrikDB {
                     .as_ref()
                     .map(|m| m.namespace.as_str())
                     .unwrap_or("default");
-                let rid = self.record(
+                // A merge must create the record ONCE. The record and the two
+                // tombstones are separate commits and the `conflicts` row is
+                // written last, so an interrupted merge leaves the conflict open
+                // and the next run would write a second record; two writers
+                // entering together pass the "already resolved" guard and do the
+                // same. Both are measured. A lookup before `record()` does not
+                // close the second case (check-then-act); the store's idempotency
+                // claim does, because it is committed WITH the record and
+                // ON CONFLICT DO NOTHING keys it on the conflict id.
+                let merge_key = format!("merge:{conflict_id}");
+                let write = self.record_with_idempotency(
                     text,
                     "semantic",
                     merged_importance,
@@ -660,8 +798,35 @@ impl YantrikDB {
                     "general",
                     "user",
                     None,
-                )?;
+                    Some(&merge_key),
+                    None,
+                );
+                // The key is the conflict id, so a conflict on it means exactly
+                // one thing: this merge's record already exists. A resume whose
+                // payload differs — the merged importance is max(imp_a, imp_b),
+                // and importance recalibration moves sources in between — must
+                // continue with the record that is there. Refusing here would
+                // leave the conflict open and unresolvable for good, because
+                // every later attempt computes the same new digest.
+                let rid = match write {
+                    Ok(rid) => rid,
+                    Err(YantrikDbError::IdempotencyConflict { existing_rid, .. })
+                        if !existing_rid.is_empty() =>
+                    {
+                        existing_rid
+                    }
+                    Err(e) => return Err(e),
+                };
                 new_memory_rid = Some(rid.clone());
+
+                // A merge builds a NEW record and tombstones both sources.
+                // `metadata.merged_from` is a blob nobody joins on; these two
+                // edges are the path back. `DerivedFrom`, not `Supersedes`: the
+                // merged record is built from both sources and claims no
+                // "newer is better" over them.
+                for source in [&conflict.memory_a, &conflict.memory_b] {
+                    self.link_provenance(&rid, source, LinkType::DerivedFrom)?;
+                }
 
                 self.forget(&conflict.memory_a)?;
                 self.forget(&conflict.memory_b)?;

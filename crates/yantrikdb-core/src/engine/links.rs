@@ -82,8 +82,8 @@ impl ChainAuditReport {
     }
 }
 use crate::types::{
-    LinkDirection, LinkResult, LinkType, LinkedRecord, RecallResult, RecordLink, ScoreBreakdown,
-    ScoreContributions,
+    BrokenLink, LinkDirection, LinkResult, LinkType, LinkedRecord, RecallResult, RecordLink,
+    ScoreBreakdown, ScoreContributions,
 };
 
 use super::{now, YantrikDB};
@@ -477,6 +477,39 @@ impl YantrikDB {
             }
         }
         Ok(WalkOutcome::NotReached)
+    }
+
+    /// **v56 named facts — the current version(s) of a named fact.** The
+    /// active records in `namespace` whose `fact_key` is `key` and that no
+    /// selected active `supersedes` edge points at (the same test recall's
+    /// current-by-default filter applies), newest first by `created_at`,
+    /// then rid.
+    ///
+    /// Normally one rid. Two or more mean two writers raced, or a record was
+    /// keyed by `correct()`; the next keyed write should supersede every
+    /// head it is given (multi-predecessor merges are legal). Empty when the
+    /// key names nothing, or when every keyed version was forgotten.
+    ///
+    /// `key` is validated and lowercased as on write
+    /// ([`crate::fact_key::normalize_fact_key`]); an invalid key is
+    /// [`YantrikDbError::InvalidInput`]. Reads through the writer connection
+    /// so a caller sees its own just-committed write.
+    pub fn fact_key_heads(&self, key: &str, namespace: &str) -> Result<Vec<String>> {
+        let key = crate::fact_key::normalize_fact_key(key)?;
+        let namespace = super::record::normalize_namespace(namespace);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.rid FROM memories m \
+             WHERE m.namespace = ?1 AND m.fact_key = ?2 \
+             AND m.consolidation_status = 'active' \
+             AND NOT EXISTS (SELECT 1 FROM record_links l \
+                             WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
+                             AND l.status = 'active' AND l.selection_state = 'selected') \
+             ORDER BY m.created_at DESC, m.rid DESC",
+        )?;
+        let rows = stmt.query_map(params![namespace, key], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// **v0.10 Item 1 — resolve the CURRENT head of a record's supersedes
@@ -1133,6 +1166,61 @@ impl YantrikDB {
             }
         }
 
+        Ok(out)
+    }
+
+    /// Provenance edges whose target was forgotten.
+    ///
+    /// `forget` marks an edge `broken_target_forgotten` instead of deleting it,
+    /// exactly so the reason survives — but every read path filters
+    /// `status = 'active'`, so until now such an edge was write-only: present in
+    /// `record_links`, unreachable through any API. This is the read side.
+    ///
+    /// Deliberately a separate method rather than a flag on `linked_records`:
+    /// the active view is what ranking and expansion consume, and it must not
+    /// change because provenance became readable.
+    pub fn broken_links(&self, rid: &str, direction: LinkDirection) -> Result<Vec<BrokenLink>> {
+        let mut out: Vec<BrokenLink> = Vec::new();
+        // A read: through the pool, so it does not queue behind writers.
+        let conn = self.read_conn();
+        if matches!(direction, LinkDirection::Outbound | LinkDirection::Both) {
+            let mut stmt = conn.prepare(
+                "SELECT target_rid, link_type, created_at, status FROM record_links \
+                 WHERE source_rid = ?1 AND status != 'active' \
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![rid], |row| {
+                Ok(BrokenLink {
+                    rid: row.get::<_, String>(0)?,
+                    link_type: row.get::<_, String>(1)?,
+                    created_at: row.get::<_, f64>(2)?,
+                    direction: "outbound".to_string(),
+                    status: row.get::<_, String>(3)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        if matches!(direction, LinkDirection::Inbound | LinkDirection::Both) {
+            let mut stmt = conn.prepare(
+                "SELECT source_rid, link_type, created_at, status FROM record_links \
+                 WHERE target_rid = ?1 AND status != 'active' \
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![rid], |row| {
+                Ok(BrokenLink {
+                    rid: row.get::<_, String>(0)?,
+                    link_type: row.get::<_, String>(1)?,
+                    created_at: row.get::<_, f64>(2)?,
+                    direction: "inbound".to_string(),
+                    status: row.get::<_, String>(3)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
         Ok(out)
     }
 }

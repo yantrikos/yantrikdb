@@ -1,6 +1,6 @@
 [package]
 name = "yantrikdb-tui"
-version = "0.23.6"
+version = "0.28.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Terminal explorer for a YantrikDB store: namespaces, memories, search, claims, revision history, entities, tasks"
@@ -17,11 +17,11 @@ path = "src/main.rs"
 # `embedder-download` so a store built with a named model (potion-base-8M,
 # 256-d, the default for new stores) can be searched with the SAME model:
 # the TUI reads the store's recorded embedder identity and attaches it.
-yantrikdb = { path = "../yantrikdb-core", version = "0.23.6", features = ["embedder-download"] }
+yantrikdb = { path = "../yantrikdb-core", version = "0.28.0", features = ["embedder-download"] }
 # Same version and features as the engine so exactly ONE SQLite is linked
 # (CONCURRENCY.md rule 9 is about a second library; this is the same one,
 # reached through `YantrikDB::conn()`).
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint", "backup"] }
 ratatui = "0.30"
 serde_json = "1"
 # Random suffix for the exclusively-created snapshot directory.

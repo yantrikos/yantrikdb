@@ -127,6 +127,28 @@ class TestTriggerLifecycle:
         t = [t for t in pending if t["trigger_id"] == trigger_id][0]
         assert t["status"] == "pending"
 
+    def test_get_pending_triggers_namespace(self, db):
+        """#389: namespace= scopes the pending list the way the session digest
+        does; namespace=None (the default) is the unscoped list. Forgetting a
+        source record expires its pending trigger."""
+        a = [1.0] + [0.0] * (DIM - 1)
+        b = [1.0, 0.001] + [0.0] * (DIM - 2)
+        rid_a = db.record("SECRET-CANARY pin hint", embedding=a, namespace="probe", importance=0.9)
+        db.record("SECRET-CANARY pin hint!", embedding=b, namespace="probe", importance=0.9)
+        db.think({"run_consolidation": False, "run_conflict_scan": True})
+
+        scoped = db.get_pending_triggers(limit=50, namespace="probe")
+        assert [t["trigger_type"] for t in scoped] == ["redundancy"]
+        assert db.get_pending_triggers(limit=50, namespace="elsewhere") == []
+        unscoped = {t["trigger_id"] for t in db.get_pending_triggers(limit=50)}
+        assert scoped[0]["trigger_id"] in unscoped
+        assert unscoped == {t["trigger_id"] for t in db.get_pending_triggers(50, None)}
+
+        assert db.forget(rid_a) is True
+        assert db.get_pending_triggers(limit=50, namespace="probe") == []
+        history = db.get_trigger_history(trigger_type="redundancy", limit=50)
+        assert [h["status"] for h in history] == ["expired"]
+
     def test_deliver_trigger(self, db):
         trigger_id = self._create_trigger(db)
         assert db.deliver_trigger(trigger_id) is True
@@ -184,6 +206,49 @@ class TestPatterns:
         assert p["pattern_type"] == "entity_hub"
         assert p["confidence"] > 0
         assert "Python" in p["entity_names"]
+
+    def test_generic_token_hub_and_store_stopwords_through_think(self, db):
+        """#324: a generic token gets no hub; the store list reaches mining
+        through think(), retires what it refuses and restores what it frees."""
+        mine = {"run_pattern_mining": True, "run_consolidation": False}
+
+        def active_hubs():
+            return {
+                p["entity_names"][0]
+                for p in db.get_patterns(pattern_type="entity_hub", status="active")
+            }
+
+        for entity in ("JSON", "Python"):
+            for i in range(6):
+                db.relate(entity, f"{entity}_dst_{i}", rel_type="has_part")
+
+        db.think(mine)
+        assert active_hubs() == {"Python"}, "JSON is in the built-in list"
+
+        db.set_pattern_entity_stopwords(add=["python"], keep=["Json"])
+        stop = db.pattern_entity_stopwords()
+        assert stop["add"] == ["python"]
+        assert stop["keep"] == ["json"]
+        assert "json" not in stop["effective"] and "api" in stop["effective"]
+
+        db.think(mine)
+        assert active_hubs() == {"JSON"}
+        retired = [
+            p
+            for p in db.get_patterns(pattern_type="entity_hub", status="stale")
+            if p["entity_names"] == ["Python"]
+        ]
+        assert len(retired) == 1
+        assert retired[0]["context"]["retired_reason"] == "stopword"
+
+        db.set_pattern_entity_stopwords()
+        db.think(mine)
+        assert active_hubs() == {"Python"}
+        assert len(db.get_patterns(pattern_type="entity_hub")) == 2, "no duplicate rows"
+
+        with pytest.raises(RuntimeError):
+            db.set_pattern_entity_stopwords(add=["json"], keep=["JSON"])
+        assert db.pattern_entity_stopwords()["add"] == []
 
     def test_patterns_filter_by_status(self, db):
         # With no patterns, filtering should return empty

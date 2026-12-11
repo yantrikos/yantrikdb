@@ -156,7 +156,7 @@ metadata.
 
 ```toml
 [dependencies]
-yantrikdb = "0.23"
+yantrikdb = "0.25"
 
 # NOTE: the crate defaults differ from the pip package on purpose.
 # `embedder-download` is OFF here, so a default cargo build has NO
@@ -165,14 +165,14 @@ yantrikdb = "0.23"
 # the 256-dim potion-base-8M default described above.
 #
 # To get that default (and set_embedder_named) in Rust, opt in:
-# yantrikdb = { version = "0.23", features = ["embedder-download"] }
+# yantrikdb = { version = "0.25", features = ["embedder-download"] }
 #
 # Why not on by default: it pulls ureq + sha2 + dirs + tar + flate2
 # into every build of an embedded database. See the measured retrieval
 # difference above and decide for your deployment.
 
 # Slim build (no bundled embedder, no network code path):
-# yantrikdb = { version = "0.23", default-features = false }
+# yantrikdb = { version = "0.25", default-features = false }
 ```
 
 ## The Problem
@@ -559,7 +559,7 @@ namespace-scoped but remains linkable and must not be treated as anonymized.
 |-----------|---------|
 | **Core** | `record`, `record_batch`, `recall`, `recall_with_response`, `recall_refine`, `forget`, `correct`, `note_rollup_impression`, `note_rollup_impression_features`, `note_rollup_expansion`, `note_rollup_expansion_features`, `note_rollup_selection`, `finalize_rollup_outcome`, `rollup_outcome_report`, `rollup_outcome_examples`, `rollup_membership_report`, `rollup_membership_examples` |
 | **Knowledge Graph** | `relate`, `get_edges`, `search_entities`, `entity_profile`, `relationship_depth`, `link_memory_entity` |
-| **Cognition** | `think`, `get_patterns`, `scan_conflicts`, `resolve_conflict`, `derive_personality` |
+| **Cognition** | `think`, `get_patterns`, `pattern_entity_stopwords`, `set_pattern_entity_stopwords`, `scan_conflicts`, `resolve_conflict`, `derive_personality` |
 | **Triggers** | `get_pending_triggers`, `acknowledge_trigger`, `deliver_trigger`, `act_on_trigger`, `dismiss_trigger` |
 | **Sessions** | `session_start`, `session_end`, `session_history`, `active_session`, `session_abandon_stale` |
 | **Temporal** | `stale`, `upcoming` |
@@ -635,7 +635,7 @@ This repo is the engine. The rest of the stack builds on it:
 | [yantrikdb-client](https://github.com/yantrikos/yantrikdb-client) | Typed Python client for the HTTP server | `pip install yantrikdb-client` |
 | [langchain-yantrikdb](https://github.com/yantrikos/langchain-yantrikdb) | LangChain `VectorStore` + `ChatMessageHistory` | `pip install langchain-yantrikdb` |
 | [yantrikdb-hermes-plugin](https://github.com/yantrikos/yantrikdb-hermes-plugin) | Memory provider for NousResearch/hermes-agent | `pip install yantrikdb-hermes-plugin` |
-| [yantrik-memory](https://github.com/yantrikos/yantrik-memory) | Framework-agnostic memory layer — traits, bond evolution | `pip install yantrik-memory` |
+| [yantrik-memory](https://github.com/yantrikos/yantrik-memory) | Persistent cognitive memory for agents on this engine — hybrid recall, personality traits, bond progression, knowledge graph | `pip install yantrik-memory` |
 | [openclaw-memory-yantrikdb](https://github.com/yantrikos/openclaw-memory-yantrikdb) | OpenClaw memory-slot plugin backed by this engine | `openclaw plugins install npm:@yantrikos/openclaw-memory-yantrikdb` |
 
 ## Related Projects

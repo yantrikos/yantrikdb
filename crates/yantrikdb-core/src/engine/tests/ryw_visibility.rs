@@ -434,6 +434,7 @@ fn recall_with_seq_returns_results_when_seq_reached() {
             None,
             current,
             std::time::Duration::from_millis(100),
+            false,
         )
         .unwrap();
     assert!(
@@ -460,6 +461,7 @@ fn recall_with_seq_times_out_on_unreachable() {
             None,
             9999,
             std::time::Duration::from_millis(50),
+            false,
         )
         .expect_err("must timeout");
     assert!(matches!(

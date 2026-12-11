@@ -56,6 +56,26 @@ pub enum YantrikDbError {
     #[error("session conflict: {0}")]
     SessionConflict(String),
 
+    /// A write was refused because it would have created a new observer
+    /// namespace beyond the store's ceiling.
+    ///
+    /// Nothing was written: the whole call rolled back, including its buffer,
+    /// its state and the scope registry. The batch itself is valid — this is a
+    /// capacity decision, not bad input — so it is deliberately not a
+    /// validation error. `default` is never refused; its slot is counted, so at
+    /// most `max_namespaces - 1` other scopes can exist. The knob is
+    /// `ObserverConfig::max_namespaces`, read from the store-wide (unsuffixed)
+    /// config.
+    #[error(
+        "observer namespace limit reached: {namespace:?} is a new scope and the store has \
+         reached its limit of {max_namespaces} observer scopes (ObserverConfig::max_namespaces, \
+         and that limit includes the slot reserved for `default`); nothing was written"
+    )]
+    ObserverNamespaceLimit {
+        namespace: String,
+        max_namespaces: usize,
+    },
+
     /// **v0.9.3 numeric/vector contract gate.** An embedding failed
     /// dimension or finiteness validation at an engine entry path. Raised
     /// BEFORE any side effect — a rejected write leaves the engine
@@ -370,6 +390,17 @@ pub enum YantrikDbError {
     )]
     DeterministicWriteDeferredDuringReembed { rid: String },
 
+    /// `insert_vector` was called while a reembed cutover is in progress.
+    /// Its vector would be stamped with a generation it may not belong to,
+    /// so it is refused instead; nothing was written. Retry once the
+    /// reembed completes, with a vector from the embedder then active.
+    #[error(
+        "insert_vector({rid}) deferred: a db.reembed() cutover is in progress. Nothing was \
+         written — retry once the reembed completes, with a vector from the embedder active \
+         then."
+    )]
+    VectorInsertDeferredDuringReembed { rid: String },
+
     /// **2026-08-17 — the F1/F2 forget-resurrection race.** `forget()` /
     /// `tombstone_with_rid()` could not acquire a `SyncWriteGuard` because a
     /// `db.reembed()` cutover is in flight.
@@ -604,6 +635,20 @@ pub enum YantrikDbError {
          visible topic synthesis row in this namespace"
     )]
     InvalidThreadTopic { topic_rid: String },
+
+    /// A per-namespace pass failed inside one namespace.
+    ///
+    /// The pass iterates namespaces one at a time, so "the scan failed" used to
+    /// name nothing: the caller could not tell which scope broke, and a store
+    /// with one unreadable namespace looked like a broken scan. The original
+    /// error is kept as the source (and stays downcastable), the namespace is
+    /// added as context.
+    #[error("scan failed in namespace '{namespace}': {source}")]
+    NamespaceScanFailed {
+        namespace: String,
+        #[source]
+        source: Box<YantrikDbError>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, YantrikDbError>;

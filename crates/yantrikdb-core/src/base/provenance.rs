@@ -106,6 +106,34 @@ impl ConfidenceBasis {
     }
 }
 
+/// Parse the declared `confidence_basis` out of a record's final merged
+/// plaintext metadata. `Ok(None)` = the key is absent or non-string (the
+/// record declares no basis); `Err` = a value is present but outside the
+/// closed vocabulary. **This is the single parse site for the declared
+/// basis**: the write gate enforces consistency on this value, and every
+/// write path stamps the v37 `confidence_basis` column from it (issue
+/// #319), so the gate and the column can never disagree about what a
+/// record declared.
+pub fn declared_confidence_basis(metadata: &serde_json::Value) -> Result<Option<ConfidenceBasis>> {
+    match metadata.get("confidence_basis").and_then(|v| v.as_str()) {
+        Some(raw) => Ok(Some(ConfidenceBasis::parse(raw)?)),
+        None => Ok(None),
+    }
+}
+
+/// The value a write path binds into the v37 `confidence_basis` column:
+/// the canonical form of the validated declared basis, or `None` (SQL
+/// NULL = unspecified) when the record declares none — or declares a
+/// value outside the closed vocabulary on a path where the gate did not
+/// refuse the write (warn/off modes). The column only ever holds
+/// validated canonical values.
+pub fn confidence_basis_column_value(metadata: &serde_json::Value) -> Option<String> {
+    declared_confidence_basis(metadata)
+        .ok()
+        .flatten()
+        .map(|basis| basis.to_canonical())
+}
+
 /// `learned(<model>)` grammar: model is `[A-Za-z0-9._-]{1,64}` — non-empty,
 /// bounded, ASCII only, no nested parens/unicode (sol r3 precision). Returns the
 /// model string, or `None` if the shape does not match.
@@ -369,6 +397,43 @@ mod tests {
                 .to_canonical(),
             "learned(m1)"
         );
+    }
+
+    #[test]
+    fn declared_basis_and_column_value() {
+        // Absent / non-string key: no declared basis, NULL column.
+        assert_eq!(
+            declared_confidence_basis(&serde_json::json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            declared_confidence_basis(&serde_json::json!({"confidence_basis": 3})).unwrap(),
+            None
+        );
+        assert_eq!(confidence_basis_column_value(&serde_json::json!({})), None);
+        // Present and valid: parsed once, column holds the canonical form
+        // (whitespace/case rescue canonicalizes, exactly like Source).
+        let meta = serde_json::json!({"confidence_basis": " Observation "});
+        assert_eq!(
+            declared_confidence_basis(&meta).unwrap(),
+            Some(ConfidenceBasis::Observation)
+        );
+        assert_eq!(
+            confidence_basis_column_value(&meta).as_deref(),
+            Some("observation")
+        );
+        let meta = serde_json::json!({"confidence_basis": "Learned(bge-base-en-v1.5)"});
+        assert_eq!(
+            confidence_basis_column_value(&meta).as_deref(),
+            Some("learned(bge-base-en-v1.5)")
+        );
+        // Present but outside the closed vocabulary: the declared-basis
+        // parse errors (the gate owns refusal in Enforce mode) and the
+        // column value is None — the column never holds an unvalidated
+        // string.
+        let meta = serde_json::json!({"confidence_basis": "nonsense"});
+        assert!(declared_confidence_basis(&meta).is_err());
+        assert_eq!(confidence_basis_column_value(&meta), None);
     }
 
     #[test]

@@ -113,8 +113,21 @@ pub struct AutonomousBelief {
     pub last_updated: f64,
     /// The dedup key — prevents duplicate beliefs about the same pattern.
     pub dedup_key: String,
+    /// The namespace this belief belongs to.
+    ///
+    /// The store is one JSON blob, so without a per-belief namespace the
+    /// reader would hand an agent beliefs formed in someone else's scope.
+    /// `default` is the value an older blob deserialises to, which keeps
+    /// existing stores readable and keeps their beliefs in one scope.
+    #[serde(default = "default_belief_namespace")]
+    pub namespace: String,
     /// Quantitative evidence (category-specific).
     pub evidence: BeliefEvidence,
+}
+
+/// Namespace assigned to beliefs stored before the field existed.
+pub fn default_belief_namespace() -> String {
+    "default".to_string()
 }
 
 /// Category-specific evidence backing a belief.
@@ -178,8 +191,21 @@ impl AutonomousBelief {
             formed_at: now,
             last_updated: now,
             dedup_key,
+            namespace: default_belief_namespace(),
             evidence,
         }
+    }
+
+    /// Place this belief in a namespace. The dedup key is namespaced too, so a
+    /// pattern seen in two scopes yields two beliefs rather than one that
+    /// silently belongs to whichever scope wrote last.
+    pub fn in_namespace(mut self, namespace: &str) -> Self {
+        if !namespace.is_empty() && namespace != self.namespace {
+            self.dedup_key = format!("{namespace}:{}", self.dedup_key);
+            self.id = compute_belief_id(&self.dedup_key);
+            self.namespace = namespace.to_string();
+        }
+        self
     }
 
     /// Update confidence with a confirming observation.
@@ -206,6 +232,16 @@ impl AutonomousBelief {
     /// Recalculate stage from current confidence.
     fn update_stage(&mut self) {
         self.stage = confidence_to_stage(self.confidence);
+    }
+
+    /// Set confidence and keep the lifecycle stage in step with it.
+    ///
+    /// Assigning `confidence` directly leaves `stage` stale, and the two then
+    /// disagree about whether the belief is established — the reader and
+    /// `is_established()` would answer differently for the same belief.
+    pub fn set_confidence(&mut self, confidence: f64) {
+        self.confidence = confidence.clamp(0.0, 1.0);
+        self.update_stage();
     }
 
     /// Whether this belief is established enough for reasoning.
@@ -320,9 +356,17 @@ impl BeliefStore {
             .collect()
     }
 
-    /// Get all established beliefs (confidence >= 0.7).
+    /// Get all established beliefs.
+    ///
+    /// One definition of "established": the lifecycle stage, through
+    /// `AutonomousBelief::is_established`. The confidence threshold this used to
+    /// apply was a second rule that could disagree with the stage — a belief at
+    /// 0.83 with stage `Hypothesis` read as established here and not there.
     pub fn established(&self) -> Vec<&AutonomousBelief> {
-        self.beliefs_above(0.7)
+        self.beliefs
+            .values()
+            .filter(|b| b.is_established())
+            .collect()
     }
 
     /// Get all belief candidates (hypothesis + emerging, not yet established).

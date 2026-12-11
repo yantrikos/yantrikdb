@@ -34,9 +34,113 @@ pub(crate) const META_WINDOW_CHARS: &str = "embedder_window_chars";
 /// meta key: the embedder digest the window was probed under.
 pub(crate) const META_WINDOW_DIGEST: &str = "embedder_window_digest";
 
+/// meta key: the chunk GEOMETRY the store's `memory_chunks` rows were
+/// minted under. Absent on a store chunked before the key existed, which
+/// is geometry 1.
+pub(crate) const META_CHUNK_GEOMETRY: &str = "chunk_geometry_version";
+
+/// The geometry `chunk::chunk_ranges` mints today.
+///
+/// - 1: a record that needs more than `MAX_CHUNKS` windows keeps the
+///   FIRST 16 consecutive windows (head-clustered; its tail is in no
+///   vector).
+/// - 2 (#277): such a record's 16 windows are spread over the whole
+///   text, the last one ending at the end of the text.
+///
+/// Records that fit within the cap have the same windows in both.
+/// Chunk rows store no offsets: `snippet.rs` recomputes the ranges from
+/// the text and indexes them by the stored ordinal, so a row minted
+/// under another geometry points its snippet at the wrong region. Bump
+/// this whenever `chunk_ranges` changes the windows it returns for any
+/// text, and widen [`purge_stale_geometry`]'s set to every record whose
+/// windows changed.
+pub(crate) const CHUNK_GEOMETRY_VERSION: u32 = 2;
+
+/// Bring a store's chunk rows up to [`CHUNK_GEOMETRY_VERSION`], once, at
+/// open (before the vector index is built from `memory_chunks`, so no
+/// index entry has to be tombstoned).
+///
+/// Geometry 1 -> 2 changed exactly the records that needed more than
+/// `MAX_CHUNKS` windows, and every such record has exactly `MAX_CHUNKS`
+/// rows. The purge deletes the rows of every record with `MAX_CHUNKS`
+/// rows. That is a superset by one shape: a record that needed exactly
+/// 16 windows, whose windows are the same in both geometries; deleting
+/// them is harmless, since the backfill mints the same windows again.
+/// Records with fewer rows are under the cap and are not touched. The
+/// rule needs neither the text (which may be encrypted) nor the window
+/// the rows were minted under.
+///
+/// The purged records are head-only until `rechunk_long_records*` runs;
+/// their snippets fall back to the query-term scan, which is correct,
+/// instead of a stored ordinal that is not.
+///
+/// One IMMEDIATE transaction: the version is read under the write lock,
+/// the rows are deleted, the new version is written. A crash leaves
+/// either the old version and every row, or the new version and none of
+/// the stale rows; a second open, or a second process opening at the same
+/// time, finds the current version and does nothing. A fresh store has no
+/// chunk rows, so it is simply stamped current. A version NEWER than this
+/// engine's is left alone.
+///
+/// Chunk rows are derived on each node (replication never carries them;
+/// it only purges a forgotten record's windows), so every node runs this
+/// for its own rows when it opens.
+pub(crate) fn purge_stale_geometry(conn: &rusqlite::Connection) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let stored: Option<String> = YantrikDB::get_meta(&tx, META_CHUNK_GEOMETRY)?;
+    // Absent or unreadable: the rows (if any) predate the key, geometry 1.
+    let version = stored
+        .as_deref()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    if version >= CHUNK_GEOMETRY_VERSION {
+        return Ok(0);
+    }
+    let purged = tx.execute(
+        "DELETE FROM memory_chunks WHERE rid IN \
+         (SELECT rid FROM memory_chunks GROUP BY rid HAVING COUNT(*) >= ?1)",
+        params![chunk::MAX_CHUNKS as i64],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![META_CHUNK_GEOMETRY, CHUNK_GEOMETRY_VERSION.to_string()],
+    )?;
+    tx.commit()?;
+    if purged > 0 {
+        tracing::info!(
+            purged_rows = purged,
+            from = version,
+            to = CHUNK_GEOMETRY_VERSION,
+            "chunk geometry changed: dropped the window vectors of capped records; \
+             rechunk_long_records() mints them under the new geometry"
+        );
+    }
+    Ok(purged)
+}
+
 /// A record's chunk vectors, ready for the reserve/insert/publish
 /// protocol: `(chunk_idx, embedding)`, idx 1-based.
 pub(crate) type ChunkVectors = Vec<(usize, Vec<f32>)>;
+
+/// A record's window byte ranges, as `chunk::chunk_ranges` returns them.
+type ChunkRanges = Vec<(usize, usize)>;
+
+/// The chunk plan for `text` under a known `window`: byte ranges for
+/// windows 1.., or `None` when the text fits in one window or the
+/// geometry yields nothing. The one geometry every write path shares:
+/// the engine's own (`chunk_plan`) and a caller that embeds outside the
+/// engine (`YantrikDB::chunk_ranges_for_window`).
+pub(crate) fn plan_ranges(text: &str, window: usize) -> Option<ChunkRanges> {
+    if text.len() <= window {
+        return None;
+    }
+    let ranges = chunk::chunk_ranges(text, window);
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges)
+    }
+}
 
 impl YantrikDB {
     /// Persist the probed window so a restart does not silently
@@ -106,19 +210,7 @@ impl YantrikDB {
     /// when chunking does not apply (no window known, text fits, or
     /// geometry yields nothing).
     pub(crate) fn chunk_plan(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        let window = match self.embedder_window_chars.load(Ordering::Relaxed) {
-            0 | NO_TRUNCATION => return None,
-            n => n,
-        };
-        if text.len() <= window {
-            return None;
-        }
-        let ranges = chunk::chunk_ranges(text, window);
-        if ranges.is_empty() {
-            None
-        } else {
-            Some(ranges)
-        }
+        plan_ranges(text, self.known_window()?)
     }
 
     /// The window used for snippet-span geometry (engine/snippet.rs):
@@ -219,10 +311,15 @@ impl YantrikDB {
         let generation = state.generation;
         let dim = state.dim();
         drop(state);
-        self.rechunk_with(window, dim, generation, |text| {
-            embedder
-                .embed(text)
-                .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))
+        self.rechunk_with(window, dim, generation, |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| {
+                    embedder
+                        .embed(text)
+                        .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))
+                })
+                .collect()
         })
     }
 
@@ -235,6 +332,19 @@ impl YantrikDB {
     where
         F: Fn(&str) -> Result<Vec<f32>>,
     {
+        self.rechunk_long_records_with_batch(|texts: &[&str]| {
+            texts.iter().map(|text| embed(text)).collect()
+        })
+    }
+
+    /// Same backfill, embedding each record's windows in ONE call: `embed`
+    /// gets them all and returns one vector per window, in order. For an
+    /// embedder that is costly to reach per call: the Python binding takes
+    /// the GIL back once per record instead of once per window (#271).
+    pub fn rechunk_long_records_with_batch<F>(&self, embed: F) -> Result<(usize, usize)>
+    where
+        F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
+    {
         let Some(window) = self.known_window() else {
             return Ok((0, 0));
         };
@@ -246,7 +356,7 @@ impl YantrikDB {
     }
 
     /// The probed window, when chunking applies at all.
-    fn known_window(&self) -> Option<usize> {
+    pub(crate) fn known_window(&self) -> Option<usize> {
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => None,
             n => Some(n),
@@ -261,8 +371,11 @@ impl YantrikDB {
         embed: F,
     ) -> Result<(usize, usize)>
     where
-        F: Fn(&str) -> Result<Vec<f32>>,
+        F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
     {
+        // One backfill at a time (see `rechunk_lock`): a second caller waits,
+        // then finds the records the first one chunked already done.
+        let _serial = self.rechunk_lock.lock();
         // Candidates: active + hot + vectored, no chunk rows yet. Text
         // length cannot be filtered in SQL (it may be encrypted), so
         // every candidate is read and measured client-side.
@@ -282,57 +395,90 @@ impl YantrikDB {
             rows.collect::<std::result::Result<_, _>>()?
         };
 
+        // Records are embedded in groups of up to BATCH_WINDOWS windows, one
+        // `embed` call per group: an embedder that is costly to reach per
+        // call (the Python binding re-takes the GIL for each one, #271) pays
+        // that cost per group, not per window or per record.
+        const BATCH_WINDOWS: usize = 256;
         let mut records = 0usize;
         let mut vectors = 0usize;
-        for (rid, stored_text) in candidates {
+        // (rid, plaintext, window byte ranges) of the records in this group.
+        let mut group: Vec<(String, String, ChunkRanges)> = Vec::new();
+        let mut group_windows = 0usize;
+        let mut candidates = candidates.into_iter().peekable();
+        while let Some((rid, stored_text)) = candidates.next() {
             let text = self.decrypt_text(&stored_text)?;
             let ranges = chunk::chunk_ranges(&text, window);
-            if ranges.is_empty() {
+            if !ranges.is_empty() {
+                group_windows += ranges.len();
+                group.push((rid, text, ranges));
+            }
+            if group.is_empty() || (group_windows < BATCH_WINDOWS && candidates.peek().is_some()) {
                 continue;
             }
             // Embed OUTSIDE the conn lock — the slow step. If a reembed
-            // swap lands mid-run the generation check below stops the
-            // backfill: the new embedder has a different (unprobed)
-            // window and these vectors belong to the old space.
+            // swap lands mid-run the generation check stops the backfill:
+            // the new embedder has a different (unprobed) window and these
+            // vectors belong to the old space.
             if self.search_state.load().generation != generation {
                 break;
             }
-            let mut chunk_vecs: ChunkVectors = Vec::with_capacity(ranges.len());
-            for (i, (a, b)) in ranges.iter().enumerate() {
-                let v = embed(&text[*a..*b])
-                    .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))?;
-                crate::validate::validate_embedding("rechunk", &v, dim)?;
-                chunk_vecs.push((i + 1, v));
+            let windows: Vec<&str> = group
+                .iter()
+                .flat_map(|(_, text, ranges)| ranges.iter().map(move |(a, b)| &text[*a..*b]))
+                .collect();
+            let embedded = embed(&windows)
+                .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))?;
+            if embedded.len() != windows.len() {
+                return Err(crate::error::YantrikDbError::Inference(format!(
+                    "rechunk: the embedder returned {} vectors for {} windows",
+                    embedded.len(),
+                    windows.len()
+                )));
             }
-            // Commit this record's rows, guarded on the text we embedded
-            // still being the text on disk (a concurrent correction wins).
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT text FROM memories WHERE rid = ?1 \
-                     AND consolidation_status = 'active' AND storage_tier = 'hot'",
-                    params![rid],
-                    |row| row.get(0),
-                )
-                .ok();
-            let unchanged = match current {
-                Some(ref stored) => self.decrypt_text(stored)? == text,
-                None => false,
-            };
-            if unchanged {
-                for (idx, v) in &chunk_vecs {
-                    let blob = self.encrypt_embedding(&crate::serde_helpers::serialize_f32(v))?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO memory_chunks (rid, chunk_idx, embedding) \
-                         VALUES (?1, ?2, ?3)",
-                        params![rid, *idx as i64, blob],
-                    )?;
-                    vectors += 1;
+            drop(windows);
+            let mut embedded = embedded.into_iter();
+            for (rid, text, ranges) in std::mem::take(&mut group) {
+                let mut chunk_vecs: ChunkVectors = Vec::with_capacity(ranges.len());
+                for i in 0..ranges.len() {
+                    let v = embedded
+                        .next()
+                        .expect("one vector per window, checked above");
+                    crate::validate::validate_embedding("rechunk", &v, dim)?;
+                    chunk_vecs.push((i + 1, v));
                 }
-                tx.commit()?;
-                records += 1;
+                // Commit this record's rows, guarded on the text we embedded
+                // still being the text on disk (a concurrent correction wins).
+                let conn = self.conn.lock();
+                let tx = conn.unchecked_transaction()?;
+                let current: Option<String> = tx
+                    .query_row(
+                        "SELECT text FROM memories WHERE rid = ?1 \
+                         AND consolidation_status = 'active' AND storage_tier = 'hot'",
+                        params![rid],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                let unchanged = match current {
+                    Some(ref stored) => self.decrypt_text(stored)? == text,
+                    None => false,
+                };
+                if unchanged {
+                    for (idx, v) in &chunk_vecs {
+                        let blob =
+                            self.encrypt_embedding(&crate::serde_helpers::serialize_f32(v))?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO memory_chunks (rid, chunk_idx, embedding) \
+                             VALUES (?1, ?2, ?3)",
+                            params![rid, *idx as i64, blob],
+                        )?;
+                        vectors += 1;
+                    }
+                    tx.commit()?;
+                    records += 1;
+                }
             }
+            group_windows = 0;
         }
 
         if records > 0 {

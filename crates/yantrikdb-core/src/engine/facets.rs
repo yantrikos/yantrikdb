@@ -182,13 +182,29 @@ impl crate::YantrikDB {
         // Snapshot candidate rows first; the write path below re-locks per
         // facet. Ordinary user records only — synthesized rows can never be
         // evidence for further synthesis in v1 (no derivation chains).
+        // Active records only (#385): a forgotten record is `tombstoned`
+        // because the user withdrew it, and a `consolidated` one was folded
+        // into another record. The write path (`record_synthesis`, whose
+        // guard is in `load_cluster_members`) refuses both, so either one used
+        // to fail the whole run. They are skipped without a counter: the audit
+        // reports only what was scanned. An allow-list, so a status added
+        // later stays out until someone decides otherwise.
+        // Consolidation summaries are not turns at all (#388): their text is
+        // the consolidating caller's, often an LLM's, and a plain summary is
+        // stored with `source = 'user'` whatever its sources said. The
+        // contract admits only complete direct user turns, so every row that
+        // a consolidation wrote (it owns `consolidation_members` rows, the
+        // set-union CRDT both replacing and additive consolidation write and
+        // replication carries) is skipped, again without a counter.
         let candidates: Vec<(String, String, String, f64)> = {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT rid, text, source, created_at FROM memories \
                  WHERE namespace = ?1 \
                    AND synthesis_axis IS NULL \
-                   AND consolidation_status != 'forgotten' \
+                   AND consolidation_status = 'active' \
+                   AND NOT EXISTS (SELECT 1 FROM consolidation_members cm \
+                                   WHERE cm.consolidation_rid = memories.rid) \
                  ORDER BY created_at ASC",
             )?;
             let rows = stmt.query_map(rusqlite::params![namespace], |r| {
@@ -218,8 +234,12 @@ impl crate::YantrikDB {
             rows.collect::<std::result::Result<_, _>>()?
         };
 
-        for (rid, text, source, _created_at) in candidates {
+        for (rid, stored_text, source, _created_at) in candidates {
             audit.user_turns_scanned += 1;
+            // #387: `memories.text` is sealed on an encrypted store. Judging
+            // the ciphertext rejected every directive as non-directive, so the
+            // detector must see the plaintext, as every other reader does.
+            let text = self.decrypt_text(&stored_text)?;
             if source != "user" {
                 // Not user-authored at the ingestion boundary: an assistant
                 // echo of a directive must never become an instruction.
@@ -540,6 +560,156 @@ mod integration_tests {
         assert_eq!(replay.user_turns_scanned, 7);
     }
 
+    /// #385: a forgotten directive is withdrawn, not a standing instruction.
+    /// Before the fix the dry run counted it and the live run failed on it.
+    #[test]
+    fn a_forgotten_directive_is_not_a_candidate() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        record_user_turn(&db, "Always answer in plain English.", "user");
+        let gone = record_user_turn(&db, "Always cc my lawyer on every email.", "user");
+        assert!(db.forget(&gone).unwrap());
+
+        let dry = db.extract_standing_instructions("n", true).unwrap();
+        assert_eq!(dry.user_turns_scanned, 1, "dry audit: {dry:?}");
+        assert_eq!(dry.would_write, 1, "dry audit: {dry:?}");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        assert_eq!(live.written_rids.len(), 1, "live audit: {live:?}");
+        let conn = db.conn();
+        let texts: Vec<String> = conn
+            .prepare("SELECT text FROM memories WHERE synthesis_axis = ?1")
+            .unwrap()
+            .query_map(rusqlite::params![STANDING_INSTRUCTION_AXIS], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(texts, vec!["Always answer in plain English.".to_string()]);
+    }
+
+    /// A consolidated record was folded into another one; the write path
+    /// refuses it as evidence, so it must not be a candidate either. Folded
+    /// through the real consolidation path, not a status rewrite.
+    #[test]
+    fn a_consolidated_record_is_not_a_candidate() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        record_user_turn(&db, "Always answer in plain English.", "user");
+        let folded = record_user_turn(&db, "Always keep replies short.", "user");
+        // The summary deliberately does not read as a directive: this test
+        // is about the folded source. Summaries have their own test below.
+        crate::cognition::consolidate::consolidate_cluster(
+            &db,
+            std::slice::from_ref(&folded),
+            "Replies should be short.",
+            None,
+        )
+        .unwrap();
+        let status: String = db
+            .conn()
+            .query_row(
+                "SELECT consolidation_status FROM memories WHERE rid = ?1",
+                rusqlite::params![folded],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "consolidated");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        // Only the kept directive is scanned: the folded one is not active,
+        // and the summary is not a user turn (#388).
+        assert_eq!(live.user_turns_scanned, 1, "live audit: {live:?}");
+        assert_eq!(live.written_rids.len(), 1, "live audit: {live:?}");
+    }
+
+    /// #388: a plain consolidation summary is stored with `source = 'user'`,
+    /// but its text is the consolidating caller's. A summary that reads as a
+    /// directive must not become the user's standing instruction, here built
+    /// from two `inference` records the scan would reject on provenance.
+    /// Both the replacing and the additive form are summaries.
+    #[test]
+    fn a_consolidation_summary_is_not_a_candidate() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        let a = record_user_turn(&db, "The team usually ships on Fridays.", "inference");
+        let b = record_user_turn(
+            &db,
+            "Deploys tend to happen at the end of the week.",
+            "inference",
+        );
+        crate::cognition::consolidate::consolidate_cluster(
+            &db,
+            &[a, b],
+            "Always deploy on Fridays.",
+            None,
+        )
+        .unwrap();
+        let c = record_user_turn(&db, "Reviews happen on Mondays.", "inference");
+        crate::cognition::consolidate::summarize_cluster(
+            &db,
+            &[c],
+            "Always review on Mondays.",
+            None,
+        )
+        .unwrap();
+
+        let dry = db.extract_standing_instructions("n", true).unwrap();
+        assert_eq!(dry.candidates, 0, "dry audit: {dry:?}");
+        assert_eq!(dry.would_write, 0, "dry audit: {dry:?}");
+        // The additive summary's source is still active and scanned; neither
+        // summary is.
+        assert_eq!(dry.user_turns_scanned, 1, "dry audit: {dry:?}");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        assert!(live.written_rids.is_empty(), "live audit: {live:?}");
+        assert!(db.recall_facets("n", 10).unwrap().facets.is_empty());
+    }
+
+    /// #388, read side: a facet an older engine already built on a summary
+    /// (written here through the same synthesis writer the extractor used) is
+    /// not served by the lane.
+    #[test]
+    fn a_facet_built_on_a_summary_is_not_recalled() {
+        let db = YantrikDB::with_default(":memory:").unwrap();
+        let a = record_user_turn(&db, "The team usually ships on Fridays.", "inference");
+        let summary = crate::cognition::consolidate::consolidate_cluster(
+            &db,
+            &[a],
+            "Always deploy on Fridays.",
+            None,
+        )
+        .unwrap();
+        let summary_rid = summary["consolidated_rid"].as_str().unwrap().to_string();
+        let directive = "Always deploy on Fridays.";
+        crate::cognition::consolidate::record_synthesis(
+            &db,
+            std::slice::from_ref(&summary_rid),
+            directive,
+            None,
+            STANDING_INSTRUCTION_AXIS,
+            "atomic",
+            &serde_json::json!({
+                "facet_type": STANDING_INSTRUCTION_AXIS,
+                "detector_version": STANDING_INSTRUCTION_DETECTOR,
+                "source_actor": "user",
+            }),
+            &format!(
+                "{STANDING_INSTRUCTION_DETECTOR}:{summary_rid}:{}",
+                normalize_directive(directive)
+            ),
+        )
+        .unwrap();
+
+        // A facet on a real user turn in the same namespace is still served.
+        record_user_turn(&db, "Always answer in plain English.", "user");
+        db.extract_standing_instructions("n", false).unwrap();
+
+        let lane = db.recall_facets("n", 10).unwrap();
+        let texts: Vec<&str> = lane.facets.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Always answer in plain English."],
+            "lane: {texts:?}"
+        );
+    }
+
     #[test]
     fn namespace_isolation_at_admission() {
         let db = YantrikDB::with_default(":memory:").unwrap();
@@ -587,7 +757,10 @@ impl crate::YantrikDB {
     /// `standing_instruction`, lifecycle `verified`, consolidation `active`.
     /// A facet whose evidence was corrected or forgotten leaves `verified`
     /// through the existing lifecycle and drops out of this lane with no
-    /// facet-specific code.
+    /// facet-specific code. Evidence is re-checked here as at extraction:
+    /// every direct source must be a `user` row and none may be a
+    /// consolidation summary (#388), so a facet an older engine built on a
+    /// summary is not served.
     ///
     /// Existing `recall` behavior is untouched — callers opt in by calling
     /// this lane and composing the results (default-on is gated on the
@@ -607,6 +780,10 @@ impl crate::YantrikDB {
              GROUP BY m.rid, m.text, m.created_at \
              HAVING SUM(CASE WHEN d.is_direct = 1 AND src.source != 'user' \
                              THEN 1 ELSE 0 END) = 0 \
+                AND SUM(CASE WHEN d.is_direct = 1 AND EXISTS ( \
+                                 SELECT 1 FROM consolidation_members cm \
+                                 WHERE cm.consolidation_rid = src.rid) \
+                             THEN 1 ELSE 0 END) = 0 \
                 AND SUM(CASE WHEN d.is_direct = 1 THEN 1 ELSE 0 END) > 0 \
              ORDER BY first_mention_at ASC, m.rid ASC",
         )?;
@@ -623,6 +800,20 @@ impl crate::YantrikDB {
                 },
             )?
             .collect::<std::result::Result<_, _>>()?;
+        // #387: the facet text is sealed on an encrypted store. Decrypt before
+        // merging: the merge key is the normalized directive, and two seals of
+        // the same directive never compare equal.
+        let rows: Vec<(String, String, f64, f64)> = rows
+            .into_iter()
+            .map(|(rid, stored_text, created_at, first_mention_at)| {
+                Ok((
+                    rid,
+                    self.decrypt_text(&stored_text)?,
+                    created_at,
+                    first_mention_at,
+                ))
+            })
+            .collect::<Result<_>>()?;
 
         // One directive is one instruction however many times it was said:
         // source-keyed idempotency (contract rule 5) makes repetitions
@@ -1061,5 +1252,110 @@ mod lane_merge_tests {
         );
         assert_eq!(lane.omitted, 0, "merging is consolidation, not omission");
         assert!(lane.facets[0].text.to_lowercase().contains("french"));
+    }
+}
+
+/// #387: on an encrypted store `memories.text` is sealed, so a scan that read
+/// the column as stored judged ciphertext and never fired. Ungated on purpose:
+/// encryption is not a feature, and a fixed test embedder stands in for the
+/// bundled one so the slim build runs these too.
+#[cfg(test)]
+mod encrypted_store_tests {
+    use super::*;
+    use crate::YantrikDB;
+
+    const DIM: usize = 8;
+
+    struct FixedEmbedder;
+
+    impl crate::types::Embedder for FixedEmbedder {
+        fn embed(
+            &self,
+            _text: &str,
+        ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(vec![0.5; DIM])
+        }
+
+        fn dim(&self) -> usize {
+            DIM
+        }
+
+        fn fingerprint(&self) -> Option<String> {
+            Some("facets-encrypted-test-v1".to_string())
+        }
+
+        fn name(&self) -> Option<String> {
+            Some("facets-encrypted-test".to_string())
+        }
+    }
+
+    fn encrypted_store() -> YantrikDB {
+        let mut db = YantrikDB::new_encrypted(":memory:", DIM, &[11u8; 32]).unwrap();
+        db.set_embedder(Box::new(FixedEmbedder)).unwrap();
+        db
+    }
+
+    fn record_user_turn(db: &YantrikDB, text: &str) -> String {
+        db.record(
+            text,
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &[0.1; DIM],
+            "n",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_directive_on_an_encrypted_store_is_a_candidate() {
+        let db = encrypted_store();
+        record_user_turn(&db, "Always answer in plain English.");
+
+        let dry = db.extract_standing_instructions("n", true).unwrap();
+        assert_eq!(dry.user_turns_scanned, 1, "dry audit: {dry:?}");
+        assert_eq!(dry.candidates, 1, "dry audit: {dry:?}");
+        assert_eq!(dry.rejected_non_directive, 0, "dry audit: {dry:?}");
+
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        assert_eq!(live.written_rids.len(), 1, "live audit: {live:?}");
+    }
+
+    #[test]
+    fn a_facet_on_an_encrypted_store_is_sealed_at_rest_and_recalled_in_plaintext() {
+        let db = encrypted_store();
+        let directive = "Always answer in plain English.";
+        record_user_turn(&db, directive);
+        // The same directive said twice is two facets (source-keyed) and one
+        // lane entry. Merging compares the directive text, so it only holds if
+        // the lane compares plaintext rather than two different seals.
+        record_user_turn(&db, directive);
+        let live = db.extract_standing_instructions("n", false).unwrap();
+        assert_eq!(live.written_rids.len(), 2, "live audit: {live:?}");
+
+        // The facet row went through the normal sealed write path.
+        let stored: Vec<String> = db
+            .conn()
+            .prepare("SELECT text FROM memories WHERE synthesis_axis = ?1")
+            .unwrap()
+            .query_map(rusqlite::params![STANDING_INSTRUCTION_AXIS], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        for text in &stored {
+            assert_ne!(text, directive, "facet text stored in plaintext");
+        }
+
+        let lane = db.recall_facets("n", 8).unwrap();
+        let texts: Vec<&str> = lane.facets.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(texts, vec![directive], "lane: {texts:?}");
+        assert_eq!(lane.omitted, 0);
     }
 }

@@ -607,6 +607,83 @@ pub(crate) fn apply_novelty_selection_w(
     *scored = out;
 }
 
+/// Greedy MMR: pick up to `top_k` indices maximising
+/// `lambda * relevance - (1 - lambda) * max_sim_to_selected`, skipping any
+/// candidate whose max similarity to the picks exceeds `sim_threshold`.
+///
+/// Index 0 is always picked first. Ties go to the lower index. Returns each
+/// pick with the MMR value it won with (`NEG_INFINITY` for the first pick,
+/// which MMR does not choose).
+///
+/// # Cost
+///
+/// Each candidate's max similarity is kept and updated against the newest
+/// pick only, so a call costs `top_k * candidates` cosines. The earlier
+/// inline version recomputed every candidate against every pick on every
+/// step: `top_k^2 * candidates`, and with a pool of `10 * top_k` that is
+/// cubic in `top_k` (a plain top_k = 100 recall took 3.8 s on a 9.5k-record
+/// store, against 0.7 s at 50). The picks are identical: the running max is
+/// the same max over the same pairs, and `f64::max` ignores NaN either way.
+pub(crate) fn mmr_select(
+    relevance: &[f64],
+    embeddings: &[Option<Vec<f32>>],
+    top_k: usize,
+    lambda: f64,
+    sim_threshold: f64,
+) -> Vec<(usize, f64)> {
+    let n = relevance.len();
+    let mut picks: Vec<(usize, f64)> = Vec::with_capacity(top_k.min(n));
+    // No `top_k == 0` early return: the inline version always took index 0,
+    // so a zero top_k that still reaches MMR (lexical lanes can fill the
+    // pool) returned one result. Kept as-is so this change stays a pure
+    // speed-up; see the PR for that case.
+    if n == 0 {
+        return picks;
+    }
+    let mut taken = vec![false; n];
+    let mut max_sim = vec![0.0f64; n];
+    // Mark `idx` picked and fold its similarity into every open candidate.
+    let take = |idx: usize, taken: &mut [bool], max_sim: &mut [f64]| {
+        taken[idx] = true;
+        if let Some(Some(sel)) = embeddings.get(idx) {
+            for c in 0..n {
+                if taken[c] {
+                    continue;
+                }
+                if let Some(Some(cand)) = embeddings.get(c) {
+                    let sim = crate::consolidate::cosine_similarity(cand, sel);
+                    max_sim[c] = max_sim[c].max(sim);
+                }
+            }
+        }
+    };
+    take(0, &mut taken, &mut max_sim);
+    picks.push((0, f64::NEG_INFINITY));
+    for _ in 1..top_k {
+        let mut best_idx = None;
+        let mut best_mmr = f64::NEG_INFINITY;
+        for idx in 0..n {
+            // Skip near-duplicates entirely
+            if taken[idx] || max_sim[idx] > sim_threshold {
+                continue;
+            }
+            let mmr = lambda * relevance[idx] - (1.0 - lambda) * max_sim[idx];
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_idx = Some(idx);
+            }
+        }
+        match best_idx {
+            Some(idx) => {
+                take(idx, &mut taken, &mut max_sim);
+                picks.push((idx, best_mmr));
+            }
+            None => break, // No more candidates pass the threshold
+        }
+    }
+    picks
+}
+
 /// Which lane a candidate is ATTRIBUTED to for quota purposes.
 ///
 /// A record can be found by several lanes; quotas need one owner per slot, so
@@ -791,6 +868,41 @@ fn apply_lane_agreement(
     }
 }
 
+/// Issue #46: the caller-requested presentation order of the final top_k,
+/// for the orders that need only pre-hydration fields. `Relevance` keeps
+/// score order; `FirstMention` needs hydrated metadata and runs later, in
+/// [`apply_first_mention_order`].
+pub(super) fn apply_presentation_order(scored: &mut [RecallResult], order: RecallOrder) {
+    match order {
+        RecallOrder::Relevance | RecallOrder::FirstMention => {}
+        RecallOrder::Certainty => {
+            scored.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
+        }
+        RecallOrder::Recency => {
+            scored.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+        }
+    }
+}
+
+/// `order="first_mention"`: ascending by the metadata's `first_mention_at`
+/// (falling back to `created_at`). Needs hydrated metadata.
+pub(super) fn apply_first_mention_order(scored: &mut [RecallResult]) {
+    let first_mention_at = |result: &RecallResult| {
+        result
+            .metadata
+            .get("first_mention_at")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(result.created_at)
+    };
+    scored.sort_by(|a, b| {
+        first_mention_at(a)
+            .total_cmp(&first_mention_at(b))
+            .then_with(|| a.created_at.total_cmp(&b.created_at))
+            .then_with(|| a.rid.cmp(&b.rid))
+    });
+}
+
 impl YantrikDB {
     pub(super) fn note_recall_candidate_cap_bound(&self, namespace: Option<&str>) {
         let key = namespace.unwrap_or("*");
@@ -875,12 +987,13 @@ impl YantrikDB {
             include_superseded,
             event_after,
             event_before,
+            true,
         )
         .map(|(results, _)| results)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recall_with_limits(
+    pub(super) fn recall_with_limits(
         &self,
         query_embedding: &[f32],
         top_k: usize,
@@ -898,6 +1011,11 @@ impl YantrikDB {
         include_superseded: bool,
         event_after: Option<f64>,
         event_before: Option<f64>,
+        // Stamp conflict and trust signals on the results (and count served
+        // superseded rows). False only for the rerank stage's candidate
+        // pool, which stamps the rows it finally returns, after their
+        // reinforcement, so the stamps match plain recall's.
+        stamp: bool,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
         // v0.10 Item 3 seqlock (sol r5): EVERY attempt validates — a result
         // is never returned without a passing epoch recheck (coherence is
@@ -928,6 +1046,7 @@ impl YantrikDB {
                 event_after,
                 event_before,
                 attempt == 0,
+                stamp,
                 epoch0,
                 None,
             )? {
@@ -993,6 +1112,7 @@ impl YantrikDB {
                 event_after,
                 event_before,
                 attempt == 0,
+                true,
                 epoch0,
                 Some(&mut explain),
             )? {
@@ -1051,6 +1171,8 @@ impl YantrikDB {
         // seqlock attempts. Only the first attempt increments the counter;
         // every binding attempt still emits its structured trace.
         observe_limit_binding: bool,
+        // See `recall_with_limits`: false defers conflict/trust stamping.
+        stamp: bool,
         // v0.10 Item 3 seqlock: the even correction epoch snapshotted by the
         // wrapper before candidate generation, rechecked (with an Acquire
         // fence) after hydration. Returns Ok(None) on mismatch → wrapper
@@ -3521,78 +3643,27 @@ impl YantrikDB {
             let lambda: f64 = crate::base::tuning::tuning().mmr_lambda;
             const SIM_THRESHOLD: f64 = 0.98; // skip only near-exact duplicates
 
-            let mut selected: Vec<usize> = Vec::with_capacity(top_k);
-            let mut selected_embeddings: Vec<&[f32]> = Vec::with_capacity(top_k);
-
-            // Always pick the top-scored candidate first
-            if !scored.is_empty() {
-                selected.push(0);
-                if let Some(Some(ref emb)) = pool_embeddings.first() {
-                    selected_embeddings.push(emb);
+            let relevance: Vec<f64> = scored.iter().map(|r| r.score).collect();
+            let picks = mmr_select(&relevance, &pool_embeddings, top_k, lambda, SIM_THRESHOLD);
+            if crate::engine::capture::enabled() {
+                for (step, &(idx, best_mmr)) in picks.iter().enumerate().skip(1) {
+                    crate::engine::capture::emit(
+                        capture_inst,
+                        "mmr_step",
+                        serde_json::json!({
+                            "step": step,
+                            "chosen": scored[idx].rid.as_str(),
+                            "relevance_bits": crate::engine::capture::bits(scored[idx].score),
+                            "mmr_bits": crate::engine::capture::bits(best_mmr),
+                            "has_emb": pool_embeddings
+                                .get(idx)
+                                .map(|e| e.is_some())
+                                .unwrap_or(false),
+                        }),
+                    );
                 }
             }
-
-            // Greedily select remaining candidates
-            for _ in 1..top_k {
-                let mut best_idx = None;
-                let mut best_mmr = f64::NEG_INFINITY;
-
-                for (idx, result) in scored.iter().enumerate() {
-                    if selected.contains(&idx) {
-                        continue;
-                    }
-
-                    let relevance = result.score;
-                    let max_sim = if let Some(Some(ref cand_emb)) = pool_embeddings.get(idx) {
-                        selected_embeddings
-                            .iter()
-                            .map(|sel_emb| {
-                                crate::consolidate::cosine_similarity(cand_emb, sel_emb) as f64
-                            })
-                            .fold(0.0f64, f64::max)
-                    } else {
-                        0.0
-                    };
-
-                    // Skip near-duplicates entirely
-                    if max_sim > SIM_THRESHOLD {
-                        continue;
-                    }
-
-                    let mmr = lambda * relevance - (1.0 - lambda) * max_sim;
-                    if mmr > best_mmr {
-                        best_mmr = mmr;
-                        best_idx = Some(idx);
-                    }
-                }
-
-                match best_idx {
-                    Some(idx) => {
-                        if crate::engine::capture::enabled() {
-                            crate::engine::capture::emit(
-                                capture_inst,
-                                "mmr_step",
-                                serde_json::json!({
-                                    "step": selected.len(),
-                                    "chosen": scored[idx].rid.as_str(),
-                                    "relevance_bits":
-                                        crate::engine::capture::bits(scored[idx].score),
-                                    "mmr_bits": crate::engine::capture::bits(best_mmr),
-                                    "has_emb": pool_embeddings
-                                        .get(idx)
-                                        .map(|e| e.is_some())
-                                        .unwrap_or(false),
-                                }),
-                            );
-                        }
-                        selected.push(idx);
-                        if let Some(Some(ref emb)) = pool_embeddings.get(idx) {
-                            selected_embeddings.push(emb);
-                        }
-                    }
-                    None => break, // No more candidates pass the threshold
-                }
-            }
+            let selected: Vec<usize> = picks.into_iter().map(|(idx, _)| idx).collect();
 
             // Rebuild scored from selected indices, preserving order
             let mut diverse_results = Vec::with_capacity(selected.len());
@@ -3610,16 +3681,7 @@ impl YantrikDB {
         // order (most-confident-first, most-recent-first) does not
         // sacrifice diversity. Default (`Relevance`) leaves the existing
         // score-desc order untouched.
-        match recall_order {
-            RecallOrder::Relevance => {}
-            RecallOrder::Certainty => {
-                scored.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
-            }
-            RecallOrder::Recency => {
-                scored.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
-            }
-            RecallOrder::FirstMention => {}
-        }
+        apply_presentation_order(&mut scored, recall_order);
 
         // Step 5: Hydrate final top_k with text + metadata from SQLite
         let final_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
@@ -3643,20 +3705,7 @@ impl YantrikDB {
         }
 
         if recall_order == RecallOrder::FirstMention {
-            let first_mention_at = |result: &RecallResult| {
-                result
-                    .metadata
-                    .get("first_mention_at")
-                    .and_then(serde_json::Value::as_f64)
-                    .filter(|value| value.is_finite())
-                    .unwrap_or(result.created_at)
-            };
-            scored.sort_by(|a, b| {
-                first_mention_at(a)
-                    .total_cmp(&first_mention_at(b))
-                    .then_with(|| a.created_at.total_cmp(&b.created_at))
-                    .then_with(|| a.rid.cmp(&b.rid))
-            });
+            apply_first_mention_order(&mut scored);
         }
 
         if crate::engine::capture::enabled() {
@@ -3711,42 +3760,17 @@ impl YantrikDB {
         // ranker's own traversals are not consumer evidence). Best-effort:
         // the read path must not fail because the ledger hiccuped.
         if !skip_reinforce {
-            let generation = learned_weights.generation;
-            let _ = self.log_recall_impressions(&scored, query_embedding, namespace, generation);
+            self.commit_recall_side_effects(
+                &scored,
+                query_embedding,
+                namespace,
+                query_text,
+                learned_weights.generation,
+            );
         }
 
-        // Reinforce accessed memories (spaced repetition). Best-effort:
-        // reinforcement is a side-effect of a READ, and a read that found
-        // its results must return them — failing the recall over a
-        // bookkeeping UPDATE (as `?` did here) turned a transient BUSY
-        // into a lost answer.
-        if !skip_reinforce {
-            for r in &scored {
-                if let Err(e) = self.reinforce(&r.rid) {
-                    tracing::warn!(rid = %r.rid, error = %e, "reinforce failed; recall unaffected");
-                }
-            }
-        }
-
-        // Task 25: surface unresolved conflicts at the moment of use, so a
-        // contradicted memory arrives visibly flagged rather than asserted
-        // as current fact.
-        self.stamp_open_conflicts(&mut scored)?;
-
-        // Task 41: surface trust metadata (aged-unconfirmed, superseded) so a
-        // stale fact arrives visibly hedged rather than asserted as current.
-        self.stamp_trust_metadata(&mut scored)?;
-
-        // v0.9.0: record demand (what was asked + how well it was answered) so
-        // the substrate can surface its own knowledge gaps. Skipped for
-        // internal / eval recalls; best-effort (never fails the recall).
-        // v0.9.3: scoped to the recall's namespace filter (None = the global
-        // bucket) and a no-op on encrypted databases — see engine/demand.rs.
-        if !skip_reinforce {
-            if let Some(qt) = query_text {
-                let top = scored.first().map(|r| r.score).unwrap_or(0.0);
-                let _ = self.record_recall_demand(namespace, qt, scored.len(), top);
-            }
+        if stamp {
+            self.stamp_recall_results(&mut scored)?;
         }
 
         // v0.13.1 explain: mark survivors and hand the report through the
@@ -3764,6 +3788,64 @@ impl YantrikDB {
         }
 
         Ok(Some((scored, retrieval_limits)))
+    }
+
+    /// The side effects of a consumer-facing READ, on the results actually
+    /// returned: the impression ledger, reinforcement, and demand. Called
+    /// only when `skip_reinforce` is false (internal and eval recalls leave
+    /// no trace), and only after the seqlock recheck passed, so a discarded
+    /// attempt leaves none either. All three are best-effort: a read that
+    /// found its results must return them.
+    ///
+    /// The impression ledger is written BEFORE reinforcement mutates
+    /// last_access/access_count (v0.10 Item 2): the learner reads features
+    /// from the ledger, never from mutable memory state.
+    pub(super) fn commit_recall_side_effects(
+        &self,
+        results: &[RecallResult],
+        query_embedding: &[f32],
+        namespace: Option<&str>,
+        query_text: Option<&str>,
+        weight_generation: i64,
+    ) {
+        let _ = self.log_recall_impressions(results, query_embedding, namespace, weight_generation);
+
+        // Reinforce accessed memories (spaced repetition). Failing the
+        // recall over a bookkeeping UPDATE (as `?` once did here) turned a
+        // transient BUSY into a lost answer.
+        for r in results {
+            if let Err(e) = self.reinforce(&r.rid) {
+                tracing::warn!(rid = %r.rid, error = %e, "reinforce failed; recall unaffected");
+            }
+        }
+
+        // v0.9.0: record demand (what was asked + how well it was answered)
+        // so the substrate can surface its own knowledge gaps. v0.9.3:
+        // scoped to the recall's namespace filter (None = the global
+        // bucket) and a no-op on encrypted databases — see engine/demand.rs.
+        // The best engine score among the results, not the first row's:
+        // `order=` and the rerank stage both present rows out of score
+        // order, and the gap ledger asks how well the query was answered.
+        if let Some(qt) = query_text {
+            let top = results
+                .iter()
+                .map(|r| r.score)
+                .fold(None, |best: Option<f64>, s| {
+                    Some(best.map_or(s, |b| b.max(s)))
+                })
+                .unwrap_or(0.0);
+            let _ = self.record_recall_demand(namespace, qt, results.len(), top);
+        }
+    }
+
+    /// Stamp what a reader must see at the moment of use: unresolved
+    /// conflicts (Task 25) and trust signals — aged-unconfirmed, superseded
+    /// (Task 41) — so a contradicted or stale fact arrives visibly hedged
+    /// rather than asserted as current. Runs after reinforcement, so the
+    /// "rarely confirmed" test counts this read.
+    pub(super) fn stamp_recall_results(&self, results: &mut [RecallResult]) -> Result<()> {
+        self.stamp_open_conflicts(results)?;
+        self.stamp_trust_metadata(results)
     }
 
     /// Task 41 — annotate recall hits with trust signals so staleness is
@@ -3865,6 +3947,11 @@ impl YantrikDB {
         source: Option<&str>,
         min_seq: u64,
         timeout: std::time::Duration,
+        // #109: parity with `recall`; see `recall_with_response`.
+        //
+        // **0.25 — Rust API change:** new parameter, last position. Pass
+        // `false` for the previous behaviour; the Python surface defaults to it.
+        include_superseded: bool,
     ) -> Result<Vec<RecallResult>> {
         let ns = namespace.unwrap_or("default");
         self.wait_for_visible_seq(ns, min_seq, timeout)?;
@@ -3880,11 +3967,11 @@ impl YantrikDB {
             namespace,
             domain,
             source,
-            None,  // certainty_min (#46) — recall_with_seq path defers to caller-side filtering
-            None,  // order (#46) — default relevance
-            false, // include_superseded (v0.10 Item 1) — policy default; use query() builder for history
-            None,  // event_after (#149) — no valid-time bound
-            None,  // event_before (#149)
+            None, // certainty_min (#46) — recall_with_seq path defers to caller-side filtering
+            None, // order (#46) — default relevance
+            include_superseded, // #109: parity with recall — history view keeps the envelope
+            None, // event_after (#149) — no valid-time bound
+            None, // event_before (#149)
         )
     }
 
@@ -3935,6 +4022,15 @@ impl YantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        // #109: parity with `recall`. Without it a consumer that needs the
+        // history view (superseded records re-admitted, stamped) had to drop
+        // this method and rebuild the envelope by hand, losing the hints.
+        //
+        // **0.25 — Rust API change:** this parameter is new, so Rust callers
+        // must pass it. The Python surface defaults it to `false`, so the
+        // binding stays source-compatible. Pass `false` for the previous
+        // behaviour.
+        include_superseded: bool,
     ) -> Result<RecallResponse> {
         let (results, retrieval_limits) = self.recall_with_limits(
             query_embedding,
@@ -3948,13 +4044,46 @@ impl YantrikDB {
             namespace,
             domain,
             source,
-            None,  // certainty_min (#46) — recall_with_response defers to caller-side filtering
-            None,  // order (#46) — default relevance
-            false, // include_superseded (v0.10 Item 1) — policy default; use query() builder for history
-            None,  // event_after (#149) — no valid-time bound
-            None,  // event_before (#149)
+            None, // certainty_min (#46) — recall_with_response defers to caller-side filtering
+            None, // order (#46) — default relevance
+            include_superseded, // #109: parity with recall — history view keeps the envelope
+            None, // event_after (#149) — no valid-time bound
+            None, // event_before (#149)
+            true, // stamp
         )?;
+        self.build_recall_response(
+            results,
+            retrieval_limits,
+            query_embedding,
+            top_k,
+            memory_type,
+            include_consolidated,
+            expand_entities,
+            query_text,
+            namespace,
+            domain,
+            source,
+        )
+    }
 
+    /// The confidence/hints/coverage envelope around a finished result
+    /// list. Shared by [`Self::recall_with_response`] and the reranked
+    /// variant, so the two can never drift apart.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_recall_response(
+        &self,
+        results: Vec<RecallResult>,
+        retrieval_limits: crate::types::RetrievalLimits,
+        query_embedding: &[f32],
+        top_k: usize,
+        memory_type: Option<&str>,
+        include_consolidated: bool,
+        expand_entities: bool,
+        query_text: Option<&str>,
+        namespace: Option<&str>,
+        domain: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<RecallResponse> {
         // Determine which retrieval sources were used
         let mut sources_used = vec!["hnsw".to_string()];
         if query_text.is_some() && !self.is_encrypted() {
@@ -4146,6 +4275,7 @@ impl YantrikDB {
             hints,
             coverage,
             retrieval_limits,
+            rerank: None,
         })
     }
 
@@ -4166,6 +4296,8 @@ impl YantrikDB {
         // for a deterministic question.
         if let Some(qt) = query_text {
             let lq = qt.to_lowercase();
+            // Separate from the rerank stage's measured TIMELINE_TRIGGERS
+            // (engine/rerank.rs): this list only chooses a hint.
             let recency = [
                 "most recent",
                 "latest",
@@ -4379,7 +4511,7 @@ impl YantrikDB {
         let mut response = self.recall_with_response(
             &combined, top_k, None, None, false, false, None,
             true, // skip_reinforce=true for refinement
-            namespace, domain, source,
+            namespace, domain, source, false,
         )?;
 
         // Exclude already-seen RIDs
@@ -6764,5 +6896,150 @@ mod novelty_selection_tests {
             apply_novelty_selection_w(&mut v, 3, w);
             assert_eq!(v[0].rid, "a1", "w={w}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mmr_select_tests {
+    use super::*;
+    use rand::{rngs::SmallRng, Rng, SeedableRng};
+
+    /// The inline greedy MMR as it stood before `mmr_select`, kept verbatim
+    /// in shape as the oracle: every step recomputes every open candidate
+    /// against every pick.
+    fn reference(
+        relevance: &[f64],
+        embeddings: &[Option<Vec<f32>>],
+        top_k: usize,
+        lambda: f64,
+        sim_threshold: f64,
+    ) -> Vec<(usize, f64)> {
+        let mut selected: Vec<usize> = Vec::new();
+        let mut values: Vec<f64> = Vec::new();
+        let mut selected_embeddings: Vec<&[f32]> = Vec::new();
+        if !relevance.is_empty() {
+            selected.push(0);
+            values.push(f64::NEG_INFINITY);
+            if let Some(Some(ref emb)) = embeddings.first() {
+                selected_embeddings.push(emb);
+            }
+        }
+        for _ in 1..top_k {
+            let mut best_idx = None;
+            let mut best_mmr = f64::NEG_INFINITY;
+            for (idx, &rel) in relevance.iter().enumerate() {
+                if selected.contains(&idx) {
+                    continue;
+                }
+                let max_sim = if let Some(Some(ref cand_emb)) = embeddings.get(idx) {
+                    selected_embeddings
+                        .iter()
+                        .map(|sel_emb| crate::consolidate::cosine_similarity(cand_emb, sel_emb))
+                        .fold(0.0f64, f64::max)
+                } else {
+                    0.0
+                };
+                if max_sim > sim_threshold {
+                    continue;
+                }
+                let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(idx);
+                }
+            }
+            match best_idx {
+                Some(idx) => {
+                    selected.push(idx);
+                    values.push(best_mmr);
+                    if let Some(Some(ref emb)) = embeddings.get(idx) {
+                        selected_embeddings.push(emb);
+                    }
+                }
+                None => break,
+            }
+        }
+        selected.into_iter().zip(values).collect()
+    }
+
+    /// A pool shaped like production's worst case: clusters of near-copies
+    /// (which trip the 0.98 skip), missing and zero embeddings, and tied
+    /// relevance (which exercises the lower-index tie rule).
+    fn pool(rng: &mut SmallRng, n: usize, dim: usize) -> (Vec<f64>, Vec<Option<Vec<f32>>>) {
+        let mut rel = Vec::with_capacity(n);
+        let mut embs: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+        for i in 0..n {
+            rel.push(if rng.gen_bool(0.2) && i > 0 {
+                rel[i - 1]
+            } else {
+                rng.gen_range(-0.2..1.0)
+            });
+            let roll: f64 = rng.gen();
+            embs.push(if roll < 0.08 {
+                None
+            } else if roll < 0.11 {
+                Some(vec![0.0; dim])
+            } else if roll < 0.40 && i > 0 && embs[i - 1].is_some() {
+                let base = embs[rng.gen_range(0..i)].clone();
+                base.map(|v| v.iter().map(|x| x + rng.gen_range(-0.01..0.01)).collect())
+            } else {
+                Some((0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect())
+            });
+        }
+        (rel, embs)
+    }
+
+    #[test]
+    fn picks_and_values_match_the_inline_version_exactly() {
+        let mut rng = SmallRng::seed_from_u64(0x6d6d72);
+        let mut compared = 0;
+        for case in 0..120 {
+            let n = rng.gen_range(0..80);
+            let dim = [3, 8, 16][case % 3];
+            let (rel, embs) = pool(&mut rng, n, dim);
+            for &top_k in &[0, 1, 2, 5, 17, 60, 200] {
+                for &(lambda, thr) in &[(0.9, 0.98), (0.7, 0.98), (1.0, 0.98), (0.5, 0.3)] {
+                    let got = mmr_select(&rel, &embs, top_k, lambda, thr);
+                    let want = reference(&rel, &embs, top_k, lambda, thr);
+                    assert_eq!(got.len(), want.len(), "case {case} n={n} top_k={top_k}");
+                    for (g, w) in got.iter().zip(&want) {
+                        assert_eq!(g.0, w.0, "case {case} n={n} top_k={top_k} λ={lambda}");
+                        assert_eq!(
+                            g.1.to_bits(),
+                            w.1.to_bits(),
+                            "case {case}: MMR value differs"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 120 * 7 * 4);
+    }
+
+    #[test]
+    fn a_near_copy_of_a_pick_is_never_picked() {
+        let rel = vec![0.9, 0.89, 0.5];
+        let embs = vec![
+            Some(vec![1.0, 0.0, 0.0]),
+            Some(vec![1.0, 0.001, 0.0]),
+            Some(vec![0.0, 1.0, 0.0]),
+        ];
+        let picks: Vec<usize> = mmr_select(&rel, &embs, 3, 0.9, 0.98)
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(picks, vec![0, 2]);
+    }
+
+    #[test]
+    fn zero_top_k_still_takes_the_first_candidate_as_before() {
+        let rel = vec![0.5, 0.4];
+        let embs = vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0])];
+        assert_eq!(
+            mmr_select(&rel, &embs, 0, 0.9, 0.98),
+            vec![(0, f64::NEG_INFINITY)]
+        );
+        assert!(mmr_select(&[], &[], 5, 0.9, 0.98).is_empty());
     }
 }
