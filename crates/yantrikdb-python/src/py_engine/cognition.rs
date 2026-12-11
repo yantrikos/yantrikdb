@@ -516,4 +516,19 @@ impl PyYantrikDB {
         let out = Self::detached(slf, |db| db.maintain_source_turn_backfill(batch))?;
         to_py(slf.py(), serde_json::to_value(out))
     }
+
+    /// One batch of the #319 `confidence_basis` backfill: stamps the column
+    /// on rows written before the write paths set it, from the basis each
+    /// row's own metadata declares (decrypted on an encrypted store). A row
+    /// that declares no valid basis keeps NULL. Returns `{"processed",
+    /// "remaining", "complete"}`; call repeatedly until `complete` is true.
+    /// Not run on open. Re-runs are idempotent. `batch` must be 1..=10000.
+    #[pyo3(signature = (batch=10_000))]
+    fn maintain_confidence_basis_backfill(
+        slf: &Bound<'_, Self>,
+        batch: usize,
+    ) -> PyResult<PyObject> {
+        let out = Self::detached(slf, |db| db.maintain_confidence_basis_backfill(batch))?;
+        to_py(slf.py(), serde_json::to_value(out))
+    }
 }
