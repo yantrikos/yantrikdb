@@ -35,7 +35,7 @@ fn wal_file_stays_bounded_by_journal_size_limit_under_steady_writes() {
     let path_str = path.to_str().unwrap().to_string();
     let wal_path = dir.path().join("wal_limit.db-wal");
 
-    let db = YantrikDB::with_default(&path_str).unwrap();
+    let db = YantrikDB::new(&path_str, 8).unwrap();
 
     // The write connection carries the limit from open().
     let limit: i64 = db
@@ -53,10 +53,7 @@ fn wal_file_stays_bounded_by_journal_size_limit_under_steady_writes() {
     let write_rows = |n: usize| {
         for _ in 0..n {
             db.conn()
-                .execute(
-                    "INSERT INTO wal_probe (payload) VALUES (?1)",
-                    [&payload],
-                )
+                .execute("INSERT INTO wal_probe (payload) VALUES (?1)", [&payload])
                 .unwrap();
         }
     };
