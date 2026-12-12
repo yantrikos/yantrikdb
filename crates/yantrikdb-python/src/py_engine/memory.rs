@@ -991,6 +991,15 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.forget(rid))
     }
 
+    /// Forget a memory, recording the reason on the tombstone.
+    ///
+    /// Python counterpart of the core `forget_with_reason`
+    /// (yantrikdb-hermes-plugin #139): a binding that only exposes
+    /// `forget(rid)` leaves `memories.tombstone_reason` permanently NULL.
+    fn forget_with_reason(slf: &Bound<'_, Self>, rid: &str, reason: &str) -> PyResult<bool> {
+        Self::detached(slf, |db| db.forget_with_reason(rid, reason))
+    }
+
     /// Fetch one memory by rid, or None.
     ///
     /// The binding had no rid point-read: `list_memories` pages and

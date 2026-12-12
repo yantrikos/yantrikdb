@@ -826,6 +826,35 @@ impl YantrikDB {
         self.tombstone_inner(rid, None, None, ts_micros, None)
     }
 
+    /// Forget a memory, recording WHY on the tombstone.
+    ///
+    /// Same tombstone as [`Self::forget`], but the caller-supplied
+    /// `reason` lands in `memories.tombstone_reason` via
+    /// `tombstone_inner`. The plugin's `forget(rid, reason)` path
+    /// (yantrikdb-hermes-plugin #139) needs the reason to survive the
+    /// trip: production stores showed every tombstone with a NULL
+    /// reason because no Python-reachable API could carry one.
+    ///
+    /// `reason` must be non-empty: like `correct`, this is a
+    /// load-bearing audit field, and a blank reason is rejected rather
+    /// than silently stored as no reason at all. A second forget of an
+    /// already-tombstoned rid is a no-op and never rewrites the first
+    /// recorded reason (`tombstone_inner` only applies to rows that are
+    /// not already tombstoned).
+    #[tracing::instrument(skip(self))]
+    pub fn forget_with_reason(&self, rid: &str, reason: &str) -> Result<bool> {
+        if reason.trim().is_empty() {
+            return Err(YantrikDbError::InvalidInput(
+                "forget_with_reason: `reason` must be non-empty; \
+                 the audit trail is load-bearing"
+                    .to_string(),
+            ));
+        }
+        self.foreign_commit_precheck()?;
+        let ts_micros = (now() * 1_000_000.0) as i64;
+        self.tombstone_inner(rid, None, Some(reason), ts_micros, None)
+    }
+
     /// Current search-state generation. The generation bumps monotonically on
     /// every reembed cutover (a `set_embedder` that keeps the same digest
     /// deliberately does NOT bump it), and it defines the vector space the
