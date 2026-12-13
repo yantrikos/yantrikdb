@@ -188,24 +188,34 @@ impl YantrikDB {
     pub(crate) fn adopt_persisted_window(&self) {
         // Reset first: from here the window is unknown until proven.
         self.embedder_window_chars.store(0, Ordering::Relaxed);
+        // The chunk geometry is independent of the embedder: it is a caller's
+        // choice, read by the write path and by the snippet locator. Restored
+        // BEFORE the fingerprint check, because a Python embedder without a
+        // declared identity has no digest and used to return here -- leaving the
+        // geometry unloaded while the rows stayed (silent misalignment).
+        {
+            let conn = self.conn.lock();
+            if let Some(w) = Self::get_meta(&conn, META_CHUNK_WINDOW)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|w| *w > 0)
+            {
+                self.chunk_window_chars.store(w, Ordering::Relaxed);
+            }
+        }
         let state = self.search_state.load();
         let Some(current) = state.runtime_embedder_digest.clone() else {
             return;
         };
         drop(state);
-        let (stored_digest, stored_window, chunk_geometry) = {
+        let (stored_digest, stored_window) = {
             let conn = self.conn.lock();
             (
                 Self::get_meta(&conn, META_WINDOW_DIGEST).ok().flatten(),
                 Self::get_meta(&conn, META_WINDOW_CHARS).ok().flatten(),
-                Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten(),
             )
         };
-        // The chunk geometry is independent of the embedder window and is read
-        // by the write path, so it is restored here too (in memory, no lock).
-        if let Some(w) = chunk_geometry.and_then(|v| v.parse::<usize>().ok()).filter(|w| *w > 0) {
-            self.chunk_window_chars.store(w, Ordering::Relaxed);
-        }
         if stored_digest.as_deref() != Some(current.as_str()) {
             return;
         }
@@ -346,10 +356,6 @@ impl YantrikDB {
             return Ok((0, 0));
         };
         let effective = chunk_window.min(window);
-        // Record the geometry BEFORE minting anything: the snippet path locates
-        // an ordinal with this window, and rows from a previous geometry must go
-        // first or they would point at other text.
-        self.commit_chunk_window(effective)?;
         let state = self.search_state.load_full();
         let embedder = state
             .embedder
@@ -372,7 +378,10 @@ impl YantrikDB {
     }
 
     pub fn rechunk_long_records(&self) -> Result<(usize, usize)> {
-        let Some(window) = self.known_window() else {
+        // The stored geometry, not the embedder's window: after a caller chose a
+        // smaller one, the default path must keep it rather than mint a second
+        // geometry into the same table.
+        let Some(window) = self.chunk_geometry_window() else {
             return Ok((0, 0));
         };
         let state = self.search_state.load_full();
@@ -418,7 +427,7 @@ impl YantrikDB {
     where
         F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
     {
-        let Some(window) = self.known_window() else {
+        let Some(window) = self.chunk_geometry_window() else {
             return Ok((0, 0));
         };
         let state = self.search_state.load_full();
@@ -449,12 +458,16 @@ impl YantrikDB {
             .or_else(|| self.known_window());
         let changed = match previous {
             Some(prev) if prev == window => {
-                let conn = self.conn.lock();
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                    params![META_CHUNK_WINDOW, window.to_string()],
-                );
-                drop(conn);
+                {
+                    let conn = self.conn.lock();
+                    // Not best-effort, unlike the window probe: a geometry that
+                    // is used but not recorded is exactly the silent misalignment
+                    // this function exists to prevent.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                }
                 self.chunk_window_chars.store(window, Ordering::Relaxed);
                 false
             }
@@ -488,12 +501,16 @@ impl YantrikDB {
             None => {
                 // No window known at all: no chunk rows can exist, so this only
                 // records the choice.
-                let conn = self.conn.lock();
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                    params![META_CHUNK_WINDOW, window.to_string()],
-                );
-                drop(conn);
+                {
+                    let conn = self.conn.lock();
+                    // Not best-effort, unlike the window probe: a geometry that
+                    // is used but not recorded is exactly the silent misalignment
+                    // this function exists to prevent.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                }
                 self.chunk_window_chars.store(window, Ordering::Relaxed);
                 false
             }
@@ -540,10 +557,6 @@ impl YantrikDB {
             return Ok((0, 0));
         };
         let effective = chunk_window.min(window);
-        // Record the geometry BEFORE minting anything: the snippet path locates
-        // an ordinal with this window, and rows from a previous geometry must go
-        // first or they would point at other text.
-        self.commit_chunk_window(effective)?;
         let state = self.search_state.load_full();
         let generation = state.generation;
         let dim = state.dim();
@@ -564,6 +577,11 @@ impl YantrikDB {
         // One backfill at a time (see `rechunk_lock`): a second caller waits,
         // then finds the records the first one chunked already done.
         let _serial = self.rechunk_lock.lock();
+        // The geometry is committed UNDER the same lock that serialises minting.
+        // Two callers switching geometry concurrently would otherwise interleave
+        // (A stamps 200, B stamps 300 and purges, A mints at 200) and leave rows
+        // whose ordinals belong to a window the store no longer records.
+        self.commit_chunk_window(window)?;
         // Candidates: active + hot + vectored, no chunk rows yet. Text
         // length cannot be filtered in SQL (it may be encrypted), so
         // every candidate is read and measured client-side.

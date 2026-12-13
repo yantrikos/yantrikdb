@@ -1219,3 +1219,51 @@ fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
     let (n, _v) = legacy.rechunk_long_records().unwrap();
     assert_eq!(n, 0, "no long records in this store yet");
 }
+
+/// A Python-side embedder has no fingerprint, and `adopt_persisted_window` used
+/// to return before restoring anything in that case. The chunk geometry is the
+/// caller's choice, not the embedder's, so it must come back regardless — the
+/// rows are still there and their ordinals are located with it.
+#[test]
+fn the_chunk_geometry_is_restored_for_an_embedder_without_a_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nofp.db");
+    let p = path.to_str().unwrap().to_string();
+
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+            .unwrap();
+        db.detect_embedder_window().unwrap().expect("truncation");
+        db.record_text(
+            &"d".repeat(600),
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.rechunk_long_records_at(200).unwrap().0, 1);
+        assert_eq!(db.chunk_geometry_window(), Some(200));
+    }
+
+    {
+        // Reopen with the same fingerprint-less embedder: `adopt_persisted_window`
+        // runs on attach, finds no digest, and must still restore the geometry.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+            .unwrap();
+        assert_eq!(
+            db.chunk_geometry_window(),
+            Some(200),
+            "the geometry must survive a reopen without an embedder fingerprint"
+        );
+        assert_eq!(db.snippet_window(), 200);
+    }
+}
