@@ -1068,8 +1068,11 @@ fn a_caller_declared_identity_persists_the_window_across_reopen() {
     let found;
     {
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         // No fingerprint on this embedder — the declared identity is what
         // makes the probe result persistable.
         db.set_embedder_identity(Some("test/truncating-v1"));
@@ -1079,8 +1082,11 @@ fn a_caller_declared_identity_persists_the_window_across_reopen() {
     {
         // Reopen: without a declared identity nothing may be adopted.
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         assert_eq!(db.embedder_window(), None, "no identity, no adoption");
         db.set_embedder_identity(Some("test/truncating-v1"));
         assert_eq!(
@@ -1092,8 +1098,11 @@ fn a_caller_declared_identity_persists_the_window_across_reopen() {
     {
         // A different declared model must not inherit the window.
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         db.set_embedder_identity(Some("other/model-v2"));
         assert_eq!(db.embedder_window(), None, "a different identity re-probes");
     }
