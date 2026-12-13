@@ -903,6 +903,11 @@ impl YantrikDB {
         //   under concurrent access (e.g., oplog GC + consolidation).
         // wal_autocheckpoint=1000: auto-checkpoint after 1000 pages (~4MB).
         //   Prevents unbounded WAL growth under sustained write load.
+        // journal_size_limit=4194304: once a checkpoint has reset the WAL,
+        //   truncate the -wal file back to 4MB (one autocheckpoint band).
+        //   A passive checkpoint resets the write offset but never shrinks
+        //   the file, so without this the WAL keeps its high-water mark for
+        //   the life of the process (issue #299).
         at(
             "pragmas",
             conn.execute_batch(
@@ -910,7 +915,8 @@ impl YantrikDB {
                  PRAGMA synchronous=NORMAL; \
                  PRAGMA foreign_keys=ON; \
                  PRAGMA busy_timeout=5000; \
-                 PRAGMA wal_autocheckpoint=1000;",
+                 PRAGMA wal_autocheckpoint=1000; \
+                 PRAGMA journal_size_limit=4194304;",
             ),
         )?;
 

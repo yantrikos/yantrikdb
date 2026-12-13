@@ -8,6 +8,8 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.28.0 — 2026-12-10
+
 ### Added
 
 - **Named facts (schema v56).** A writer can name the fact a record is a
@@ -26,6 +28,44 @@ this file up to date; contributors are welcome to add an entry under
     records have no name. Upgrade followers before a leader writes names,
     or their lookups miss records whose op they applied before the
     upgrade (a re-delivered op fills the column).
+
+- **Namespace-scoped pending triggers (#389).**
+  - Rust: `YantrikDB::get_pending_triggers_in(namespace, limit)` and
+    `triggers::get_pending_triggers_in`.
+  - Python: `get_pending_triggers(limit=10, namespace=None)`.
+  - With a namespace, only triggers built from that namespace's records are
+    listed. Source-less, store-wide triggers (`conflict_escalation` and the
+    like) are left out. This is the scope the namespaced session digest
+    already used, and both now share one predicate.
+  - `namespace=None`, the default, is the existing unscoped list, so current
+    callers see no change.
+
+- **A long `record()` through a Python embedder is chunked when it is
+  written (#276, #278, by @Huy3ko).** With an embedder attached through
+  `set_embedder(obj)`, `record()` stored only the head vector, so the tail
+  of a record longer than the probed window was in no vector until
+  `rechunk_long_records()` ran. The wrapper now embeds the text's windows
+  next to the record's own vector, under the engine's geometry, so a write
+  and a later backfill mint the same windows.
+  - New Rust API for a caller that embeds outside the engine:
+    `YantrikDB::chunk_window()`, `YantrikDB::chunk_ranges_for_window()` and
+    `record_with_idempotency_and_chunks(..., chunks, chunk_window)`.
+    Malformed window vectors are refused. A window set laid out for other
+    geometry (a re-probed window, a different window count, or text the
+    ingest sanitizer changed) is dropped and the record is written
+    head-only, so the backfill mints its windows.
+  - During a reembed cutover the record is queued and the windows are
+    dropped, as the cutover drops every chunk row; this is now stated in
+    the code and logged at debug level.
+  - An explicit `embedding=` is still written without windows.
+
+- **`maintain_confidence_basis_backfill(batch=10000)` (Rust and Python,
+  #319).** Stamps `confidence_basis` on rows written before the fix below,
+  from the basis each row's own metadata declares, decrypting it on an
+  encrypted store. A row that declares no valid basis keeps NULL: the
+  backfill never invents one. It does not run on open. Call it until the
+  result's `complete` is true; an interrupted run resumes where it stopped,
+  and a re-run changes nothing.
 
 ### Fixed
 
@@ -85,6 +125,17 @@ this file up to date; contributors are welcome to add an entry under
   whose evidence is a summary, which covers facets already built this way.
   New summaries are also stamped `inference` now; see Changed.
 
+- **`confidence_basis` is stamped on every write (#319, #352, by
+  @jgray-gcs3).** The v37 `memories.confidence_basis` column was never
+  written, so it was NULL on every row, even when the metadata declared a
+  basis. Every insert path (single, batch, `record_with_rid`, the
+  queued-during-reembed drain), both `correct()` paths and replication now
+  store the canonical basis the write gate validated, or NULL when the
+  record declares none. A `correct()` whose metadata merge changes the
+  declared basis updates the column.
+  - Rows written before this keep NULL until
+    `maintain_confidence_basis_backfill` runs; see Added.
+
 ### Changed
 
 - **Consolidation summaries are stamped `source = 'inference'` (#388).** A
@@ -120,37 +171,8 @@ this file up to date; contributors are welcome to add an entry under
   The row is kept, like a trigger `prune_triggers` expires: it stays in
   `get_trigger_history` with its context unchanged.
 
-### Added
-
-- **Namespace-scoped pending triggers (#389).**
-  - Rust: `YantrikDB::get_pending_triggers_in(namespace, limit)` and
-    `triggers::get_pending_triggers_in`.
-  - Python: `get_pending_triggers(limit=10, namespace=None)`.
-  - With a namespace, only triggers built from that namespace's records are
-    listed. Source-less, store-wide triggers (`conflict_escalation` and the
-    like) are left out. This is the scope the namespaced session digest
-    already used, and both now share one predicate.
-  - `namespace=None`, the default, is the existing unscoped list, so current
-    callers see no change.
-
-- **A long `record()` through a Python embedder is chunked when it is
-  written (#276, #278, by @Huy3ko).** With an embedder attached through
-  `set_embedder(obj)`, `record()` stored only the head vector, so the tail
-  of a record longer than the probed window was in no vector until
-  `rechunk_long_records()` ran. The wrapper now embeds the text's windows
-  next to the record's own vector, under the engine's geometry, so a write
-  and a later backfill mint the same windows.
-  - New Rust API for a caller that embeds outside the engine:
-    `YantrikDB::chunk_window()`, `YantrikDB::chunk_ranges_for_window()` and
-    `record_with_idempotency_and_chunks(..., chunks, chunk_window)`.
-    Malformed window vectors are refused. A window set laid out for other
-    geometry (a re-probed window, a different window count, or text the
-    ingest sanitizer changed) is dropped and the record is written
-    head-only, so the backfill mints its windows.
-  - During a reembed cutover the record is queued and the windows are
-    dropped, as the cutover drops every chunk row; this is now stated in
-    the code and logged at debug level.
-  - An explicit `embedding=` is still written without windows.
+The store schema moves to v56 (named facts). There are no breaking
+changes to the Rust API.
 
 ## 0.27.0 — 2026-12-08
 
