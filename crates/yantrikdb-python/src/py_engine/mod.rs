@@ -744,6 +744,14 @@ impl PyYantrikDB {
     /// reject anything that doesn't return a numeric vector. Costs one
     /// extra `encode()` call up front in exchange for a clear,
     /// localized error.
+    ///
+    /// ``embedder_id`` names the model behind a Python callable, so the engine
+    /// can key a persisted chunk geometry to it (#317, #406). It is **not
+    /// sticky**: the declaration is applied on every call, so a second
+    /// ``set_embedder()`` without ``embedder_id`` clears it and window
+    /// persistence stops again — deliberately, because a new embedder attach
+    /// with no id is a model the engine cannot identify. Repeat the id on every
+    /// call that should keep persisting.
     #[pyo3(signature = (embedder, allow_unverified_embedder = false, embedder_id = None))]
     fn set_embedder(
         slf: &Bound<'_, Self>,
