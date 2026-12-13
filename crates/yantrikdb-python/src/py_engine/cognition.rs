@@ -106,7 +106,7 @@ impl PyYantrikDB {
             // while it runs.
             //
             // `detach` is what older PyO3 docs call `allow_threads`; the rename
-            // landed in 0.26 and this crate is on 0.28.3, where `allow_threads`
+            // landed in 0.26 and this crate is on 0.29, where `allow_threads`
             // no longer exists.
             //
             // Nothing in the closure touches Python: the config dict was already
