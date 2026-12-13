@@ -1109,7 +1109,11 @@ fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
     // geometry, not an accident.
     let (re, rv) = db.rechunk_long_records_at(50_000).unwrap();
     assert_eq!((re, rv), (0, 0), "nothing to mint at the embedder window");
-    assert_eq!(db.chunk_geometry_window(), Some(window), "clamped, not obeyed");
+    assert_eq!(
+        db.chunk_geometry_window(),
+        Some(window),
+        "clamped, not obeyed"
+    );
     let left: i64 = {
         let conn = db.conn.lock();
         conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
@@ -1188,13 +1192,20 @@ fn the_chosen_geometry_is_persisted_and_purges_chunks_minted_under_another() {
 fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
     let db = YantrikDB::new(":memory:", 32).unwrap();
     let mut db = db;
-    db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-        .unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
     let window = db.detect_embedder_window().unwrap().expect("truncation");
     assert!(window >= 900);
 
     // Choose a geometry well below the embedder window.
-    assert_eq!(db.rechunk_long_records_at(200).unwrap(), (0, 0), "nothing to chunk yet");
+    assert_eq!(
+        db.rechunk_long_records_at(200).unwrap(),
+        (0, 0),
+        "nothing to chunk yet"
+    );
 
     // A 400-char record is BELOW the embedder window, so the default path would
     // leave it unchunked. It must still get windows at the stored 200.
@@ -1217,7 +1228,10 @@ fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
         conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
             .unwrap()
     };
-    assert!(chunks >= 2, "the new record must carry windows, got {chunks}");
+    assert!(
+        chunks >= 2,
+        "the new record must carry windows, got {chunks}"
+    );
     assert_eq!(db.snippet_window(), 200);
 
     // A no-op call at the geometry the rows already carry must not purge them.
@@ -1228,7 +1242,10 @@ fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
         conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(kept, chunks, "rows survive a no-op call at their own geometry");
+    assert_eq!(
+        kept, chunks,
+        "rows survive a no-op call at their own geometry"
+    );
 }
 
 /// A **native** embedder without a fingerprint still restores the chunk geometry:
@@ -1248,8 +1265,11 @@ fn the_chunk_geometry_is_restored_for_a_native_embedder_without_a_fingerprint() 
 
     {
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         db.detect_embedder_window().unwrap().expect("truncation");
         db.record_text(
             &"d".repeat(600),
@@ -1273,8 +1293,11 @@ fn the_chunk_geometry_is_restored_for_a_native_embedder_without_a_fingerprint() 
         // Reopen with the same fingerprint-less embedder: `adopt_persisted_window`
         // runs on attach, finds no digest, and must still restore the geometry.
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         assert_eq!(
             db.chunk_geometry_window(),
             Some(200),
@@ -1303,8 +1326,11 @@ fn snippets_locate_ordinals_with_the_stored_geometry_without_any_embedder_attach
 
     {
         let mut db = YantrikDB::new(&p, 32).unwrap();
-        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-            .unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
         db.detect_embedder_window().unwrap().expect("truncation");
         db.record_text(
             &"e".repeat(600),
@@ -1333,7 +1359,11 @@ fn snippets_locate_ordinals_with_the_stored_geometry_without_any_embedder_attach
         );
         // The write path stays honest: without an embedder window there is nothing
         // to chunk against, so it must not invent one.
-        assert_eq!(db.chunk_geometry_window(), None, "no embedder window, no write geometry");
+        assert_eq!(
+            db.chunk_geometry_window(),
+            None,
+            "no embedder window, no write geometry"
+        );
         assert!(db.rechunk_long_records_at(200).is_err(), "and it says so");
     }
 }

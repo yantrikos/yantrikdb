@@ -564,7 +564,9 @@ impl YantrikDB {
             let conn = self.conn.lock();
             Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
         };
-        stored.and_then(|v| v.parse::<usize>().ok()).filter(|w| *w > 0)
+        stored
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|w| *w > 0)
     }
 
     /// The window the stored chunks were minted at: the caller-chosen geometry
