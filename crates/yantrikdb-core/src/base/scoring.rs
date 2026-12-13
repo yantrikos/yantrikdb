@@ -689,15 +689,39 @@ pub fn standard_contributions(
     recency: f64,
     importance: f64,
 ) -> ScoreContributions {
+    standard_contributions_with(
+        similarity,
+        decay,
+        recency,
+        importance,
+        &crate::base::tuning::tuning(),
+    )
+}
+
+/// Same as [`standard_contributions`], with the tuning supplied by the caller.
+///
+/// The report must describe the score it accompanies. `composite_score_with_sentiment`
+/// applies `policy_mult`, which reads `tuning()`; reading the shipped constants here
+/// made the explain output describe a weight the engine did not use under
+/// `YANTRIKDB_PW_*` / `YANTRIKDB_POLICY_BUDGET`.
+pub(crate) fn standard_contributions_with(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    t: &crate::base::tuning::Tuning,
+) -> ScoreContributions {
     let gate = importance_gate(similarity);
+    let (wf, wi, _, _, _) = t.normalized_weights();
+    let budget = t.policy_budget_ln();
     ScoreContributions {
         // Reported on the SAME scale the score uses: each prior is its
         // share of the log-space budget, so the numbers here sum toward
         // POLICY_BUDGET_LN rather than describing a superseded formula.
         similarity: W_SIM * similarity,
-        decay: POLICY_BUDGET_LN * PW_FRESHNESS * freshness_z(decay, 0.0),
-        recency: POLICY_BUDGET_LN * PW_FRESHNESS * freshness_z(0.0, recency),
-        importance: POLICY_BUDGET_LN * PW_IMPORTANCE * gate * importance.min(1.0),
+        decay: budget * wf * freshness_z(decay, 0.0),
+        recency: budget * wf * freshness_z(0.0, recency),
+        importance: budget * wi * gate * importance.min(1.0),
         graph_proximity: 0.0,
     }
 }
@@ -811,6 +835,34 @@ pub fn adaptive_composite_score(
     query_sentiment: f64,
     weights: &crate::types::LearnedWeights,
 ) -> f64 {
+    adaptive_composite_score_with(
+        similarity,
+        decay,
+        recency,
+        importance,
+        valence,
+        query_sentiment,
+        weights,
+        crate::base::tuning::tuning(),
+    )
+}
+
+/// Same as [`adaptive_composite_score`], with the tuning supplied by the caller.
+///
+/// Split out so the weight shares are testable without the process-wide
+/// `tuning()` OnceLock. The public entry point passes `tuning()`; nothing else
+/// changes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adaptive_composite_score_with(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    valence: f64,
+    query_sentiment: f64,
+    weights: &crate::types::LearnedWeights,
+    t: &crate::base::tuning::Tuning,
+) -> f64 {
     // Learned weights shape the priors WITHIN the shared budget; they can
     // no longer widen it. alpha_imp was previously allowed up to 1.5, which
     // pushed the composed ceiling toward 4x — it is now a relative weight,
@@ -834,14 +886,24 @@ pub fn adaptive_composite_score(
     // Renormalize against the FULL weight vector, including the shares that
     // graph, agreement and usage will spend later in the pipeline, so the
     // sum over every prior stays <= 1 no matter what the learner produces.
-    let imp_w = (weights.alpha_imp / ALPHA_IMP * PW_IMPORTANCE).clamp(0.0, 1.0);
-    let late_w = PW_GRAPH + PW_AGREEMENT + PW_USAGE;
-    let total_w = PW_FRESHNESS + imp_w + late_w;
+    // Every share below comes from the runtime tuning, the same source the late
+    // multipliers (`policy_mult`, `agreement_mult`, `graph_mult`) already read.
+    // The constants are only this module's DEFAULTS; reading them here made an
+    // operator's `YANTRIKDB_PW_*` change half a formula and not the other half
+    // (measured 2026-12-13: a record's base score was bit-identical with every
+    // weight zeroed, while the returned top-200 composition changed).
+    //
+    // The shared-budget renormalisation is untouched: same `imp_w` clamp, same
+    // `late_w`, same `scale`, same `exp(budget_ln * z)` shape. Only the numbers'
+    // source moves, and at the shipped defaults nothing changes.
+    let imp_w = (weights.alpha_imp / ALPHA_IMP * t.pw_importance).clamp(0.0, 1.0);
+    let late_w = t.pw_graph + t.pw_agreement + t.pw_usage;
+    let total_w = t.pw_freshness + imp_w + late_w;
     let scale = if total_w > 1.0 { 1.0 / total_w } else { 1.0 };
-    let z = (PW_FRESHNESS * freshness_z + imp_w * importance_z) * scale;
+    let z = (t.pw_freshness * freshness_z + imp_w * importance_z) * scale;
     weights.w_sim
         * similarity
-        * (POLICY_BUDGET_LN * z).exp()
+        * (t.policy_budget_ln() * z).exp()
         * query_valence_boost(valence, query_sentiment)
 }
 
@@ -853,12 +915,36 @@ pub fn adaptive_contributions(
     importance: f64,
     weights: &crate::types::LearnedWeights,
 ) -> ScoreContributions {
+    adaptive_contributions_with(
+        similarity,
+        decay,
+        recency,
+        importance,
+        weights,
+        crate::base::tuning::tuning(),
+    )
+}
+
+/// Same as [`adaptive_contributions`], with the tuning supplied by the caller.
+pub(crate) fn adaptive_contributions_with(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    weights: &crate::types::LearnedWeights,
+    t: &crate::base::tuning::Tuning,
+) -> ScoreContributions {
     let gate = sigmoid(GATE_K * (similarity - weights.gate_tau));
+    // The report must describe the score it accompanies, so it follows the same
+    // tuning. Written as a ratio against the shipped defaults so that an
+    // untouched configuration reports exactly the numbers it reported before.
+    let wf = t.pw_freshness / PW_FRESHNESS;
+    let wi = t.pw_importance / PW_IMPORTANCE;
     ScoreContributions {
         similarity: weights.w_sim * similarity,
-        decay: FRESHNESS_SCALE * weights.w_decay * decay,
-        recency: FRESHNESS_SCALE * weights.w_recency * recency,
-        importance: gate * weights.alpha_imp * importance.min(1.0),
+        decay: FRESHNESS_SCALE * weights.w_decay * wf * decay,
+        recency: FRESHNESS_SCALE * weights.w_recency * wf * recency,
+        importance: gate * weights.alpha_imp * wi * importance.min(1.0),
         graph_proximity: 0.0,
     }
 }
@@ -903,14 +989,36 @@ pub fn adaptive_graph_contributions(
     graph_proximity: f64,
     weights: &crate::types::LearnedWeights,
 ) -> ScoreContributions {
+    adaptive_graph_contributions_with(
+        similarity,
+        decay,
+        recency,
+        importance,
+        graph_proximity,
+        weights,
+        &crate::base::tuning::tuning(),
+    )
+}
+
+/// Same as [`adaptive_graph_contributions`], with the tuning supplied by the caller.
+pub(crate) fn adaptive_graph_contributions_with(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    graph_proximity: f64,
+    weights: &crate::types::LearnedWeights,
+    t: &crate::base::tuning::Tuning,
+) -> ScoreContributions {
     // Reports the graph term as the BUDGET SHARE it actually is. Until
     // 2026-08-13 this returned GRAPH_SCALE * proximity while scoring had
     // already moved to the shared policy budget, so the explanation
     // described a formula the engine no longer used. An explanation that
     // does not match the computation is worse than none: it is a confident
     // wrong answer to "why did this rank here?".
-    let mut c = adaptive_contributions(similarity, decay, recency, importance, weights);
-    c.graph_proximity = POLICY_BUDGET_LN * PW_GRAPH * graph_proximity.clamp(0.0, 1.0);
+    let mut c = adaptive_contributions_with(similarity, decay, recency, importance, weights, t);
+    let (_, _, wg, _, _) = t.normalized_weights();
+    c.graph_proximity = t.policy_budget_ln() * wg * graph_proximity.clamp(0.0, 1.0);
     c
 }
 
@@ -1829,5 +1937,134 @@ mod budget_composition_tests {
             "full-pipeline priors inverted a 2x similarity gap: bare {bare}, \
              privileged {privileged}"
         );
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tuning_tests {
+    use super::*;
+    use crate::base::tuning::Tuning;
+    use crate::types::LearnedWeights;
+
+    fn weights() -> LearnedWeights {
+        // Neutral learner: the shipped defaults, so the test isolates the
+        // tuning question rather than the learning question.
+        LearnedWeights::default()
+    }
+
+    /// The score must follow the tuning it is handed.
+    ///
+    /// Before the fix the adaptive path read `PW_IMPORTANCE` & Co. (compile-time
+    /// constants) while `policy_mult`/`agreement_mult` read the runtime tuning —
+    /// so `YANTRIKDB_PW_IMPORTANCE=0` changed the late multipliers and left the
+    /// base score untouched. Measured 2026-12-13 on a 124k store: the gold
+    /// record's score was bit-identical with every `PW_*` set to 0.
+    #[test]
+    fn adaptive_score_follows_the_tuning_it_is_given() {
+        let w = weights();
+        let default = Tuning::default();
+        let zeroed = Tuning {
+            pw_freshness: 0.0,
+            pw_importance: 0.0,
+            pw_graph: 0.0,
+            pw_agreement: 0.0,
+            pw_usage: 0.0,
+            ..Tuning::default()
+        };
+        // A record with a large importance and a middling similarity: the
+        // priors are exactly what the tuning is supposed to move.
+        let base =
+            adaptive_composite_score_with(0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &default);
+        let flat =
+            adaptive_composite_score_with(0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &zeroed);
+        assert!(
+            (base - flat).abs() > 1e-9,
+            "score ignored its tuning: default {base} vs zeroed {flat}"
+        );
+        // Flat priors mean the score is pure relevance: w_sim * similarity.
+        assert!((flat - w.w_sim * 0.4793).abs() < 1e-9, "flat score {flat}");
+    }
+
+    /// Defaults must reproduce the pre-refactor numbers exactly.
+    #[test]
+    fn adaptive_score_is_unchanged_at_defaults() {
+        let w = weights();
+        let t = Tuning::default();
+        // Reference: the shipped constants, evaluated by hand.
+        let score = adaptive_composite_score_with(0.5, 0.5, 0.5, 0.5, 0.0, 0.0, &w, &t);
+        let freshness_z = ((w.w_decay * 0.5 + w.w_recency * 0.5)
+            / (w.w_decay + w.w_recency).max(1e-9))
+        .clamp(0.0, 1.0);
+        let gate = sigmoid(GATE_K * (0.5 - w.gate_tau));
+        let importance_z = gate * 0.5;
+        let imp_w = (w.alpha_imp / ALPHA_IMP * PW_IMPORTANCE).clamp(0.0, 1.0);
+        let late_w = PW_GRAPH + PW_AGREEMENT + PW_USAGE;
+        let total_w = PW_FRESHNESS + imp_w + late_w;
+        let scale = if total_w > 1.0 { 1.0 / total_w } else { 1.0 };
+        let z = (PW_FRESHNESS * freshness_z + imp_w * importance_z) * scale;
+        let expect = w.w_sim * 0.5 * (POLICY_BUDGET_LN * z).exp() * query_valence_boost(0.0, 0.0);
+        assert!(
+            (score - expect).abs() < 1e-12,
+            "defaults drifted: {score} vs {expect}"
+        );
+    }
+
+    /// The reported contributions must come from the same tuning as the score.
+    #[test]
+    fn adaptive_contributions_follow_the_same_tuning() {
+        let w = weights();
+        let zeroed = Tuning {
+            pw_freshness: 0.0,
+            pw_importance: 0.0,
+            ..Tuning::default()
+        };
+        let default =
+            adaptive_contributions_with(0.4793, 4.1e-05, 1.0e-06, 0.60, &w, &Tuning::default());
+        let flat = adaptive_contributions_with(0.4793, 4.1e-05, 1.0e-06, 0.60, &w, &zeroed);
+        assert!(
+            (default.importance - flat.importance).abs() > 1e-9,
+            "contributions ignored the tuning: {} vs {}",
+            default.importance,
+            flat.importance
+        );
+    }
+
+    #[test]
+    fn standard_contributions_follow_the_same_tuning() {
+        let t = Tuning {
+            pw_freshness: 0.11,
+            pw_importance: 0.20,
+            ..Tuning::default()
+        };
+        let c = standard_contributions_with(0.5, 0.3, 0.4, 0.7, &t);
+        let (wf, wi, _, _, _) = t.normalized_weights();
+        let budget = t.policy_budget_ln();
+        assert!((c.decay - budget * wf * freshness_z(0.3, 0.0)).abs() < 1e-12);
+        assert!((c.recency - budget * wf * freshness_z(0.0, 0.4)).abs() < 1e-12);
+        assert!((c.importance - budget * wi * importance_gate(0.5) * 0.7).abs() < 1e-12);
+        let default = standard_contributions_with(0.5, 0.3, 0.4, 0.7, &Tuning::default());
+        assert!(
+            (default.importance - c.importance).abs() > 1e-9,
+            "standard contributions ignored the tuning: {} vs {}",
+            default.importance,
+            c.importance
+        );
+    }
+
+    #[test]
+    fn adaptive_graph_contributions_follow_the_same_tuning() {
+        let w = weights();
+        let t = Tuning {
+            pw_graph: 0.05,
+            policy_budget: 2.0,
+            ..Tuning::default()
+        };
+        let c = adaptive_graph_contributions_with(0.5, 0.3, 0.4, 0.7, 0.8, &w, &t);
+        let (_, _, wg, _, _) = t.normalized_weights();
+        assert!((c.graph_proximity - t.policy_budget_ln() * wg * 0.8).abs() < 1e-12);
+        // The non-graph terms must come from the same tuning as the score.
+        let base = adaptive_contributions_with(0.5, 0.3, 0.4, 0.7, &w, &t);
+        assert!((c.decay - base.decay).abs() < 1e-12);
+        assert!((c.importance - base.importance).abs() < 1e-12);
     }
 }

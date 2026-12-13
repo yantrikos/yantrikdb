@@ -36,14 +36,21 @@
 //! `policy_budget_ln`) the budget shares consumed by `agreement_mult` and
 //! `graph_mult`.
 //!
-//! NOT WIRED to the main composite: `gate_tau` here loses to the LEARNED
-//! per-DB `gate_tau` (feedback.rs) inside `adaptive_composite_score`, and
-//! `GATE_K` / the `PW_*` freshness-vs-importance split are compiled consts
-//! there. Sweeping `YANTRIKDB_GATE_TAU` on a store with learned weights
-//! present therefore moves NOTHING — a fingerprint that stamps it is
-//! stamping configuration the run did not use. `NamespaceProfile` has no
-//! production caller at all. Wire before sweeping; this note is the
-//! guard against believing such a sweep.
+//! PARTLY WIRED, and the split matters when you sweep.
+//!
+//! Since the adaptive-weight fix, `adaptive_composite_score` reads the
+//! `PW_*` shares (`pw_freshness`, `pw_importance`, `pw_graph`,
+//! `pw_agreement`, `pw_usage`) and the budget (`policy_budget_ln()`) from
+//! here, so `YANTRIKDB_PW_*` and `YANTRIKDB_POLICY_BUDGET` move the whole
+//! composite — base score and late multipliers alike.
+//!
+//! Still NOT wired: `gate_tau` here loses to the LEARNED per-DB `gate_tau`
+//! (feedback.rs), and `GATE_K` is a compiled const. Sweeping
+//! `YANTRIKDB_GATE_TAU` on a store with learned weights present therefore
+//! moves NOTHING — a fingerprint that stamps it is stamping configuration
+//! the run did not use. `NamespaceProfile` has no production caller at
+//! all. Wire before sweeping; this note is the guard against believing
+//! such a sweep.
 //!
 //! Read once per process on first use. That is deliberate: retrieval must be
 //! deterministic within a run, so a mid-run change cannot silently split a
