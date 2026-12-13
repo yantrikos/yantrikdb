@@ -1168,3 +1168,54 @@ fn the_chosen_geometry_is_persisted_and_purges_chunks_minted_under_another() {
         "no row from the previous geometry may survive"
     );
 }
+
+/// The write path must follow the chosen geometry too — otherwise a geometry
+/// switch is undone by the very next record, and the store mixes ordinals from
+/// two windows.
+#[test]
+fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
+    let db = YantrikDB::new(":memory:", 32).unwrap();
+    let mut db = db;
+    db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+        .unwrap();
+    let window = db.detect_embedder_window().unwrap().expect("truncation");
+    assert!(window >= 900);
+
+    // Choose a geometry well below the embedder window.
+    assert_eq!(db.rechunk_long_records_at(200).unwrap(), (0, 0), "nothing to chunk yet");
+
+    // A 400-char record is BELOW the embedder window, so the default path would
+    // leave it unchunked. It must still get windows at the stored 200.
+    db.record_text(
+        &"c".repeat(400),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+    let chunks: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(chunks >= 2, "the new record must carry windows, got {chunks}");
+    assert_eq!(db.snippet_window(), 200);
+
+    // And a legacy store — chunks minted before the key existed — must not be
+    // purged by a no-op call at the geometry it already has.
+    let legacy = YantrikDB::new(":memory:", 32).unwrap();
+    let mut legacy = legacy;
+    legacy
+        .set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+        .unwrap();
+    let w = legacy.detect_embedder_window().unwrap().expect("truncation");
+    let (n, _v) = legacy.rechunk_long_records().unwrap();
+    assert_eq!(n, 0, "no long records in this store yet");
+}

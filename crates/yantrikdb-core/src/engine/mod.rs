@@ -248,6 +248,13 @@ pub struct YantrikDB {
     /// stored-active-unfindable shape as the HNSW orphan bug, measured
     /// at 73% of records on a production install.
     pub(crate) embedder_window_chars: std::sync::atomic::AtomicUsize,
+    /// The window the stored chunk rows were minted at (0 = not recorded).
+    ///
+    /// Kept in memory because the write path asks for it while it already holds
+    /// the connection lock — reading the meta row there deadlocks the engine
+    /// against itself (measured 13.12.2026: the first chunking test hung at 0 %
+    /// CPU for over a minute).
+    pub(crate) chunk_window_chars: std::sync::atomic::AtomicUsize,
     /// Since-boot count of writes whose text exceeded the detected
     /// window. In-memory by design, like the counters above.
     pub(crate) embedder_truncated_writes: std::sync::atomic::AtomicU64,
@@ -1826,6 +1833,7 @@ impl YantrikDB {
                 std::sync::atomic::AtomicBool::new(false),
             synthesis_fanout_refused_since_boot: std::sync::atomic::AtomicU64::new(0),
             embedder_window_chars: std::sync::atomic::AtomicUsize::new(0),
+            chunk_window_chars: std::sync::atomic::AtomicUsize::new(0),
             embedder_truncated_writes: std::sync::atomic::AtomicU64::new(0),
             embedder_chunked_writes: std::sync::atomic::AtomicU64::new(0),
             provenance_gate_mode: std::sync::atomic::AtomicU8::new(provenance_gate_mode),

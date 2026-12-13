@@ -193,13 +193,19 @@ impl YantrikDB {
             return;
         };
         drop(state);
-        let (stored_digest, stored_window) = {
+        let (stored_digest, stored_window, chunk_geometry) = {
             let conn = self.conn.lock();
             (
                 Self::get_meta(&conn, META_WINDOW_DIGEST).ok().flatten(),
                 Self::get_meta(&conn, META_WINDOW_CHARS).ok().flatten(),
+                Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten(),
             )
         };
+        // The chunk geometry is independent of the embedder window and is read
+        // by the write path, so it is restored here too (in memory, no lock).
+        if let Some(w) = chunk_geometry.and_then(|v| v.parse::<usize>().ok()).filter(|w| *w > 0) {
+            self.chunk_window_chars.store(w, Ordering::Relaxed);
+        }
         if stored_digest.as_deref() != Some(current.as_str()) {
             return;
         }
@@ -220,7 +226,10 @@ impl YantrikDB {
     /// when chunking does not apply (no window known, text fits, or
     /// geometry yields nothing).
     pub(crate) fn chunk_plan(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        plan_ranges(text, self.known_window()?)
+        // The geometry the stored rows were minted at, not the embedder's window:
+        // a record written after a geometry switch must land in the same windows
+        // the snippet path will later recompute.
+        plan_ranges(text, self.chunk_geometry_window()?)
     }
 
     /// The window used for snippet-span geometry (engine/snippet.rs):
@@ -430,35 +439,76 @@ impl YantrikDB {
             let conn = self.conn.lock();
             Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
         };
-        let changed = match stored.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-            Some(prev) if prev == window => false,
-            Some(_) => {
+        // A store chunked before this key existed has rows minted at the
+        // embedder's truncation window — that is the geometry `stored = None`
+        // stands for. Treating it as "no geometry yet" would stamp the new
+        // window onto legacy rows and locate their ordinals with the wrong one.
+        let previous = stored
+            .as_deref()
+            .and_then(|v| v.parse::<usize>().ok())
+            .or_else(|| self.known_window());
+        let changed = match previous {
+            Some(prev) if prev == window => {
                 let conn = self.conn.lock();
-                // A failed purge is a database error; `?` keeps the source.
-                conn.execute("DELETE FROM memory_chunks", [])?;
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![META_CHUNK_WINDOW, window.to_string()],
+                );
+                drop(conn);
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                false
+            }
+            Some(_) => {
+                // One transaction: either the rows are gone and the new geometry
+                // is stamped, or neither happened. A half-applied switch would
+                // leave rows whose ordinals get located with the wrong window.
+                //
+                // The guard is scoped: `rebuild_vec_index` takes the same
+                // connection lock, and holding it across the call deadlocks the
+                // engine against itself (measured 13.12.: the chunking test hung
+                // at 0 % CPU for over a minute).
+                {
+                    let conn = self.conn.lock();
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute("DELETE FROM memory_chunks", [])?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                    tx.commit()?;
+                }
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                // The live vector index still holds the deleted `{rid}#c{idx}`
+                // keys; a rebuild is the one operation that makes index and table
+                // agree again. Without it a search returns orphans until the next
+                // process restart.
+                self.rebuild_vec_index()?;
                 true
             }
-            None => false,
+            None => {
+                // No window known at all: no chunk rows can exist, so this only
+                // records the choice.
+                let conn = self.conn.lock();
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![META_CHUNK_WINDOW, window.to_string()],
+                );
+                drop(conn);
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                false
+            }
         };
-        let conn = self.conn.lock();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![META_CHUNK_WINDOW, window.to_string()],
-        );
         Ok(changed)
     }
 
     /// The window the stored chunks were minted at: the caller-chosen geometry
     /// when one is recorded, else the embedder's truncation window.
     pub(crate) fn chunk_geometry_window(&self) -> Option<usize> {
-        let stored = {
-            let conn = self.conn.lock();
-            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
-        };
-        stored
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|w| *w > 0)
-            .or_else(|| self.known_window())
+        // Never the connection lock: the write path calls this while holding it.
+        match self.chunk_window_chars.load(Ordering::Relaxed) {
+            0 => self.known_window(),
+            n => Some(n),
+        }
     }
 
     /// The probed window, when chunking applies at all.
