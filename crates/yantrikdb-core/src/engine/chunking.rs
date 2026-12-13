@@ -352,8 +352,15 @@ impl YantrikDB {
                 "rechunk_long_records_at: chunk_window must be >= 1".to_string(),
             ));
         }
+        // No window means no probe ran and no identity was declared: a caller
+        // asking for a geometry would get "success, nothing done", with no key and
+        // no rows. Refuse instead of reporting an outcome that did not happen.
         let Some(window) = self.known_window() else {
-            return Ok((0, 0));
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk at a chosen geometry needs the embedder's window first: \
+                 run detect_embedder_window() (or declare an embedder identity)"
+                    .to_string(),
+            ));
         };
         let effective = chunk_window.min(window);
         let state = self.search_state.load_full();
@@ -472,6 +479,29 @@ impl YantrikDB {
                 false
             }
             Some(_) => {
+                // Tombstone every chunk key BEFORE the rows go. `rebuild_vec_index`
+                // can fail (IndexRebuildDeferredDuringReembed); by then the delete
+                // and the new key are durable, so without tombstones the live index
+                // would serve orphan `{rid}#c{idx}` keys until the next restart.
+                // Ordering mirrors `purge_chunks`.
+                {
+                    let seq = self
+                        .vec_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    let keys: Vec<(String, i64)> = {
+                        let conn = self.conn.lock();
+                        let mut stmt = conn.prepare("SELECT rid, chunk_idx FROM memory_chunks")?;
+                        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        rows.collect::<std::result::Result<_, _>>()?
+                    };
+                    let index = self.search_state.load();
+                    for (rid, idx) in &keys {
+                        index
+                            .vec_index
+                            .tombstone(&crate::vector::chunk::chunk_key(rid, *idx as usize), seq);
+                    }
+                }
                 // One transaction: either the rows are gone and the new geometry
                 // is stamped, or neither happened. A half-applied switch would
                 // leave rows whose ordinals get located with the wrong window.
@@ -553,8 +583,15 @@ impl YantrikDB {
                 "rechunk_long_records_with_batch_at: chunk_window must be >= 1".to_string(),
             ));
         }
+        // No window means no probe ran and no identity was declared: a caller
+        // asking for a geometry would get "success, nothing done", with no key and
+        // no rows. Refuse instead of reporting an outcome that did not happen.
         let Some(window) = self.known_window() else {
-            return Ok((0, 0));
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk at a chosen geometry needs the embedder's window first: \
+                 run detect_embedder_window() (or declare an embedder identity)"
+                    .to_string(),
+            ));
         };
         let effective = chunk_window.min(window);
         let state = self.search_state.load_full();

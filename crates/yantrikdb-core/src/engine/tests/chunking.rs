@@ -1102,8 +1102,20 @@ fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
     let (records2, vectors2) = db.rechunk_long_records_at(200).unwrap();
     assert_eq!((records2, vectors2), (0, 0));
 
-    // A geometry wider than the embedder's window is clamped, never obeyed.
-    assert!(db.rechunk_long_records_at(50_000).is_ok());
+    // A geometry wider than the embedder's window is clamped, never obeyed. A
+    // clamp IS a geometry change: the rows minted at 200 are purged, and at the
+    // embedder window this 600-char record yields nothing (it fits) — so the
+    // record ends with no chunk vectors at all, which is the intended default
+    // geometry, not an accident.
+    let (re, rv) = db.rechunk_long_records_at(50_000).unwrap();
+    assert_eq!((re, rv), (0, 0), "nothing to mint at the embedder window");
+    assert_eq!(db.chunk_geometry_window(), Some(window), "clamped, not obeyed");
+    let left: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(left, 0, "the rows of the previous geometry are gone");
     // ... and zero is refused rather than silently doing nothing.
     assert!(db.rechunk_long_records_at(0).is_err());
 }
@@ -1208,24 +1220,28 @@ fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
     assert!(chunks >= 2, "the new record must carry windows, got {chunks}");
     assert_eq!(db.snippet_window(), 200);
 
-    // And a legacy store — chunks minted before the key existed — must not be
-    // purged by a no-op call at the geometry it already has.
-    let legacy = YantrikDB::new(":memory:", 32).unwrap();
-    let mut legacy = legacy;
-    legacy
-        .set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-        .unwrap();
-    let w = legacy.detect_embedder_window().unwrap().expect("truncation");
-    let (n, _v) = legacy.rechunk_long_records().unwrap();
-    assert_eq!(n, 0, "no long records in this store yet");
+    // A no-op call at the geometry the rows already carry must not purge them.
+    let (again, _) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!(again, 0, "idempotent at the stored geometry");
+    let kept: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(kept, chunks, "rows survive a no-op call at their own geometry");
 }
 
-/// A Python-side embedder has no fingerprint, and `adopt_persisted_window` used
-/// to return before restoring anything in that case. The chunk geometry is the
-/// caller's choice, not the embedder's, so it must come back regardless — the
-/// rows are still there and their ordinals are located with it.
+/// A **native** embedder without a fingerprint still restores the chunk geometry:
+/// `adopt_persisted_window` returns early on the digest check, so the geometry is
+/// restored before it.
+///
+/// Scope, stated because the first version of this test claimed more: this is the
+/// native path (`YantrikDB::set_embedder` -> `adopt_persisted_window`). A
+/// *Python-side* embedder reaches `adopt_persisted_window` only through a declared
+/// identity (`set_embedder_identity`), which is a different change — so this test
+/// does not cover that path and does not pretend to.
 #[test]
-fn the_chunk_geometry_is_restored_for_an_embedder_without_a_fingerprint() {
+fn the_chunk_geometry_is_restored_for_a_native_embedder_without_a_fingerprint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nofp.db");
     let p = path.to_str().unwrap().to_string();
