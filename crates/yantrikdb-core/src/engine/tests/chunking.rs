@@ -1054,3 +1054,49 @@ fn a_store_from_a_newer_geometry_is_left_alone() {
     assert_eq!(chunk_rows(&db, &capped), rows);
     assert_eq!(geometry_meta(&db).as_deref(), Some("3"));
 }
+
+/// The native path only chunks text longer than the embedder's truncation
+/// window. A caller-chosen geometry gives short records window vectors through
+/// the SAME chunk infrastructure — clamped to the detected window, so a chunk
+/// can never exceed what the embedder sees.
+#[test]
+fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+        .unwrap();
+    let window = db.detect_embedder_window().unwrap().expect("truncation");
+    assert!(window >= 900, "probed window {window}");
+
+    // 600 chars: below the probed window, so the default path sees nothing.
+    db.record_text(
+        &"a".repeat(600),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+    let (records, vectors) = db.rechunk_long_records().unwrap();
+    assert_eq!((records, vectors), (0, 0), "nothing is long enough by default");
+
+    // The same record with a 200-char geometry does get windows.
+    let (records, vectors) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!(records, 1, "one record should be chunked");
+    // window 200, overlap window/5 = 40, stride 160: [0,200), [160,360), [320,520).
+    assert_eq!(vectors, 3, "600 chars at a 200 geometry is three windows");
+
+    // Idempotent: a second call finds nothing left to do.
+    let (records2, vectors2) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!((records2, vectors2), (0, 0));
+
+    // A geometry wider than the embedder's window is clamped, never obeyed.
+    assert!(db.rechunk_long_records_at(50_000).is_ok());
+    // ... and zero is refused rather than silently doing nothing.
+    assert!(db.rechunk_long_records_at(0).is_err());
+}

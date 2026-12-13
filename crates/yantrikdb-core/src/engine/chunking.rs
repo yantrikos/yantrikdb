@@ -298,6 +298,50 @@ impl YantrikDB {
     /// Idempotent: records that already have chunk rows are skipped, so
     /// an interrupted run continues where it stopped. Returns
     /// `(records_chunked, chunk_vectors_written)`.
+    /// Backfill chunks at a caller-chosen geometry instead of the detected window.
+    ///
+    /// The native path only chunks text longer than the embedder's truncation
+    /// window (`plan_ranges` returns `None` below it), which on a corpus of short
+    /// records means almost nothing is chunked — 413 of 112,983 rows in a
+    /// measured store. A smaller geometry lets those records carry window
+    /// vectors too, using the *same* chunk infrastructure (chunk_key, the
+    /// reservation table) rather than a second index.
+    ///
+    /// `chunk_window` is clamped to the detected window: a chunk longer than
+    /// what the embedder can see would be truncated, and its tail would be
+    /// exactly as unreachable as before — the bug this geometry is meant to
+    /// address, reintroduced through the back door.
+    pub fn rechunk_long_records_at(&self, chunk_window: usize) -> Result<(usize, usize)> {
+        if chunk_window == 0 {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk_long_records_at: chunk_window must be >= 1".to_string(),
+            ));
+        }
+        let Some(window) = self.known_window() else {
+            return Ok((0, 0));
+        };
+        let effective = chunk_window.min(window);
+        let state = self.search_state.load_full();
+        let embedder = state
+            .embedder
+            .as_ref()
+            .ok_or(crate::error::YantrikDbError::NoEmbedder)?
+            .clone();
+        let generation = state.generation;
+        let dim = state.dim();
+        drop(state);
+        self.rechunk_with(effective, dim, generation, |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| {
+                    embedder
+                        .embed(text)
+                        .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))
+                })
+                .collect()
+        })
+    }
+
     pub fn rechunk_long_records(&self) -> Result<(usize, usize)> {
         let Some(window) = self.known_window() else {
             return Ok((0, 0));
@@ -361,6 +405,34 @@ impl YantrikDB {
             0 | NO_TRUNCATION => None,
             n => Some(n),
         }
+    }
+
+    /// [`Self::rechunk_long_records_with_batch`] at a caller-chosen geometry,
+    /// clamped to the detected window (see [`Self::rechunk_long_records_at`]).
+    /// The Python binding needs this form because a Python-side embedder embeds
+    /// the windows itself (#273).
+    pub fn rechunk_long_records_with_batch_at<F>(
+        &self,
+        chunk_window: usize,
+        embed: F,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
+    {
+        if chunk_window == 0 {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk_long_records_with_batch_at: chunk_window must be >= 1".to_string(),
+            ));
+        }
+        let Some(window) = self.known_window() else {
+            return Ok((0, 0));
+        };
+        let effective = chunk_window.min(window);
+        let state = self.search_state.load_full();
+        let generation = state.generation;
+        let dim = state.dim();
+        drop(state);
+        self.rechunk_with(effective, dim, generation, embed)
     }
 
     fn rechunk_with<F>(
