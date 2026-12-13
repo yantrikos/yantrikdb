@@ -79,4 +79,5 @@ mod stated_claims;
 mod storage_fts;
 mod synthesis_idempotency;
 mod trace_entities;
+mod wal_size_limit;
 mod write_stats;
