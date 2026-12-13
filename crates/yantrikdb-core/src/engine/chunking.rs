@@ -39,6 +39,16 @@ pub(crate) const META_WINDOW_DIGEST: &str = "embedder_window_digest";
 /// is geometry 1.
 pub(crate) const META_CHUNK_GEOMETRY: &str = "chunk_geometry_version";
 
+/// The window the stored chunk rows were minted at, when a caller chose it.
+///
+/// `snippet.rs` recomputes window ranges from the text and indexes them by the
+/// stored ordinal, so the ranges must be built with the SAME window the chunks
+/// were embedded with. The embedder's truncation window is the default, but a
+/// caller-chosen geometry is smaller — without this key a chunk minted at 200
+/// would be located with a 7,473-character window and its snippet would point at
+/// the wrong region, silently.
+pub(crate) const META_CHUNK_WINDOW: &str = "chunk_window_chars";
+
 /// The geometry `chunk::chunk_ranges` mints today.
 ///
 /// - 1: a record that needs more than `MAX_CHUNKS` windows keeps the
@@ -218,6 +228,12 @@ impl YantrikDB {
     /// default. Snippets only need "a screenful of the right region",
     /// so an unprobed install still gets useful spans.
     pub(crate) fn snippet_window(&self) -> usize {
+        // A stored chunk geometry wins: `snippet.rs` indexes into the ranges
+        // built with this window, so it must match what the chunks were minted
+        // with, not what the embedder could have taken.
+        if let Some(w) = self.chunk_geometry_window() {
+            return w;
+        }
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => super::snippet::DEFAULT_SNIPPET_WINDOW,
             n => n,
@@ -321,6 +337,10 @@ impl YantrikDB {
             return Ok((0, 0));
         };
         let effective = chunk_window.min(window);
+        // Record the geometry BEFORE minting anything: the snippet path locates
+        // an ordinal with this window, and rows from a previous geometry must go
+        // first or they would point at other text.
+        self.commit_chunk_window(effective)?;
         let state = self.search_state.load_full();
         let embedder = state
             .embedder
@@ -399,6 +419,48 @@ impl YantrikDB {
         self.rechunk_with(window, dim, generation, embed)
     }
 
+    /// Record the geometry chunks are minted at, purging rows minted under a
+    /// different one.
+    ///
+    /// Ordinals stay in range across a window change while pointing at other
+    /// text, so a mixed-geometry store cannot be detected per row — the whole
+    /// set goes. Returns `true` if the geometry changed and rows were dropped.
+    fn commit_chunk_window(&self, window: usize) -> Result<bool> {
+        let stored = {
+            let conn = self.conn.lock();
+            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
+        };
+        let changed = match stored.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+            Some(prev) if prev == window => false,
+            Some(_) => {
+                let conn = self.conn.lock();
+                // A failed purge is a database error; `?` keeps the source.
+                conn.execute("DELETE FROM memory_chunks", [])?;
+                true
+            }
+            None => false,
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![META_CHUNK_WINDOW, window.to_string()],
+        );
+        Ok(changed)
+    }
+
+    /// The window the stored chunks were minted at: the caller-chosen geometry
+    /// when one is recorded, else the embedder's truncation window.
+    pub(crate) fn chunk_geometry_window(&self) -> Option<usize> {
+        let stored = {
+            let conn = self.conn.lock();
+            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
+        };
+        stored
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|w| *w > 0)
+            .or_else(|| self.known_window())
+    }
+
     /// The probed window, when chunking applies at all.
     pub(crate) fn known_window(&self) -> Option<usize> {
         match self.embedder_window_chars.load(Ordering::Relaxed) {
@@ -428,6 +490,10 @@ impl YantrikDB {
             return Ok((0, 0));
         };
         let effective = chunk_window.min(window);
+        // Record the geometry BEFORE minting anything: the snippet path locates
+        // an ordinal with this window, and rows from a previous geometry must go
+        // first or they would point at other text.
+        self.commit_chunk_window(effective)?;
         let state = self.search_state.load_full();
         let generation = state.generation;
         let dim = state.dim();

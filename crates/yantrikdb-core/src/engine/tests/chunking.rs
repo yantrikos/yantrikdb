@@ -1062,8 +1062,11 @@ fn a_store_from_a_newer_geometry_is_left_alone() {
 #[test]
 fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
     let mut db = YantrikDB::new(":memory:", 32).unwrap();
-    db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
-        .unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
     let window = db.detect_embedder_window().unwrap().expect("truncation");
     assert!(window >= 900, "probed window {window}");
 
@@ -1083,7 +1086,11 @@ fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
     )
     .unwrap();
     let (records, vectors) = db.rechunk_long_records().unwrap();
-    assert_eq!((records, vectors), (0, 0), "nothing is long enough by default");
+    assert_eq!(
+        (records, vectors),
+        (0, 0),
+        "nothing is long enough by default"
+    );
 
     // The same record with a 200-char geometry does get windows.
     let (records, vectors) = db.rechunk_long_records_at(200).unwrap();
@@ -1099,4 +1106,65 @@ fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
     assert!(db.rechunk_long_records_at(50_000).is_ok());
     // ... and zero is refused rather than silently doing nothing.
     assert!(db.rechunk_long_records_at(0).is_err());
+}
+
+/// The geometry must be *persisted*, not just used once: `snippet.rs` locates a
+/// chunk ordinal by rebuilding the ranges from the text, so it needs the same
+/// window the chunks were minted with. And a store that switches geometry must
+/// drop the old rows — their ordinals stay in range while pointing at other text.
+#[test]
+fn the_chosen_geometry_is_persisted_and_purges_chunks_minted_under_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.db");
+    let p = path.to_str().unwrap().to_string();
+
+    let mut db = YantrikDB::new(&p, 32).unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
+    db.detect_embedder_window().unwrap().expect("truncation");
+    db.record_text(
+        &"b".repeat(600),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+
+    // Mint at 200, then ask what the snippet path would use.
+    let (n, v) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!((n, v), (1, 3));
+    assert_eq!(
+        db.snippet_window(),
+        200,
+        "snippet must use the minted geometry"
+    );
+    assert_eq!(db.chunk_geometry_window(), Some(200));
+
+    // Switch geometry: the old rows go, the new ones are minted.
+    let (n2, v2) = db.rechunk_long_records_at(300).unwrap();
+    assert_eq!(n2, 1, "the record must be re-minted at the new geometry");
+    assert!(
+        v2 >= 2,
+        "600 chars at 300 is at least two windows, got {v2}"
+    );
+    assert_eq!(db.snippet_window(), 300);
+    let chunks: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        chunks as usize, v2,
+        "no row from the previous geometry may survive"
+    );
 }
