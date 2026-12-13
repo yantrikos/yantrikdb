@@ -148,10 +148,15 @@ impl YantrikDB {
     /// fact, never a reason to fail the probe that found it.
     pub(crate) fn persist_embedder_window(&self, window: usize) {
         let state = self.search_state.load();
-        let Some(digest) = state.runtime_embedder_digest.clone() else {
-            // An embedder without identity cannot key a persisted
-            // window — the next attach could be a different model.
-            return;
+        let digest = match state.runtime_embedder_digest.clone() {
+            Some(d) => d,
+            // No engine fingerprint: fall back to the caller-declared identity
+            // (#317/#406). Without either, a persisted window could belong to
+            // a different model, so nothing is written.
+            None => match self.runtime_embedder_identity.lock().clone() {
+                Some(id) => id,
+                None => return,
+            },
         };
         let value = if window == NO_TRUNCATION {
             "none".to_string()
@@ -179,8 +184,12 @@ impl YantrikDB {
         // Reset first: from here the window is unknown until proven.
         self.embedder_window_chars.store(0, Ordering::Relaxed);
         let state = self.search_state.load();
-        let Some(current) = state.runtime_embedder_digest.clone() else {
-            return;
+        let current = match state.runtime_embedder_digest.clone() {
+            Some(d) => d,
+            None => match self.runtime_embedder_identity.lock().clone() {
+                Some(id) => id,
+                None => return,
+            },
         };
         drop(state);
         let (stored_digest, stored_window) = {
