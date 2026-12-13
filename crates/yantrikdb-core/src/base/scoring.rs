@@ -812,7 +812,13 @@ pub fn adaptive_composite_score(
     weights: &crate::types::LearnedWeights,
 ) -> f64 {
     adaptive_composite_score_with(
-        similarity, decay, recency, importance, valence, query_sentiment, weights,
+        similarity,
+        decay,
+        recency,
+        importance,
+        valence,
+        query_sentiment,
+        weights,
         crate::base::tuning::tuning(),
     )
 }
@@ -830,7 +836,7 @@ pub fn adaptive_composite_score_with(
     valence: f64,
     query_sentiment: f64,
     weights: &crate::types::LearnedWeights,
-    _t: &crate::base::tuning::Tuning,
+    t: &crate::base::tuning::Tuning,
 ) -> f64 {
     // Learned weights shape the priors WITHIN the shared budget; they can
     // no longer widen it. alpha_imp was previously allowed up to 1.5, which
@@ -865,14 +871,14 @@ pub fn adaptive_composite_score_with(
     // The shared-budget renormalisation is untouched: same `imp_w` clamp, same
     // `late_w`, same `scale`, same `exp(budget_ln * z)` shape. Only the numbers'
     // source moves, and at the shipped defaults nothing changes.
-    let imp_w = (weights.alpha_imp / ALPHA_IMP * _t.pw_importance).clamp(0.0, 1.0);
-    let late_w = _t.pw_graph + _t.pw_agreement + _t.pw_usage;
-    let total_w = _t.pw_freshness + imp_w + late_w;
+    let imp_w = (weights.alpha_imp / ALPHA_IMP * t.pw_importance).clamp(0.0, 1.0);
+    let late_w = t.pw_graph + t.pw_agreement + t.pw_usage;
+    let total_w = t.pw_freshness + imp_w + late_w;
     let scale = if total_w > 1.0 { 1.0 / total_w } else { 1.0 };
-    let z = (_t.pw_freshness * freshness_z + imp_w * importance_z) * scale;
+    let z = (t.pw_freshness * freshness_z + imp_w * importance_z) * scale;
     weights.w_sim
         * similarity
-        * (_t.policy_budget_ln() * z).exp()
+        * (t.policy_budget_ln() * z).exp()
         * query_valence_boost(valence, query_sentiment)
 }
 
@@ -885,7 +891,11 @@ pub fn adaptive_contributions(
     weights: &crate::types::LearnedWeights,
 ) -> ScoreContributions {
     adaptive_contributions_with(
-        similarity, decay, recency, importance, weights,
+        similarity,
+        decay,
+        recency,
+        importance,
+        weights,
         crate::base::tuning::tuning(),
     )
 }
@@ -897,14 +907,14 @@ pub fn adaptive_contributions_with(
     recency: f64,
     importance: f64,
     weights: &crate::types::LearnedWeights,
-    _t: &crate::base::tuning::Tuning,
+    t: &crate::base::tuning::Tuning,
 ) -> ScoreContributions {
     let gate = sigmoid(GATE_K * (similarity - weights.gate_tau));
     // The report must describe the score it accompanies, so it follows the same
     // tuning. Written as a ratio against the shipped defaults so that an
     // untouched configuration reports exactly the numbers it reported before.
-    let wf = _t.pw_freshness / PW_FRESHNESS;
-    let wi = _t.pw_importance / PW_IMPORTANCE;
+    let wf = t.pw_freshness / PW_FRESHNESS;
+    let wi = t.pw_importance / PW_IMPORTANCE;
     ScoreContributions {
         similarity: weights.w_sim * similarity,
         decay: FRESHNESS_SCALE * weights.w_decay * wf * decay,
@@ -1883,7 +1893,6 @@ mod budget_composition_tests {
     }
 }
 
-
 #[cfg(test)]
 mod adaptive_tuning_tests {
     use super::*;
@@ -1917,12 +1926,10 @@ mod adaptive_tuning_tests {
         };
         // A record with a large importance and a middling similarity: the
         // priors are exactly what the tuning is supposed to move.
-        let base = adaptive_composite_score_with(
-            0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &default,
-        );
-        let flat = adaptive_composite_score_with(
-            0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &zeroed,
-        );
+        let base =
+            adaptive_composite_score_with(0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &default);
+        let flat =
+            adaptive_composite_score_with(0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0, &w, &zeroed);
         assert!(
             (base - flat).abs() > 1e-9,
             "score ignored its tuning: default {base} vs zeroed {flat}"
@@ -1949,7 +1956,10 @@ mod adaptive_tuning_tests {
         let scale = if total_w > 1.0 { 1.0 / total_w } else { 1.0 };
         let z = (PW_FRESHNESS * freshness_z + imp_w * importance_z) * scale;
         let expect = w.w_sim * 0.5 * (POLICY_BUDGET_LN * z).exp() * query_valence_boost(0.0, 0.0);
-        assert!((score - expect).abs() < 1e-12, "defaults drifted: {score} vs {expect}");
+        assert!(
+            (score - expect).abs() < 1e-12,
+            "defaults drifted: {score} vs {expect}"
+        );
     }
 
     /// The reported contributions must come from the same tuning as the score.
@@ -1961,12 +1971,14 @@ mod adaptive_tuning_tests {
             pw_importance: 0.0,
             ..Tuning::default()
         };
-        let default = adaptive_contributions_with(0.4793, 4.1e-05, 1.0e-06, 0.60, &w, &Tuning::default());
+        let default =
+            adaptive_contributions_with(0.4793, 4.1e-05, 1.0e-06, 0.60, &w, &Tuning::default());
         let flat = adaptive_contributions_with(0.4793, 4.1e-05, 1.0e-06, 0.60, &w, &zeroed);
         assert!(
             (default.importance - flat.importance).abs() > 1e-9,
             "contributions ignored the tuning: {} vs {}",
-            default.importance, flat.importance
+            default.importance,
+            flat.importance
         );
     }
 }
