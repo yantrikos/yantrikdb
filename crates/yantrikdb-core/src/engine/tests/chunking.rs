@@ -1283,3 +1283,57 @@ fn the_chunk_geometry_is_restored_for_a_native_embedder_without_a_fingerprint() 
         assert_eq!(db.snippet_window(), 200);
     }
 }
+
+/// The harm chain an independent review named: a process that never attaches an
+/// embedder never runs `adopt_persisted_window`, so the in-memory geometry stays 0.
+/// The rows, however, were minted at a chosen geometry by an earlier process —
+/// and `snippet.rs` locates their ordinals by recomputing window ranges. With the
+/// atom at 0 it used DEFAULT_SNIPPET_WINDOW (700) and pointed the snippet at other
+/// text, silently.
+///
+/// The read path holds no connection lock at either call site, so `snippet_window`
+/// may fall back to the stored key. This test pins that fallback — and pins that the
+/// *write* path does not take it (it must not silently chunk without an embedder
+/// window).
+#[test]
+fn snippets_locate_ordinals_with_the_stored_geometry_without_any_embedder_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("noreopen.db");
+    let p = path.to_str().unwrap().to_string();
+
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder { window: 1000, dim: 32 }))
+            .unwrap();
+        db.detect_embedder_window().unwrap().expect("truncation");
+        db.record_text(
+            &"e".repeat(600),
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.rechunk_long_records_at(200).unwrap().0, 1);
+    }
+
+    {
+        // Reopen and attach NOTHING: adopt never runs.
+        let db = YantrikDB::new(&p, 32).unwrap();
+        assert_eq!(
+            db.snippet_window(),
+            200,
+            "snippets must use the geometry the rows were minted at, not the default"
+        );
+        // The write path stays honest: without an embedder window there is nothing
+        // to chunk against, so it must not invent one.
+        assert_eq!(db.chunk_geometry_window(), None, "no embedder window, no write geometry");
+        assert!(db.rechunk_long_records_at(200).is_err(), "and it says so");
+    }
+}

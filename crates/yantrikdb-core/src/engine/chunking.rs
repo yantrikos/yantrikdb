@@ -253,6 +253,15 @@ impl YantrikDB {
         if let Some(w) = self.chunk_geometry_window() {
             return w;
         }
+        // Atom still 0: this process never attached an embedder, so
+        // `adopt_persisted_window` never ran -- but the rows may exist from a
+        // previous process that DID chunk at a chosen geometry. The read path
+        // holds no connection lock here (verified at both call sites), so the
+        // stored key is safe to read; without this fallback the ordinals would
+        // be located with DEFAULT_SNIPPET_WINDOW and point at other text.
+        if let Some(w) = self.chunk_geometry_window_from_meta() {
+            return w;
+        }
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => super::snippet::DEFAULT_SNIPPET_WINDOW,
             n => n,
@@ -546,6 +555,16 @@ impl YantrikDB {
             }
         };
         Ok(changed)
+    }
+
+    /// The recorded geometry, read from `meta`. Takes the connection lock, so it
+    /// is for read-path callers only (never the write path, which already holds it).
+    fn chunk_geometry_window_from_meta(&self) -> Option<usize> {
+        let stored = {
+            let conn = self.conn.lock();
+            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
+        };
+        stored.and_then(|v| v.parse::<usize>().ok()).filter(|w| *w > 0)
     }
 
     /// The window the stored chunks were minted at: the caller-chosen geometry
