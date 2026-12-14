@@ -102,6 +102,55 @@ pub enum CategoryMode {
     Multi,
 }
 
+impl CategoryMode {
+    /// The lowercase name, as in the registry JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CategoryMode::Exclusive => "exclusive",
+            CategoryMode::Relational => "relational",
+            CategoryMode::Multi => "multi",
+        }
+    }
+}
+
+/// Where a category's effective mode comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSource {
+    /// The relation registry names the category; its mode wins.
+    Registry,
+    /// The registry does not name it; the stored `conflict_mode` decides.
+    Stored,
+}
+
+impl ModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModeSource::Registry => "registry",
+            ModeSource::Stored => "stored",
+        }
+    }
+}
+
+/// The mode `think()` applies to a substitution category, and its source.
+///
+/// The single rule for both the conflict scan and `substitution_categories()`,
+/// so a listing can never disagree with what runs (#312: the stored column
+/// said `exclusive` while the registry applied `relational`). When the
+/// registry names the category, its mode wins. Otherwise only a stored
+/// `exclusive` conflicts; any other stored value never does, which is
+/// reported as `Multi`.
+pub fn effective_category_mode(
+    registry: &RelationRegistry,
+    category: &str,
+    stored: &str,
+) -> (CategoryMode, ModeSource) {
+    match registry.category_mode(category) {
+        Some(m) => (m, ModeSource::Registry),
+        None if stored == "exclusive" => (CategoryMode::Exclusive, ModeSource::Stored),
+        None => (CategoryMode::Multi, ModeSource::Stored),
+    }
+}
+
 /// One relation definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationDef {
