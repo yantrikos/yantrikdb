@@ -11,6 +11,7 @@ use self::helpers::*;
 mod alias_migration;
 mod backpressure_lifecycle;
 mod basics;
+mod batch_capacity;
 #[cfg(feature = "bundled-embedder")]
 mod bound_extraction;
 mod broken_links;

@@ -444,6 +444,11 @@ pub(crate) fn map_err(e: yantrikdb_core::YantrikDbError) -> PyErr {
     // rid on a conflict).
     match e {
         E::Backpressure { .. } => py_errors::Backpressure::new_err(e.to_string()),
+        // #415: permanent, unlike Backpressure — a distinct type so a retry
+        // loop keyed on Backpressure stops instead of spinning.
+        E::WriteExceedsDeltaCapacity { .. } => {
+            py_errors::WriteExceedsDeltaCapacity::new_err(e.to_string())
+        }
         E::CorrectionDeferredDuringReembed { .. } => {
             py_errors::CorrectionDeferredDuringReembed::new_err(e.to_string())
         }

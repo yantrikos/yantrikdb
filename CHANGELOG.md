@@ -8,6 +8,32 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **A write that can never fit is refused instead of retried forever
+  (#415).** A `record_batch` reserves one delta slot per new item, all at
+  once, before it commits. Reserved entries cannot be compacted, so the most
+  one write can ever get is an empty delta: `delta_max` slots
+  (`YANTRIKDB_DELTA_MAX`, default 256). A batch of 257 or more new records
+  got `Backpressure` ("ingest queue full ... retry after 50ms") on every
+  attempt, and a caller that obeyed the hint looped forever. Such a write now
+  fails at once, writing and reserving nothing, with the new non-retryable
+  `WriteExceedsDeltaCapacity { op, needed, max }`; split the batch into
+  writes of at most `max` items. Python raises
+  `yantrikdb.WriteExceedsDeltaCapacity` (a `RuntimeError`, deliberately not a
+  `Backpressure`).
+  - Only fresh slots count: idempotent hits and in-batch aliases reserve
+    nothing. Exactly `delta_max` new items still fits an empty delta.
+  - A batch that fits an empty delta but not the current one is still
+    `Backpressure`, and the retry succeeds once the compactor drains it.
+  - The same check covers the other writes that reserve several slots at
+    once: `record` and `correct` of a chunked text (one slot per window plus
+    one), and a replicated correction. These can only exceed a delta set
+    below 17 slots. A delta of 0 now refuses every vector write the same way
+    instead of answering `Backpressure` forever.
+  - The bench seeders (`bench_utils`, `engine_bench`) wrote 500- and
+    1,000-record batches and hung; they now write in parts of `delta_max`.
+
 ### Changed
 
 - **The importance fallback lane is bounded (route A of the 2026-12 perf

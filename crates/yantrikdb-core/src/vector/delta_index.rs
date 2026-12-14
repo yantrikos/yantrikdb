@@ -289,6 +289,29 @@ impl DeltaIndex {
         self.delta_max
     }
 
+    /// Refuse an atomic write that needs more fresh slots than the delta
+    /// can ever hold (#415).
+    ///
+    /// A write reserves all its slots before it commits, and reserved
+    /// (unpublished) entries are skipped by compaction, so the most one
+    /// write can ever get is an empty delta: `delta_max` slots. A write
+    /// needing more would get `Backpressure` on every attempt, and a caller
+    /// obeying the retry hint would loop forever. Call this BEFORE the
+    /// first reservation, with the write's total slot count; it returns the
+    /// non-retryable [`YantrikDbError::WriteExceedsDeltaCapacity`]. Whether
+    /// the write fits the delta as it is NOW stays `append`'s question, and
+    /// its answer (`Backpressure`) stays retryable: the compactor drains it.
+    pub fn ensure_fits(&self, op: &'static str, needed: usize) -> Result<()> {
+        if needed > self.delta_max {
+            return Err(YantrikDbError::WriteExceedsDeltaCapacity {
+                op,
+                needed,
+                max: self.delta_max,
+            });
+        }
+        Ok(())
+    }
+
     /// Append an entry to the delta tier.
     ///
     /// Backpressure: if the delta is at or above `delta_max`, returns
@@ -362,6 +385,11 @@ impl DeltaIndex {
         if delta.iter().any(|e| e.rid == rid && e.seq == seq) {
             return Ok(false);
         }
+
+        // Even one slot never fits a zero-capacity delta
+        // (`YANTRIKDB_DELTA_MAX=0`): say so instead of asking for a retry.
+        // Multi-slot writes check their whole size up front (`ensure_fits`).
+        self.ensure_fits("vector append", 1)?;
 
         // Occupancy excludes entries inside a compaction build window:
         // they are still HERE (for read visibility) but logically leaving
@@ -1349,6 +1377,53 @@ mod tests {
             }
             other => panic!("expected Backpressure, got {other:?}"),
         }
+        // A full delta is temporary: the write fits once it drains.
+        idx.compact().unwrap();
+        idx.append("rid_overflow".to_string(), vec_seed(99.0, 64), 999)
+            .unwrap();
+    }
+
+    /// #415: a write larger than the delta can ever hold is refused as
+    /// non-retryable; `delta_max` itself is the largest write that fits.
+    #[test]
+    fn ensure_fits_refuses_only_what_can_never_fit() {
+        let idx = DeltaIndex::with_capacity(64, 5);
+        idx.ensure_fits("w", 5).unwrap();
+        match idx.ensure_fits("w", 6).unwrap_err() {
+            YantrikDbError::WriteExceedsDeltaCapacity { op, needed, max } => {
+                assert_eq!((op, needed, max), ("w", 6, 5));
+            }
+            other => panic!("expected WriteExceedsDeltaCapacity, got {other:?}"),
+        }
+        // It is a property of the write, not of the current occupancy: a
+        // full delta still admits a fitting write here (append decides).
+        for i in 0..5 {
+            idx.append(format!("rid_{i}"), vec_seed(i as f32, 64), i as u64)
+                .unwrap();
+        }
+        idx.ensure_fits("w", 5).unwrap();
+    }
+
+    /// #415: a zero-capacity delta (`YANTRIKDB_DELTA_MAX=0`) can never take
+    /// a vector; that used to be `Backpressure` on every write, forever.
+    #[test]
+    fn zero_capacity_delta_refuses_instead_of_backpressuring() {
+        let idx = DeltaIndex::with_capacity(64, 0);
+        let err = idx
+            .append("rid".to_string(), vec_seed(1.0, 64), 1)
+            .expect_err("nothing fits a zero-capacity delta");
+        assert!(
+            matches!(
+                err,
+                YantrikDbError::WriteExceedsDeltaCapacity {
+                    needed: 1,
+                    max: 0,
+                    ..
+                }
+            ),
+            "expected WriteExceedsDeltaCapacity, got {err:?}"
+        );
+        assert_eq!(idx.delta_len(), 0);
     }
 
     #[test]

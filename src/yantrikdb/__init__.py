@@ -19,6 +19,7 @@ from yantrikdb._yantrikdb_rust import (
     IntegrityCheckFailed,
     SourceTurnMaintenanceRequiredError,
     TenantManager,
+    WriteExceedsDeltaCapacity,
     YantrikDB,
 )
 from yantrikdb.consolidate import (
@@ -112,4 +113,5 @@ __all__ = [
     "ForeignSqliteInstance",
     "IntegrityCheckFailed",
     "SourceTurnMaintenanceRequiredError",
+    "WriteExceedsDeltaCapacity",
 ]

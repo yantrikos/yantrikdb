@@ -35,14 +35,21 @@ pub fn query_embedding(dim: usize) -> Vec<f32> {
 /// Backpressure-aware wrapper around `record_batch`. Retries the
 /// whole batch after `retry_after_ms` if the engine returns
 /// `Backpressure`. Other errors panic.
+///
+/// Writes in parts of at most `delta_max` records: one batch reserves all
+/// its vector slots at once, so a larger one can never fit and is refused
+/// with `WriteExceedsDeltaCapacity` (#415; it used to be `Backpressure`
+/// forever, which hung this loop at `seed_db_scaled`'s 500-record batches).
 fn record_batch_or_wait(db: &YantrikDB, inputs: &[RecordInput]) {
-    loop {
-        match db.record_batch(inputs) {
-            Ok(_) => return,
-            Err(YantrikDbError::Backpressure { retry_after_ms, .. }) => {
-                std::thread::sleep(Duration::from_millis(retry_after_ms.max(1)));
+    for part in inputs.chunks(db.delta_max().max(1)) {
+        loop {
+            match db.record_batch(part) {
+                Ok(_) => break,
+                Err(YantrikDbError::Backpressure { retry_after_ms, .. }) => {
+                    std::thread::sleep(Duration::from_millis(retry_after_ms.max(1)));
+                }
+                Err(e) => panic!("seed_db_scaled record_batch failed: {e}"),
             }
-            Err(e) => panic!("seed_db_scaled record_batch failed: {e}"),
         }
     }
 }
