@@ -41,6 +41,8 @@ pub(crate) enum RecallStage {
     ImportanceFallback,
     /// The valid-time universe lane (Step 2.6).
     EventUniverse,
+    /// The namespace lane (Step 2.65, #414).
+    NamespaceLane,
     /// The FTS keyword lanes (Step 1.5, every phase).
     Fts,
     /// The claims lane (Step 1.6).
@@ -81,6 +83,7 @@ impl RecallStage {
         RecallStage::CacheScore,
         RecallStage::ImportanceFallback,
         RecallStage::EventUniverse,
+        RecallStage::NamespaceLane,
         RecallStage::Fts,
         RecallStage::Claims,
         RecallStage::Valence,
@@ -105,6 +108,7 @@ impl RecallStage {
             RecallStage::CacheScore => "cache_score",
             RecallStage::ImportanceFallback => "importance_fallback",
             RecallStage::EventUniverse => "event_universe",
+            RecallStage::NamespaceLane => "namespace_lane",
             RecallStage::Fts => "fts",
             RecallStage::Claims => "claims",
             RecallStage::Valence => "valence",

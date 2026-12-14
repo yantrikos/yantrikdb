@@ -659,6 +659,51 @@ impl DeltaIndex {
         }
     }
 
+    /// Call `f(rid, vector, norm)` for each of `rids` that has a live vector,
+    /// resolved exactly as [`Self::search_with_windows`] resolves a key:
+    /// the highest-seq PUBLISHED delta entry wins (a tombstoned winner
+    /// means the key is dead), otherwise the cold copy if it is live.
+    /// Reserved (unpublished) entries are invisible, as they are to search.
+    ///
+    /// Keys are matched verbatim, so a record rid reads the record's own
+    /// vector, never one of its chunk windows. Rids with no live vector are
+    /// skipped; the caller decides what absence means.
+    pub fn for_each_live_vector<'r>(
+        &self,
+        rids: impl IntoIterator<Item = &'r str>,
+        mut f: impl FnMut(&'r str, &[f32], f64),
+    ) {
+        let cold = self.cold.load();
+        let delta = self.delta.read();
+        let mut winner_per_rid: std::collections::HashMap<&str, &DeltaEntry> =
+            std::collections::HashMap::new();
+        for entry in delta.iter() {
+            if !entry.published {
+                continue;
+            }
+            match winner_per_rid.get(entry.rid.as_str()) {
+                Some(existing) if existing.seq >= entry.seq => {}
+                _ => {
+                    winner_per_rid.insert(entry.rid.as_str(), entry);
+                }
+            }
+        }
+        for rid in rids {
+            match winner_per_rid.get(rid) {
+                Some(entry) => {
+                    if !entry.tombstoned {
+                        f(rid, &entry.embedding, entry.norm);
+                    }
+                }
+                None => {
+                    if let Some((v, norm)) = cold.embedding_of(rid) {
+                        f(rid, v, norm);
+                    }
+                }
+            }
+        }
+    }
+
     /// Number of entries in the delta tier (including tombstones).
     pub fn delta_len(&self) -> usize {
         self.delta.read().len()
