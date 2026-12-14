@@ -487,6 +487,20 @@ impl HnswIndex {
             neighbors_with_dist.iter().map(|&(n, _)| n).collect();
     }
 
+    /// The stored vector of a live (non-tombstoned) key, as inserted, and
+    /// its cached norm.
+    /// O(1). Used by recall's direct-scoring lanes to read a record's
+    /// vector from RAM instead of from SQLite.
+    pub fn embedding_of(&self, rid: &str) -> Option<(&[f32], f64)> {
+        let &idx = self.rid_to_idx.get(rid)?;
+        let node = self.nodes.get(idx)?;
+        if node.tombstoned {
+            None
+        } else {
+            Some((&node.embedding, node.norm))
+        }
+    }
+
     /// Search for the k nearest neighbors of query.
     /// Returns (rid, distance) pairs sorted by distance (ascending).
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<(String, f64)>> {

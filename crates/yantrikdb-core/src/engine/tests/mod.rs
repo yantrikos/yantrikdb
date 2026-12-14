@@ -50,6 +50,7 @@ mod evidence_identity_semantics;
 #[cfg(feature = "bundled-embedder")]
 mod explain;
 mod idempotency;
+mod importance_fallback;
 mod index_rebuild;
 mod inspect;
 mod interactive_recall;

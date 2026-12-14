@@ -904,7 +904,115 @@ pub(super) fn apply_first_mention_order(scored: &mut [RecallResult]) {
     });
 }
 
+/// One pool row for a candidate a direct-scoring lane admitted (the
+/// importance fallback, the valid-time universe and the namespace lane):
+/// the same composite scoring the vector lane applies, from the cached
+/// row and a similarity the lane computed. Text and metadata are
+/// hydrated after top_k selection, like every lane's rows.
+pub(super) fn direct_scored_row(
+    rid: &str,
+    row: &crate::types::ScoringRow,
+    sim_score: f64,
+    ts: f64,
+    learned_weights: &crate::types::LearnedWeights,
+    query_sentiment: f64,
+) -> RecallResult {
+    let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
+    let age = ts - row.created_at;
+    let recency = scoring::recency_score(age);
+    let composite = scoring::adaptive_composite_score(
+        sim_score,
+        decay,
+        recency,
+        row.importance,
+        row.valence,
+        query_sentiment,
+        learned_weights,
+    );
+    let why = scoring::build_why(sim_score, recency, decay, row.valence);
+    let contributions =
+        scoring::adaptive_contributions(sim_score, decay, recency, row.importance, learned_weights);
+    let valence_multiplier = scoring::query_valence_boost(row.valence, query_sentiment);
+    RecallResult {
+        rid: rid.to_string(),
+        memory_type: row.memory_type.clone(),
+        text: String::new(),
+        created_at: row.created_at,
+        importance: row.importance,
+        valence: row.valence,
+        score: composite,
+        scores: ScoreBreakdown {
+            similarity: sim_score,
+            decay,
+            recency,
+            importance: row.importance,
+            graph_proximity: 0.0,
+            contributions,
+            valence_multiplier,
+        },
+        why_retrieved: why,
+        metadata: serde_json::Value::Null,
+        namespace: row.namespace.clone(),
+        certainty: row.certainty,
+        domain: row.domain.clone(),
+        source: row.source.clone(),
+        emotional_state: row.emotional_state.clone(),
+        current_status: Default::default(),
+        superseded_by: None,
+        disputed_with: Vec::new(),
+        aged_last_verified: None,
+        best_span: None,
+        pack: None,
+        event_time_min: None,
+        event_time_max: None,
+    }
+}
+
 impl YantrikDB {
+    /// Query cosine for each of `rids`, for the direct-scoring lanes.
+    ///
+    /// Vectors come from the live index in RAM: the same bytes the index
+    /// was built from (the durable `memories.embedding` column, or the
+    /// newer published vector after a correction), and always in the
+    /// query's embedding space, even mid-reembed. Only a rid the index
+    /// does not hold (a replication follower before vector sync) is read
+    /// from SQLite. A rid with no vector anywhere is absent from the map.
+    ///
+    /// The similarity is `consolidate::cosine_similarity`, the formula
+    /// these lanes always used, so a row's score does not depend on
+    /// where its vector was read from. The SQLite read this replaces was
+    /// most of recall's time above 5,000 records (2026-12 profile).
+    pub(super) fn lane_cosines(
+        &self,
+        state: &super::reembed::SearchState,
+        query_embedding: &[f32],
+        rids: &[&str],
+    ) -> Result<HashMap<String, f64>> {
+        let mut sims: HashMap<String, f64> = HashMap::with_capacity(rids.len());
+        state
+            .vec_index
+            .for_each_live_vector(rids.iter().copied(), |rid, v, _| {
+                sims.insert(
+                    rid.to_string(),
+                    crate::consolidate::cosine_similarity(query_embedding, v),
+                );
+            });
+        if sims.len() < rids.len() {
+            let missing: Vec<&str> = rids
+                .iter()
+                .copied()
+                .filter(|r| !sims.contains_key(*r))
+                .collect();
+            let emb_map = self.fetch_embeddings_by_rids(&missing)?;
+            for (rid, blob) in emb_map {
+                let v = crate::serde_helpers::deserialize_f32(&blob);
+                let sim = crate::consolidate::cosine_similarity(query_embedding, &v);
+                sims.insert(rid, sim);
+            }
+        }
+        Ok(sims)
+    }
+
     pub(super) fn note_recall_candidate_cap_bound(&self, namespace: Option<&str>) {
         let key = namespace.unwrap_or("*");
         let mut counts = self.recall_candidate_cap_bound_since_boot.lock();
@@ -1520,13 +1628,42 @@ impl YantrikDB {
         //
         // Thresholds adapt to database size: large databases need more aggressive
         // fallback because HNSW approximate search degrades with more vectors.
+        //
+        // BOUNDED (2026-12 perf plan, item 2, route A). Above 5,000 records the
+        // threshold used to be `importance >= 0.5`, and 0.5 is the default
+        // importance, so every record qualified: the lane read the embedding of
+        // every record the vector search had not returned, from SQLite, on every
+        // recall. Profiled on public LongMemEval-S stores it was 54% of recall
+        // time at 5,500 records, 68% at 20,000 and 71% at 55,000, and it admitted
+        // ~8,200 candidates into a pool of ~8,400 — the HNSW decided nothing.
+        // Two bounds now, both tuning knobs:
+        //   - above 5,000 records the threshold is STRICTLY greater than 0.5
+        //     (`YANTRIKDB_FALLBACK_STRICT`, default on), so default-importance
+        //     records stop qualifying and the lane holds what it is for;
+        //   - at most `YANTRIKDB_FALLBACK_CAP` (default 256) records, highest
+        //     importance first (rid breaks ties), so a store where most
+        //     records carry high importance cannot rebuild the full scan.
+        // Vectors are read from the live index in RAM (SQLite only for a rid
+        // the index does not hold), with the lane's historical cosine, so a
+        // scored row's similarity is unchanged. Guarded by
+        // tests/importance_fallback.rs: an important anchor the vector pool
+        // misses must still reach the top 10 above 5,000 records.
+        //
+        // Scoped recall used to lean on this lane: with every record
+        // qualifying, it scanned the whole namespace. The namespace lane
+        // (Step 2.65 below, #414) now provides that coverage on purpose.
         {
+            let tuning = crate::base::tuning::tuning();
             let total_memories = self.scoring_cache.read().len();
-            let high_imp_threshold = if total_memories > 5000 { 0.5 } else { 0.7 };
-            let min_sim_for_fallback = if total_memories > 5000 { 0.15 } else { 0.20 };
+            let large = total_memories > 5000;
+            let high_imp_threshold = if large { 0.5 } else { 0.7 };
+            let strict = large && tuning.fallback_strict;
+            let min_sim_for_fallback = if large { 0.15 } else { 0.20 };
             let existing_rids: std::collections::HashSet<&str> =
                 scored.iter().map(|r| r.rid.as_str()).collect();
-            let important_rids: Vec<String> = {
+            let mut important: Vec<(String, f64)> = if tuning.fallback_cap == 0 {
+                Vec::new()
+            } else {
                 let cache = self.scoring_cache.read();
                 cache
                     .iter()
@@ -1536,7 +1673,12 @@ impl YantrikDB {
                         // low-certainty row the vector pool missed could be
                         // re-admitted against an explicit certainty floor.
                         // One predicate, like every other lane.
-                        row.importance >= high_imp_threshold
+                        let qualifies = if strict {
+                            row.importance > high_imp_threshold
+                        } else {
+                            row.importance >= high_imp_threshold
+                        };
+                        qualifies
                             && !existing_rids.contains(rid.as_str())
                             && passes_recall_filters(
                                 rid,
@@ -1551,83 +1693,36 @@ impl YantrikDB {
                                 event_allow,
                             )
                     })
-                    .map(|(rid, _)| rid.clone())
+                    .map(|(rid, row)| (rid.clone(), row.importance))
                     .collect()
             };
+            if important.len() > tuning.fallback_cap {
+                // Total order, so the cap admits the same records on every
+                // open (the scoring cache is a HashMap).
+                important.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                important.truncate(tuning.fallback_cap);
+            }
 
-            if !important_rids.is_empty() {
-                let rid_refs: Vec<&str> = important_rids.iter().map(|r| r.as_str()).collect();
-                let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
+            if !important.is_empty() {
+                let rid_refs: Vec<&str> = important.iter().map(|(r, _)| r.as_str()).collect();
+                let sims = self.lane_cosines(&state, query_embedding, &rid_refs)?;
                 let cache = self.scoring_cache.read();
-                for rid in &important_rids {
+                for rid in rid_refs {
                     let Some(row) = cache.get(rid) else { continue };
-                    let Some(emb_blob) = emb_map.get(rid.as_str()) else {
+                    let Some(&sim_score) = sims.get(rid) else {
                         continue;
                     };
-                    let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                    let sim_score =
-                        crate::consolidate::cosine_similarity(query_embedding, &mem_emb) as f64;
-
                     if sim_score < min_sim_for_fallback {
                         continue;
                     }
-
-                    let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                    let age = ts - row.created_at;
-                    let recency = scoring::recency_score(age);
-                    let composite = scoring::adaptive_composite_score(
+                    scored.push(direct_scored_row(
+                        rid,
+                        row,
                         sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        row.valence,
+                        ts,
+                        &learned_weights,
                         query_sentiment,
-                        &learned_weights,
-                    );
-                    let why = scoring::build_why(sim_score, recency, decay, row.valence);
-                    let contributions = scoring::adaptive_contributions(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        &learned_weights,
-                    );
-                    let valence_multiplier =
-                        scoring::query_valence_boost(row.valence, query_sentiment);
-
-                    scored.push(RecallResult {
-                        rid: rid.clone(),
-                        memory_type: row.memory_type.clone(),
-                        text: String::new(),
-                        created_at: row.created_at,
-                        importance: row.importance,
-                        valence: row.valence,
-                        score: composite,
-                        scores: ScoreBreakdown {
-                            similarity: sim_score,
-                            decay,
-                            recency,
-                            importance: row.importance,
-                            graph_proximity: 0.0,
-                            contributions,
-                            valence_multiplier,
-                        },
-                        why_retrieved: why,
-                        metadata: serde_json::Value::Null,
-                        namespace: row.namespace.clone(),
-                        certainty: row.certainty,
-                        domain: row.domain.clone(),
-                        source: row.source.clone(),
-                        emotional_state: row.emotional_state.clone(),
-                        current_status: Default::default(),
-                        superseded_by: None,
-                        disputed_with: Vec::new(),
-                        aged_last_verified: None,
-                        best_span: None,
-                        pack: None,
-                        event_time_min: None,
-                        event_time_max: None,
-                    });
+                    ));
                 }
             }
         }
@@ -1657,8 +1752,13 @@ impl YantrikDB {
         // (all other lanes are membership-gated on the same allow-set).
         // Temporal windows are typically small, so the extra embedding
         // fetch is proportional to the window, not the store.
+        //
+        // The allow-set lane is one primitive with two users now: this
+        // lane scores EVERY eligible row (no limit, no floor), and the
+        // namespace lane below scores the most similar `fetch_k` rows of a
+        // namespace. Both read vectors from the live index in RAM.
         if let Some(allow) = event_allow {
-            let missing_rids: Vec<String> = {
+            let missing_rids: Vec<&str> = {
                 let existing_rids: std::collections::HashSet<&str> =
                     scored.iter().map(|r| r.rid.as_str()).collect();
                 let cache = self.scoring_cache.read();
@@ -1681,14 +1781,13 @@ impl YantrikDB {
                             )
                         })
                     })
-                    .cloned()
+                    .map(|rid| rid.as_str())
                     .collect()
             };
             if !missing_rids.is_empty() {
-                let rid_refs: Vec<&str> = missing_rids.iter().map(|r| r.as_str()).collect();
-                let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
+                let sims = self.lane_cosines(&state, query_embedding, &missing_rids)?;
                 let cache = self.scoring_cache.read();
-                for rid in &missing_rids {
+                for rid in missing_rids {
                     let Some(row) = cache.get(rid) else { continue };
                     // Deliberately NO similarity floor: eligibility comes
                     // from the temporal window; similarity only RANKS
@@ -1698,78 +1797,149 @@ impl YantrikDB {
                     // (a replication follower before vector sync): it is
                     // admitted at similarity 0.0 rather than dropped, so
                     // leader and follower agree on the eligible rid set.
-                    let sim_score = match emb_map.get(rid.as_str()) {
-                        Some(emb_blob) => {
-                            let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                            crate::consolidate::cosine_similarity(query_embedding, &mem_emb) as f64
-                        }
-                        None => 0.0,
-                    };
-                    let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                    let age = ts - row.created_at;
-                    let recency = scoring::recency_score(age);
-                    let composite = scoring::adaptive_composite_score(
+                    let sim_score = sims.get(rid).copied().unwrap_or(0.0);
+                    let mut result = direct_scored_row(
+                        rid,
+                        row,
                         sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        row.valence,
+                        ts,
+                        &learned_weights,
                         query_sentiment,
-                        &learned_weights,
                     );
-                    let mut why = scoring::build_why(sim_score, recency, decay, row.valence);
-                    why.push("event_time_window".to_string());
-                    let contributions = scoring::adaptive_contributions(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        &learned_weights,
-                    );
-                    let valence_multiplier =
-                        scoring::query_valence_boost(row.valence, query_sentiment);
-
+                    result.why_retrieved.push("event_time_window".to_string());
                     if explain_on {
-                        explain_event_universe_rids.insert(rid.clone());
+                        explain_event_universe_rids.insert(rid.to_string());
                     }
-                    scored.push(RecallResult {
-                        rid: rid.clone(),
-                        memory_type: row.memory_type.clone(),
-                        text: String::new(),
-                        created_at: row.created_at,
-                        importance: row.importance,
-                        valence: row.valence,
-                        score: composite,
-                        scores: ScoreBreakdown {
-                            similarity: sim_score,
-                            decay,
-                            recency,
-                            importance: row.importance,
-                            graph_proximity: 0.0,
-                            contributions,
-                            valence_multiplier,
-                        },
-                        why_retrieved: why,
-                        metadata: serde_json::Value::Null,
-                        namespace: row.namespace.clone(),
-                        certainty: row.certainty,
-                        domain: row.domain.clone(),
-                        source: row.source.clone(),
-                        emotional_state: row.emotional_state.clone(),
-                        current_status: Default::default(),
-                        superseded_by: None,
-                        disputed_with: Vec::new(),
-                        aged_last_verified: None,
-                        best_span: None,
-                        pack: None,
-                        event_time_min: None,
-                        event_time_max: None,
-                    });
+                    scored.push(result);
                 }
             }
         }
 
         timer.mark(RecallStage::EventUniverse);
+
+        // Step 2.65: NAMESPACE lane (#414).
+        //
+        // The vector search runs over the whole store's index and the
+        // namespace is applied afterwards, so a scoped recall over a
+        // namespace holding 1/20 of the store sees about 1/20 of `fetch_k`
+        // vector candidates — and a small namespace beside a large one can
+        // see none. Above 5,000 records the unbounded importance fallback
+        // used to hide this by scanning every default-importance record of
+        // the namespace; below 5,000 nothing did (#414's measured
+        // interference). Here the namespace becomes part of candidate
+        // generation: when the vector pool yielded fewer than half of
+        // `fetch_k` eligible rows, every eligible row of the namespace is
+        // scored exactly from the live index's vectors in RAM (no SQLite
+        // read), and the most similar `fetch_k` not yet in the pool are
+        // admitted as vector candidates — the rows an index restricted to
+        // the namespace would have returned, with the same similarity
+        // formula as the HNSW lane. A namespace that dominates the store
+        // already fills the vector pool and skips the scan.
+        //
+        // Bounded by `YANTRIKDB_NAMESPACE_LANE_MAX` (default 100,000
+        // eligible rows; 0 turns the lane off). Not run for valid-time
+        // recall, whose universe lane above is already exhaustive. Each
+        // record is scored by its own vector; a long record's chunk
+        // windows are not, so a match deep inside one still needs the
+        // vector or keyword lanes.
+        let explain_len_before_namespace = scored.len();
+        let mut namespace_lane_status: Option<(&'static str, String)> = None;
+        if let (Some(_), None) = (namespace, event_allow) {
+            let lane_max = crate::base::tuning::tuning().namespace_lane_max;
+            let vec_yield = explain_len_before_fallback;
+            if lane_max == 0 {
+                namespace_lane_status = Some(("never_ran", "disabled by tuning".to_string()));
+            } else if vec_yield * 2 >= fetch_k {
+                namespace_lane_status = Some((
+                    "never_ran",
+                    format!("vector pool yielded {vec_yield} of fetch_k={fetch_k}"),
+                ));
+            } else {
+                let eligible: Vec<String> = {
+                    let existing_rids: std::collections::HashSet<&str> =
+                        scored.iter().map(|r| r.rid.as_str()).collect();
+                    let cache = self.scoring_cache.read();
+                    cache
+                        .iter()
+                        .filter(|(rid, row)| {
+                            !existing_rids.contains(rid.as_str())
+                                && passes_recall_filters(
+                                    rid,
+                                    row,
+                                    include_consolidated,
+                                    memory_type,
+                                    time_window,
+                                    namespace,
+                                    domain,
+                                    source,
+                                    certainty_min,
+                                    None,
+                                )
+                        })
+                        .map(|(rid, _)| rid.clone())
+                        .collect()
+                };
+                if eligible.len() > lane_max {
+                    namespace_lane_status = Some((
+                        "never_ran",
+                        format!(
+                            "{} eligible rows exceed lane max {lane_max}",
+                            eligible.len()
+                        ),
+                    ));
+                } else {
+                    let qnorm = crate::vector::hnsw::norm_f64(query_embedding);
+                    let mut hits: Vec<(&str, f64)> = Vec::with_capacity(eligible.len());
+                    state.vec_index.for_each_live_vector(
+                        eligible.iter().map(|r| r.as_str()),
+                        |rid, v, norm| {
+                            let dist = crate::vector::hnsw::dist_from(
+                                crate::vector::kernels::dot_f64(query_embedding, v),
+                                qnorm,
+                                norm,
+                            );
+                            hits.push((rid, dist));
+                        },
+                    );
+                    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                    hits.truncate(fetch_k);
+                    let cache = self.scoring_cache.read();
+                    for (rid, dist) in hits {
+                        let Some(row) = cache.get(rid) else { continue };
+                        let sim_score = (1.0 - dist).max(0.0);
+                        scored.push(direct_scored_row(
+                            rid,
+                            row,
+                            sim_score,
+                            ts,
+                            &learned_weights,
+                            query_sentiment,
+                        ));
+                        // A vector candidate, scored by the record's own
+                        // (head-window) vector: lane agreement and snippet
+                        // stamping treat it as one.
+                        win_by_rid.insert(rid.to_string(), 0);
+                    }
+                    namespace_lane_status = Some((
+                        if scored.len() > explain_len_before_namespace {
+                            "ran"
+                        } else {
+                            "ran_empty"
+                        },
+                        format!("{} eligible rows scored from RAM", eligible.len()),
+                    ));
+                }
+            }
+        }
+        let explain_namespace_rids: std::collections::HashSet<String> = if explain_on {
+            scored[explain_len_before_namespace..]
+                .iter()
+                .map(|r| r.rid.clone())
+                .collect()
+        } else {
+            Default::default()
+        };
+        timer.mark(RecallStage::NamespaceLane);
 
         // rid → per-query lexical strength from FTS5 bm25 ranks (fusion:
         // see engine/lexical.rs). Filled by the keyword lane below, read
@@ -3407,6 +3577,9 @@ impl YantrikDB {
                     if explain_event_universe_rids.contains(&r.rid) {
                         lanes.push("event_time_universe".into());
                     }
+                    if explain_namespace_rids.contains(&r.rid) {
+                        lanes.push("namespace".into());
+                    }
                     if pack_rids.contains(&r.rid) {
                         lanes.push("pack".into());
                     }
@@ -3527,6 +3700,14 @@ impl YantrikDB {
                         explain_event_universe_rids.len(),
                         Some(format!("eligible_universe={}", allow.len())),
                     ),
+                );
+            }
+            // #414: reported only for namespace-scoped recall, so unscoped
+            // recalls keep their explain shape.
+            if let Some((status, reason)) = namespace_lane_status.as_ref() {
+                lanes.insert(
+                    "namespace".to_string(),
+                    lane(status, explain_namespace_rids.len(), Some(reason.clone())),
                 );
             }
             lanes.insert(

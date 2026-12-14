@@ -199,6 +199,7 @@ fn explain_and_stats_carry_stage_timers() {
         "cache_score",
         "importance_fallback",
         "event_universe",
+        "namespace_lane",
         "fts",
         "claims",
         "valence",

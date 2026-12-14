@@ -223,6 +223,26 @@ pub struct Tuning {
     /// WSL2, 2026-12-14). An I/O error on a mapped page also surfaces as an
     /// access violation there rather than an error code.
     pub sqlite_mmap_mb: u64,
+
+    /// Most records the importance fallback lane may score per recall
+    /// (`YANTRIKDB_FALLBACK_CAP`, default 256; 0 turns the lane off),
+    /// highest importance first, rid breaking ties. The lane exists for
+    /// anchors: important records the vector pool missed. Uncapped, on a
+    /// store where most records qualify, it scanned the whole store on
+    /// every recall (2026-12 profile: 54 to 71% of recall time above 5,000
+    /// records). Set a very large value to restore the uncapped lane.
+    pub fallback_cap: usize,
+    /// Above 5,000 records, admit to the importance fallback lane only
+    /// records with importance STRICTLY above 0.5, the default importance
+    /// (`YANTRIKDB_FALLBACK_STRICT`, default on). Off restores the old
+    /// inclusive `>= 0.5`, under which every default-importance record
+    /// qualified. Below 5,000 records the threshold stays `>= 0.7`.
+    pub fallback_strict: bool,
+    /// Largest namespace (eligible rows) the namespace lane scores
+    /// exactly from RAM vectors when a scoped recall's vector pool comes
+    /// back starved (`YANTRIKDB_NAMESPACE_LANE_MAX`, default 100,000; 0
+    /// turns the lane off). See recall.rs Step 2.65 and #414.
+    pub namespace_lane_max: usize,
 }
 
 impl Default for Tuning {
@@ -253,6 +273,9 @@ impl Default for Tuning {
             novelty_weight: 0.0,
             sqlite_cache_mb: 64,
             sqlite_mmap_mb: if cfg!(windows) { 0 } else { 256 },
+            fallback_cap: 256,
+            fallback_strict: true,
+            namespace_lane_max: 100_000,
         }
     }
 }
@@ -315,6 +338,14 @@ impl Tuning {
                 .clamp(0.0, 65536.0) as u64,
             sqlite_mmap_mb: env_f64("YANTRIKDB_SQLITE_MMAP_MB", d.sqlite_mmap_mb as f64)
                 .clamp(0.0, 65536.0) as u64,
+            fallback_cap: env_f64("YANTRIKDB_FALLBACK_CAP", d.fallback_cap as f64).clamp(0.0, 1e12)
+                as usize,
+            fallback_strict: parse_switch(
+                std::env::var("YANTRIKDB_FALLBACK_STRICT").ok().as_deref(),
+                d.fallback_strict,
+            ),
+            namespace_lane_max: env_f64("YANTRIKDB_NAMESPACE_LANE_MAX", d.namespace_lane_max as f64)
+                .clamp(0.0, 1e12) as usize,
         }
     }
 
@@ -351,7 +382,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{})",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}",
             self.policy_budget,
             f,
             i,
@@ -369,6 +400,9 @@ impl Tuning {
             self.rerank_pool,
             self.rerank_doc_chars,
             if self.rerank_timeline { "on" } else { "off" },
+            self.fallback_cap,
+            if self.fallback_strict { "on" } else { "off" },
+            self.namespace_lane_max,
         )
     }
 }
@@ -524,6 +558,7 @@ mod tests {
         assert!(s.contains("budget=1.300"));
         assert!(s.contains("gate=(0.250,12.0)"));
         assert!(s.contains("rerank=(pool50,chars2000,timelineon)"));
+        assert!(s.contains("fallback=(cap256,stricton) nslane=100000"));
     }
 
     #[test]
