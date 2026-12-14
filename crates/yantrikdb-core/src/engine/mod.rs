@@ -3675,6 +3675,7 @@ impl YantrikDB {
                 idem,
                 created_at,
                 synthesis,
+                &[],
             );
         }
     }

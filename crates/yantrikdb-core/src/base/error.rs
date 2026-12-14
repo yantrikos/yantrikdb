@@ -359,6 +359,10 @@ pub enum YantrikDbError {
     )]
     BatchDeferredDuringReembed { count: usize },
 
+    /// Linked writes require the record and links in the same transaction.
+    #[error("record_with_links deferred during reembed cutover. Nothing was written. Retry after reembed completes.")]
+    LinkedRecordDeferredDuringReembed,
+
     /// A consolidation/synthesis write cannot use `record()`'s queued fallback:
     /// the caller must attach provenance and source bookkeeping to a materialized
     /// memory row before returning success. Queueing only the base record would
