@@ -76,6 +76,7 @@ mod ryw_visibility;
 mod source_turn_columns;
 #[cfg(feature = "bundled-embedder")]
 mod stated_claims;
+mod stats_deadlock;
 mod storage_fts;
 mod synthesis_idempotency;
 mod trace_entities;

@@ -247,6 +247,29 @@ impl YantrikDB {
         )?;
         drop(conn);
 
+        // The in-memory counts are read here, one statement per lock, and
+        // not inside the struct literal below. A guard created in a struct
+        // literal is a temporary that lives until the whole expression ends,
+        // so the literal held its first `graph_index.read()` while asking
+        // for a second one. parking_lot's RwLock is task-fair: once a writer
+        // waits, new readers block, the thread already holding a read guard
+        // included. A materializer linking entities (`graph_index.write()`)
+        // that queued between the two reads waited on the first guard while
+        // the second read waited on it: both blocked forever, in `stats()`
+        // and in `think()`, which calls it. Never hold one of these guards
+        // across another lock acquisition here.
+        let scoring_cache_entries = self.scoring_cache.read().len();
+        let (graph_index_entities, graph_index_edges) = {
+            let gi = self.graph_index.read();
+            (gi.entity_count(), gi.edge_count())
+        };
+        let claim_chain_gate_suppressed_since_boot: HashMap<String, u64> = self
+            .claim_chain_gate_suppressed_since_boot
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
         Ok(Stats {
             active_memories: active,
             consolidated_memories: consolidated,
@@ -259,10 +282,10 @@ impl YantrikDB {
             resolved_conflicts,
             pending_triggers,
             active_patterns,
-            scoring_cache_entries: self.scoring_cache.read().len(),
+            scoring_cache_entries,
             vec_index_entries: self.search_state.load().vec_index.len(),
-            graph_index_entities: self.graph_index.read().entity_count(),
-            graph_index_edges: self.graph_index.read().edge_count(),
+            graph_index_entities,
+            graph_index_edges,
             status_read_policy: if self.status_read_policy() {
                 "exclude_superseded".to_string()
             } else {
@@ -293,12 +316,7 @@ impl YantrikDB {
                 .provenance_flagged_since_boot
                 .load(std::sync::atomic::Ordering::Relaxed),
             claim_chain_gate_mode: self.claim_chain_gate_mode().as_str().to_string(),
-            claim_chain_gate_suppressed_since_boot: self
-                .claim_chain_gate_suppressed_since_boot
-                .lock()
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect(),
+            claim_chain_gate_suppressed_since_boot,
             foreign_sqlite_mode: self.foreign_sqlite.mode().as_str().to_string(),
             foreign_sqlite_supported: self.foreign_sqlite.supported(),
             foreign_sqlite_active: self.foreign_sqlite.active(),
