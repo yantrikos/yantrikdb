@@ -301,6 +301,38 @@ const RECLASSIFY_STOPWORDS: &[&str] = &[
 ];
 
 impl YantrikDB {
+    // ── Relation registry ──
+
+    /// The relation registry the conflict detectors read (a snapshot).
+    pub fn relation_registry(&self) -> std::sync::Arc<crate::relation_registry::RelationRegistry> {
+        self.relation_registry.read().clone()
+    }
+
+    /// Merge a relation registry document (JSON text) over the current one.
+    /// A later definition of the same relation or category replaces the
+    /// earlier one. See [`crate::relation_registry`] for the format.
+    pub fn load_relation_registry_json(&self, json: &str) -> Result<()> {
+        let doc = crate::relation_registry::RelationRegistry::parse(json)?;
+        let mut guard = self.relation_registry.write();
+        let mut next = (**guard).clone();
+        next.merge(doc);
+        *guard = std::sync::Arc::new(next);
+        Ok(())
+    }
+
+    /// Merge a relation registry file (JSON) over the current one.
+    pub fn load_relation_registry(&self, path: &str) -> Result<()> {
+        let json = std::fs::read_to_string(path).map_err(|e| {
+            YantrikDbError::InvalidInput(format!("cannot read relation registry {path}: {e}"))
+        })?;
+        self.load_relation_registry_json(&json)
+    }
+
+    /// Drop every plugged registry and return to the built-in default.
+    pub fn reset_relation_registry(&self) {
+        *self.relation_registry.write() = crate::relation_registry::builtin_registry();
+    }
+
     // ── Conflict resolution API (V2) ──
 
     /// Get all conflicts, optionally filtered.

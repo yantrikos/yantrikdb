@@ -254,6 +254,35 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.set_personality_trait(name, score))
     }
 
+    // ── Relation registry ──
+
+    /// Merge a relation registry file (JSON) over the current registry.
+    fn load_relation_registry(slf: &Bound<'_, Self>, path: &str) -> PyResult<()> {
+        Self::detached(slf, |db| db.load_relation_registry(path))
+    }
+
+    /// Merge a relation registry document (JSON text) over the current one.
+    fn load_relation_registry_json(&self, json: &str) -> PyResult<()> {
+        // Held, not detached: parsing a small document and swapping an
+        // in-memory registry costs microseconds and touches no store.
+        self.get_inner()?
+            .load_relation_registry_json(json)
+            .map_err(map_err)
+    }
+
+    /// Return to the built-in default registry.
+    fn reset_relation_registry(&self) -> PyResult<()> {
+        // Held, not detached: an in-memory swap, no store.
+        self.get_inner()?.reset_relation_registry();
+        Ok(())
+    }
+
+    /// The single-valued relation names the conflict detectors use, sorted.
+    fn functional_relations(&self) -> PyResult<Vec<String>> {
+        // Held, not detached: an in-memory read, no store.
+        Ok(self.get_inner()?.relation_registry().functional_relations())
+    }
+
     // ── Conflict resolution API (V2) ──
 
     #[pyo3(signature = (status=None, conflict_type=None, entity=None, priority=None, namespace=None, limit=50))]

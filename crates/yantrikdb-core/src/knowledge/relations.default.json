@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "relations": [
+    {"name": "is", "cardinality": "single"},
+
+    {"name": "runs", "cardinality": "single",
+     "aliases": ["runs", "is running", "now runs", "now on", "upgraded to", "running version"],
+     "change_cues": ["now runs", "now on", "upgraded to"]},
+    {"name": "runs_version", "cardinality": "single"},
+    {"name": "is_at_version", "cardinality": "single", "aliases": ["is at version"]},
+    {"name": "version_of", "cardinality": "single"},
+    {"name": "schema_version", "cardinality": "single", "aliases": ["schema version is"]},
+    {"name": "pinned_to", "cardinality": "single", "aliases": ["pinned to", "pinned at"],
+     "change_cues": ["repinned to"]},
+    {"name": "pin_range", "cardinality": "single"},
+
+    {"name": "located_at", "cardinality": "single", "aliases": ["located at"]},
+    {"name": "located_in", "cardinality": "single", "aliases": ["located in"]},
+    {"name": "based_in", "cardinality": "single", "aliases": ["based in", "is based in"]},
+    {"name": "lives_in", "cardinality": "single",
+     "aliases": ["lives in", "live in", "living in", "now lives in", "resides in", "reside in",
+                 "residing in", "moved to", "has moved to", "relocated to", "has relocated to"],
+     "change_cues": ["moved to", "has moved to", "relocated to", "has relocated to", "now lives in"],
+     "maps_to": ["schema:homeLocation"]},
+    {"name": "hometown", "cardinality": "single",
+     "aliases": ["hometown is", "grew up in", "originally from"]},
+    {"name": "born_in", "cardinality": "single", "aliases": ["was born in", "born in"],
+     "maps_to": ["schema:birthPlace"]},
+    {"name": "headquartered_in", "cardinality": "single",
+     "aliases": ["is headquartered in", "headquartered in"]},
+
+    {"name": "current_state", "cardinality": "single"},
+    {"name": "deployed_state", "cardinality": "single"},
+    {"name": "released_state", "cardinality": "single"},
+
+    {"name": "ceo_of", "cardinality": "single",
+     "aliases": ["is the ceo of", "is ceo of", "serves as ceo of"]},
+    {"name": "cto_of", "cardinality": "single",
+     "aliases": ["is the cto of", "is cto of", "serves as cto of"]},
+    {"name": "cfo_of", "cardinality": "single",
+     "aliases": ["is the cfo of", "is cfo of", "serves as cfo of"]},
+    {"name": "married_to", "cardinality": "single",
+     "aliases": ["is married to", "married to", "wed to"], "maps_to": ["schema:spouse"]},
+    {"name": "spouse", "cardinality": "single", "maps_to": ["schema:spouse"]},
+    {"name": "subsidiary_of", "cardinality": "single",
+     "aliases": ["is a subsidiary of", "subsidiary of"], "maps_to": ["schema:parentOrganization"]},
+
+    {"name": "birthday", "cardinality": "single", "aliases": ["birthday is"],
+     "maps_to": ["schema:birthDate"]},
+    {"name": "age", "cardinality": "single"},
+    {"name": "email", "cardinality": "single", "aliases": ["email is", "email address is"],
+     "maps_to": ["schema:email", "foaf:mbox"]},
+    {"name": "phone", "cardinality": "single", "aliases": ["phone number is", "phone is"],
+     "maps_to": ["schema:telephone"]},
+    {"name": "full_name", "cardinality": "single", "aliases": ["full name is"],
+     "maps_to": ["schema:name"]}
+  ],
+  "categories": [
+    {"name": "databases", "mode": "relational"},
+    {"name": "cloud_providers", "mode": "relational"},
+    {"name": "programming_languages", "mode": "relational"},
+    {"name": "frameworks", "mode": "relational"},
+    {"name": "roles", "mode": "relational"},
+    {"name": "infrastructure", "mode": "relational"},
+    {"name": "editors_tools", "mode": "relational"},
+    {"name": "llm_providers", "mode": "relational"}
+  ]
+}
