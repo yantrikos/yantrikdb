@@ -47,7 +47,9 @@ pub use engine::graph_ops::{
     LEARNED_CLAIM_EXTRACTOR, MAX_STATED_CLAIMS, STATED_CLAIM_EXTRACTOR, TEMPLATE_PROMOTION_PAIRS,
 };
 pub use engine::importance::ImportanceRecalibrationReport;
-pub use engine::links::ChainAuditReport;
+pub use engine::links::{
+    ChainAuditReport, FactKeyHead, FactKeyHeads, FactKeyListing, FACT_KEYS_MAX_LIMIT,
+};
 pub use engine::maintenance::{MaintenanceCycleConfig, MaintenanceCycleReport, MaintenanceDebt};
 pub use engine::pack::{
     effective_pack_floor, MountOptions, MountedPack, PackEmbedder, PackInfo, PackManifest,

@@ -1311,6 +1311,57 @@ impl PyYantrikDB {
         run_detached(slf.py(), db, |db| db.fact_key_heads(&key, namespace))
     }
 
+    /// Named facts: every fact in `namespace` whose key starts with
+    /// `prefix`, in ascending key order, each with its current version(s)
+    /// as `fact_key_heads` defines them, newest first. Returns
+    /// `{"keys": [{"key", "heads": [{"rid", "created_at", "text",
+    /// "metadata"}]}], "truncated": bool}`; `truncated` means more than
+    /// `limit` keys matched. Read-only, one snapshot, a range over the
+    /// fact_key index. The empty prefix matches every key. Raises
+    /// ValueError for a prefix outside the key alphabet `[a-z0-9._/-]`
+    /// (after lowercasing; it must start with a letter or digit) or a
+    /// limit outside 1..=1000.
+    #[pyo3(signature = (prefix="", namespace="default", limit=100))]
+    fn fact_keys(
+        slf: &Bound<'_, Self>,
+        prefix: &str,
+        namespace: &str,
+        limit: usize,
+    ) -> PyResult<PyObject> {
+        // Closed is reported before the argument error, as elsewhere (#271).
+        let db = Self::engine_handle(slf)?;
+        let prefix = yantrikdb_core::fact_key::normalize_fact_key_prefix(prefix)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if limit == 0 || limit > yantrikdb_core::FACT_KEYS_MAX_LIMIT {
+            return Err(PyValueError::new_err(format!(
+                "fact_keys limit must be between 1 and {}, got {limit}",
+                yantrikdb_core::FACT_KEYS_MAX_LIMIT
+            )));
+        }
+        let py = slf.py();
+        let listing = run_detached(py, db, |db| db.fact_keys(namespace, &prefix, limit))?;
+        let keys = pyo3::types::PyList::empty(py);
+        for entry in &listing.keys {
+            let heads = pyo3::types::PyList::empty(py);
+            for head in &entry.heads {
+                let h = PyDict::new(py);
+                h.set_item("rid", &head.rid)?;
+                h.set_item("created_at", head.created_at)?;
+                h.set_item("text", &head.text)?;
+                h.set_item("metadata", json_to_py(py, &head.metadata)?)?;
+                heads.append(h)?;
+            }
+            let k = PyDict::new(py);
+            k.set_item("key", &entry.key)?;
+            k.set_item("heads", heads)?;
+            keys.append(k)?;
+        }
+        let out = PyDict::new(py);
+        out.set_item("keys", keys)?;
+        out.set_item("truncated", listing.truncated)?;
+        Ok(out.into())
+    }
+
     /// Traverse links from `rid`. `direction` is "outbound" | "inbound" |
     /// "both"; `link_type` filters to one type (None = all). Returns a list
     /// of dicts {rid, link_type, created_at, direction}.

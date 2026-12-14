@@ -112,6 +112,59 @@ pub(crate) const FACT_KEY_HEADS_SQL: &str = "SELECT m.rid FROM memories m \
                      AND l.status = 'active' AND l.selection_state = 'selected') \
      ORDER BY m.created_at DESC, m.rid DESC";
 
+/// The prefix scan behind [`YantrikDB::fact_keys`]: every current head (the
+/// same test as [`FACT_KEY_HEADS_SQL`]) whose key lies in the half-open
+/// range `[?2, ?3)`, in key order.
+///
+/// The range form, not `LIKE`, so SQLite walks `idx_memories_fact_key`
+/// from the prefix and the scan stops after the last key it needs; `?3` is
+/// the prefix followed by `~`, which sorts after every character of the key
+/// alphabet. `INDEXED BY` pins the partial index as in the head lookup, and
+/// `ORDER BY m.fact_key` is the index order, so there is no sort step. Heads
+/// within a key are ordered by the caller. The plan test
+/// (`tests/fact_key_columns.rs`) plans this exact string.
+pub(crate) const FACT_KEYS_SQL: &str =
+    "SELECT m.fact_key, m.rid, m.created_at, m.text, m.metadata \
+     FROM memories m \
+     INDEXED BY idx_memories_fact_key \
+     WHERE m.namespace = ?1 AND m.fact_key >= ?2 AND m.fact_key < ?3 \
+     AND m.consolidation_status = 'active' \
+     AND NOT EXISTS (SELECT 1 FROM record_links l \
+                     WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
+                     AND l.status = 'active' AND l.selection_state = 'selected') \
+     ORDER BY m.fact_key";
+
+/// Most keys one [`YantrikDB::fact_keys`] call returns.
+pub const FACT_KEYS_MAX_LIMIT: usize = 1000;
+
+/// One current version of a named fact, as [`YantrikDB::fact_keys`]
+/// returns it: enough to render the value without a second read.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FactKeyHead {
+    pub rid: String,
+    pub created_at: f64,
+    /// Decrypted on an encrypted store.
+    pub text: String,
+    /// Decrypted and parsed; `{}` when the stored JSON does not parse.
+    pub metadata: serde_json::Value,
+}
+
+/// A named fact and its current version(s), newest first. More than one
+/// head means two writers raced (see [`YantrikDB::fact_key_heads`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FactKeyHeads {
+    pub key: String,
+    pub heads: Vec<FactKeyHead>,
+}
+
+/// The result of [`YantrikDB::fact_keys`]: keys in ascending order, and
+/// whether more keys matched than `limit` allowed.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct FactKeyListing {
+    pub keys: Vec<FactKeyHeads>,
+    pub truncated: bool,
+}
+
 impl YantrikDB {
     /// Record a memory and atomically(-ish; see module docs) attach
     /// record-to-record links. `record()`'s signature is intentionally
@@ -521,6 +574,73 @@ impl YantrikDB {
         let rows = stmt.query_map(params![namespace, key], |r| r.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    /// **Named facts — enumerate current heads by key prefix.** Every named
+    /// fact in `namespace` whose key starts with `prefix`, in ascending key
+    /// order, each with its current version(s) as
+    /// [`Self::fact_key_heads`] defines them (active, not the target of a
+    /// selected active `supersedes` link), newest first by `created_at`,
+    /// then rid. Each head carries its rid, `created_at`, text and
+    /// metadata, so a caller can render values without a read per key.
+    /// Keys whose every version was forgotten are absent.
+    ///
+    /// Read-only, from one statement over the writer connection (one
+    /// snapshot; a caller sees its own just-committed writes). It walks
+    /// `idx_memories_fact_key` from the prefix and stops after `limit`
+    /// keys: [`FactKeyListing::truncated`] says more keys matched. The
+    /// work is bounded by the versions of the keys returned, not by the
+    /// size of the namespace.
+    ///
+    /// `prefix` is trimmed and lowercased like a key
+    /// ([`crate::fact_key::normalize_fact_key_prefix`]); the empty prefix
+    /// matches every key. `limit` must be 1..=[`FACT_KEYS_MAX_LIMIT`]. A bad
+    /// prefix or limit is [`YantrikDbError::InvalidInput`].
+    pub fn fact_keys(&self, namespace: &str, prefix: &str, limit: usize) -> Result<FactKeyListing> {
+        let prefix = crate::fact_key::normalize_fact_key_prefix(prefix)?;
+        if limit == 0 || limit > FACT_KEYS_MAX_LIMIT {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "fact_keys limit must be between 1 and {FACT_KEYS_MAX_LIMIT}, got {limit}"
+            )));
+        }
+        let namespace = super::record::normalize_namespace(namespace);
+        let upper = format!("{prefix}~");
+        let mut listing = FactKeyListing::default();
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(FACT_KEYS_SQL)?;
+        let mut rows = stmt.query(params![namespace, prefix, upper])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if listing.keys.last().map(|k| k.key.as_str()) != Some(key.as_str()) {
+                if listing.keys.len() == limit {
+                    listing.truncated = true;
+                    break;
+                }
+                listing.keys.push(FactKeyHeads {
+                    key,
+                    heads: Vec::new(),
+                });
+            }
+            let metadata = self.decrypt_text(&row.get::<_, String>(4)?)?;
+            let head = FactKeyHead {
+                rid: row.get(1)?,
+                created_at: row.get(2)?,
+                text: self.decrypt_text(&row.get::<_, String>(3)?)?,
+                metadata: serde_json::from_str(&metadata)
+                    .unwrap_or(serde_json::Value::Object(Default::default())),
+            };
+            if let Some(entry) = listing.keys.last_mut() {
+                entry.heads.push(head);
+            }
+        }
+        for entry in &mut listing.keys {
+            entry.heads.sort_by(|a, b| {
+                b.created_at
+                    .total_cmp(&a.created_at)
+                    .then_with(|| b.rid.cmp(&a.rid))
+            });
+        }
+        Ok(listing)
     }
 
     /// **v0.10 Item 1 — resolve the CURRENT head of a record's supersedes

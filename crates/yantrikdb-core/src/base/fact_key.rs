@@ -64,6 +64,33 @@ pub fn normalize_fact_key(key: &str) -> Result<String> {
     }
 }
 
+/// Validate and canonicalise a key prefix for enumeration
+/// ([`crate::YantrikDB::fact_keys`]): trims, lowercases, then requires the
+/// key alphabet and first character, without the minimum length. The empty
+/// prefix is valid and matches every key.
+pub fn normalize_fact_key_prefix(prefix: &str) -> Result<String> {
+    let canonical = prefix.trim().to_ascii_lowercase();
+    if canonical.is_empty() {
+        return Ok(canonical);
+    }
+    // A prefix of up to three characters is checked as if padded to the
+    // minimum key length, so every other rule is the key's own.
+    let padded;
+    let probe = if canonical.len() < FACT_KEY_MIN_LEN {
+        padded = format!("{canonical:a<width$}", width = FACT_KEY_MIN_LEN);
+        padded.as_str()
+    } else {
+        canonical.as_str()
+    };
+    match fact_key_problem(probe) {
+        None => Ok(canonical),
+        Some(reason) => Err(YantrikDbError::InvalidInput(format!(
+            "invalid fact_key prefix {prefix:?}: {reason} (a prefix uses the key alphabet \
+             [a-z0-9._/-] and starts with a letter or digit, e.g. \"work/\")"
+        ))),
+    }
+}
+
 /// The fact key a write declares in its merged metadata, strictly: absent or
 /// JSON null is `None`; a non-string or invalid key is an error, so a writer
 /// learns at write time that its key would never be found.
@@ -139,6 +166,38 @@ mod tests {
             );
         }
         assert!(normalize_fact_key(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn a_prefix_uses_the_key_alphabet_without_the_minimum_length() {
+        assert_eq!(normalize_fact_key_prefix("").unwrap(), "");
+        assert_eq!(normalize_fact_key_prefix("   ").unwrap(), "");
+        assert_eq!(normalize_fact_key_prefix("w").unwrap(), "w");
+        assert_eq!(normalize_fact_key_prefix(" Work/ ").unwrap(), "work/");
+        assert_eq!(
+            normalize_fact_key_prefix("work/engine/status").unwrap(),
+            "work/engine/status"
+        );
+        assert_eq!(
+            normalize_fact_key_prefix(&"a".repeat(128)).unwrap().len(),
+            128
+        );
+        for bad in [
+            "/",
+            "-w",
+            ".",
+            "a b",
+            "work/%",
+            "work/_\u{e9}",
+            "a\nb",
+            "w*",
+        ] {
+            assert!(
+                normalize_fact_key_prefix(bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
+        assert!(normalize_fact_key_prefix(&"a".repeat(129)).is_err());
     }
 
     #[test]
