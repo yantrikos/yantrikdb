@@ -250,7 +250,8 @@ const OBJECT_FILLER: &[&str] = &[
 const NON_OBJECTS: &[&str] = &[
     "it", "there", "here", "them", "him", "her", "me", "us", "you", "this", "that", "be", "do",
     "and", "or", "to", "of", "in", "on", "at", "for", "with", "some", "any", "what", "which",
-    "how", "if", "a", "an", "the", "be", "is", "was", "not", "so", "too", "very", "also",
+    "how", "if", "a", "an", "the", "be", "is", "was", "not", "so", "too", "very", "also", "now",
+    "can", "could", "will", "would", "should", "may", "might", "must",
 ];
 
 /// Normalise one whitespace-separated word the way substitution tokens are
@@ -404,11 +405,19 @@ impl RelationRegistry {
         }
         // Original-case words, index-aligned with `words`, for the
         // proper-name and value tests.
-        let raw: Vec<String> = text
+        // `ends_clause[k]`: word k is followed by clause punctuation, so no
+        // object can sit after it ("the world we live in. Now, ...").
+        let (raw, ends_clause): (Vec<String>, Vec<bool>) = text
             .split_whitespace()
-            .map(trim_word)
-            .filter(|w| !w.is_empty())
-            .collect();
+            .filter_map(|w| {
+                let t = trim_word(w);
+                if t.is_empty() {
+                    return None;
+                }
+                let tail = w.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '*'));
+                Some((t, tail.ends_with(['.', ',', ';', ':', '!', '?'])))
+            })
+            .unzip();
         let words: Vec<String> = raw.iter().map(|w| w.to_lowercase()).collect();
         let mut out = Vec::new();
         let mut i = 0;
@@ -428,6 +437,10 @@ impl RelationRegistry {
             let mut j = i + cue.len();
             while j < words.len() && OBJECT_FILLER.contains(&words[j].as_str()) {
                 j += 1;
+            }
+            if ends_clause[i..j].iter().any(|e| *e) {
+                i += cue.len();
+                continue;
             }
             if let Some(obj) = words.get(j) {
                 if !NON_OBJECTS.contains(&obj.as_str()) {
@@ -674,6 +687,12 @@ mod tests {
             conflicting_hits(&nm_a, &nm_b).is_some(),
             "repeated proper name"
         );
+
+        // An object never sits across clause punctuation.
+        let cl = reg.relation_hits("the world we live in. Now, about books");
+        assert!(cl.is_empty(), "{cl:?}");
+        let cl2 = reg.relation_hits("the place I live in, Denver mostly");
+        assert!(cl2.is_empty(), "{cl2:?}");
 
         // A description after the cue is not a value.
         let adj = reg.relation_hits("I live in small towns mostly");
