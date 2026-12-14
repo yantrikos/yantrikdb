@@ -428,9 +428,14 @@ fn check_redundancy_in_namespace(
         out
     };
 
-    let substitution_pairs = {
+    // The relation registry decides, per category, whether a token swap is a
+    // conflict on its own (`exclusive`), only as the object of a single-valued
+    // relation cue (`relational`), or never (`multi`). Unknown categories keep
+    // their stored mode.
+    let registry = db.relation_registry();
+    let substitution = {
         let conn = db.conn();
-        load_substitution_pairs(&*conn)?
+        SubstitutionIndex::load(&conn, &registry)?
     };
 
     // Tokenise each row ONCE. The pair loop used to do this per pair: two ADR
@@ -438,6 +443,9 @@ fn check_redundancy_in_namespace(
     // same 30 texts 29 times over.
     let word_sets: Vec<std::collections::HashSet<String>> =
         rows.iter().map(|r| tokenize_words(&r.1)).collect();
+    // Single-valued relation cues per row, found once (same reason).
+    let rel_hits: Vec<Vec<crate::relation_registry::RelationHit>> =
+        rows.iter().map(|r| registry.relation_hits(&r.1)).collect();
 
     let mut triggers = Vec::new();
     let threshold = sim_threshold;
@@ -520,11 +528,9 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
-                } else if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
-                    &substitution_pairs,
-                    &word_sets[i],
-                    &word_sets[j],
-                ) {
+                } else if let Some((cat_name, token_a, token_b)) =
+                    substitution.check(&word_sets[i], &word_sets[j], &rel_hits[i], &rel_hits[j])
+                {
                     // Substitution category match -> create actual conflict record
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
@@ -561,6 +567,10 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
+                } else if let Some(t) =
+                    relation_change_conflict(db, namespace, &rows, &rel_hits, i, j, sim)
+                {
+                    triggers.push(t);
                 } else {
                     triggers.push(Trigger {
                         trigger_type: "redundancy".to_string(),
@@ -595,11 +605,9 @@ fn check_redundancy_in_namespace(
 
             if sim > cat_threshold && sim <= threshold {
                 // Same index as the first pass: no query per token pair.
-                if let Some((cat_name, token_a, token_b)) = check_substitution_category_pair(
-                    &substitution_pairs,
-                    &word_sets[i],
-                    &word_sets[j],
-                ) {
+                if let Some((cat_name, token_a, token_b)) =
+                    substitution.check(&word_sets[i], &word_sets[j], &rel_hits[i], &rel_hits[j])
+                {
                     let reason = format!(
                         "{} substitution: '{}' vs '{}' (similarity={:.0}%, rid_a={}, rid_b={})",
                         cat_name,
@@ -653,6 +661,10 @@ fn check_redundancy_in_namespace(
                         suggested_action: "review_conflict".to_string(),
                         context,
                     });
+                } else if let Some(t) =
+                    relation_change_conflict(db, namespace, &rows, &rel_hits, i, j, sim)
+                {
+                    triggers.push(t);
                 }
             }
         }
@@ -1367,26 +1379,40 @@ fn tokenize_words(text: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// All substitution pairs that can conflict, loaded once.
+/// All substitution pairs of categories stored as `exclusive`, loaded once.
 ///
 /// Keyed by `(token_a, token_b)`; the value is the category name. 894 rows on
-/// the production store, so the whole set is cheaper than one query.
+/// the production store, so the whole set is cheaper than one query. The
+/// redundancy check reads [`SubstitutionIndex`], which applies the relation
+/// registry's category modes on top of this.
+#[cfg(test)]
 fn load_substitution_pairs(
     conn: &rusqlite::Connection,
 ) -> Result<std::collections::HashMap<(String, String), String>> {
+    Ok(load_substitution_pairs_with_modes(conn)?
+        .into_iter()
+        .filter(|(_, (_, mode))| mode == "exclusive")
+        .map(|(k, (cat, _))| (k, cat))
+        .collect())
+}
+
+/// Every active substitution pair with its category name and STORED mode.
+fn load_substitution_pairs_with_modes(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<(String, String), (String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT m1.token_normalized, m2.token_normalized, c.name
+        "SELECT m1.token_normalized, m2.token_normalized, c.name, c.conflict_mode
          FROM substitution_members m1
          JOIN substitution_members m2 ON m1.category_id = m2.category_id
          JOIN substitution_categories c ON c.id = m1.category_id
          WHERE m1.status = 'active' AND m2.status = 'active'
            AND m1.confidence >= 0.6 AND m2.confidence >= 0.6
-           AND c.status = 'active' AND c.conflict_mode = 'exclusive'",
+           AND c.status = 'active'",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
             (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-            row.get::<_, String>(2)?,
+            (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
         ))
     })?;
     let mut out = std::collections::HashMap::new();
@@ -1396,13 +1422,203 @@ fn load_substitution_pairs(
     Ok(out)
 }
 
+/// The substitution pairs that may conflict, with each category's effective
+/// mode: the relation registry's mode when it names the category, otherwise
+/// the stored one (`exclusive` conflicts, anything else does not).
+struct SubstitutionIndex {
+    pairs: std::collections::HashMap<(String, String), String>,
+    relational: std::collections::HashSet<String>,
+}
+
+impl SubstitutionIndex {
+    fn load(
+        conn: &rusqlite::Connection,
+        registry: &crate::relation_registry::RelationRegistry,
+    ) -> Result<Self> {
+        use crate::relation_registry::CategoryMode;
+        let mut pairs = std::collections::HashMap::new();
+        let mut relational = std::collections::HashSet::new();
+        for (key, (cat, stored)) in load_substitution_pairs_with_modes(conn)? {
+            let mode = match registry.category_mode(&cat) {
+                Some(m) => m,
+                None if stored == "exclusive" => CategoryMode::Exclusive,
+                None => continue,
+            };
+            match mode {
+                CategoryMode::Multi => continue,
+                CategoryMode::Relational => {
+                    relational.insert(cat.clone());
+                }
+                CategoryMode::Exclusive => {}
+            }
+            pairs.insert(key, cat);
+        }
+        Ok(Self { pairs, relational })
+    }
+
+    /// The first differing substitution pair under the effective modes: a
+    /// `relational` category's swap counts only when both tokens are the
+    /// object of the same single-valued relation cue with compatible
+    /// subjects ("lives in Denver" / "moved to Austin" — not "we use Python"
+    /// / "we also use Rust").
+    fn check(
+        &self,
+        words_a: &std::collections::HashSet<String>,
+        words_b: &std::collections::HashSet<String>,
+        hits_a: &[crate::relation_registry::RelationHit],
+        hits_b: &[crate::relation_registry::RelationHit],
+    ) -> Option<(String, String, String)> {
+        differing_substitution_pairs(&self.pairs, words_a, words_b)
+            .into_iter()
+            .find(|(ta, tb, cat)| {
+                !self.relational.contains(*cat)
+                    || hits_a.iter().any(|ha| {
+                        ha.object == **ta
+                            && hits_b.iter().any(|hb| {
+                                hb.object == **tb
+                                    && hb.relation == ha.relation
+                                    && ha.subject.compatible(&hb.subject)
+                            })
+                    })
+            })
+            .map(|(ta, tb, cat)| (cat.clone(), ta.clone(), tb.clone()))
+    }
+}
+
+/// Do both records already carry a positive claim on a single-valued relation?
+fn claims_cover_pair(db: &YantrikDB, rid_a: &str, rid_b: &str) -> Result<bool> {
+    let functional_in = db.relation_registry().functional_sql_list();
+    let sql = format!(
+        "SELECT COUNT(DISTINCT source_memory_rid) FROM claims \
+         WHERE source_memory_rid IN (?1, ?2) AND tombstoned = 0 AND polarity = 1 \
+           AND rel_type IN ({functional_in})"
+    );
+    let conn = db.conn();
+    let n: i64 = conn.query_row(&sql, params![rid_a, rid_b], |r| r.get(0))?;
+    Ok(n == 2)
+}
+
+/// A single-valued relation whose object changed between two similar texts
+/// ("I live in Denver" → "I moved to Austin"; "CT128 runs 0.27" → "CT128 is
+/// now on 0.28"). The relation registry supplies the cues; with no cue in
+/// both texts this never fires.
+///
+/// Ordered: `memory_a` is the OLDER record and `memory_b` the newer one, and
+/// the reason names the newer value as the likely successor. Nothing is
+/// resolved here — supersession stays an explicit act.
+fn relation_change_conflict(
+    db: &YantrikDB,
+    namespace: &str,
+    rows: &[(String, String, Vec<u8>)],
+    rel_hits: &[Vec<crate::relation_registry::RelationHit>],
+    i: usize,
+    j: usize,
+    sim: f64,
+) -> Option<Trigger> {
+    // Rows are newest first: `i < j` means row i is the newer record.
+    let (old, new) = if i < j { (j, i) } else { (i, j) };
+    let (h_old, h_new) =
+        crate::relation_registry::conflicting_hits(&rel_hits[old], &rel_hits[new])?;
+    // The claims layer owns pairs it can see: when both records already carry
+    // a single-valued claim, `scan_claim_conflicts` will judge them with
+    // subject, relation and validity windows — a text-level row created first
+    // would pre-empt that richer conflict (one conflict per memory pair). The
+    // text layer is for what the claims layer cannot mint, chiefly first-
+    // person facts ("I moved to Austin"), which never become claim subjects.
+    match claims_cover_pair(db, &rows[old].0, &rows[new].0) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "relation change: claim coverage check failed");
+            return None;
+        }
+    }
+    let subject = match &h_new.subject {
+        crate::relation_registry::CueSubject::Named(n) => n.clone(),
+        _ => match &h_old.subject {
+            crate::relation_registry::CueSubject::Named(n) => n.clone(),
+            crate::relation_registry::CueSubject::SelfRef => "self".to_string(),
+            _ => match h_new.subject {
+                crate::relation_registry::CueSubject::SelfRef => "self".to_string(),
+                _ => String::new(),
+            },
+        },
+    };
+    let change_cue = h_new.change_cue;
+    let reason = format!(
+        "{} changed: '{}' -> '{}' (newer likely supersedes{}; similarity={:.0}%, rid_a={}, rid_b={})",
+        h_new.relation,
+        h_old.object,
+        h_new.object,
+        if change_cue { ", change cue" } else { "" },
+        sim * 100.0,
+        rows[old].0,
+        rows[new].0
+    );
+    let _ = crate::conflict::create_conflict_if_absent(
+        db,
+        &crate::types::ConflictType::IdentityFact,
+        &rows[old].0,
+        &rows[new].0,
+        if subject.is_empty() {
+            None
+        } else {
+            Some(subject.as_str())
+        },
+        Some(h_new.relation.as_str()),
+        &reason,
+    );
+    let mut context = HashMap::new();
+    context.insert("text_a".to_string(), serde_json::json!(rows[old].1));
+    context.insert("text_b".to_string(), serde_json::json!(rows[new].1));
+    context.insert(
+        "snippet_a".to_string(),
+        serde_json::json!(snippet_for_trigger(&rows[old].1)),
+    );
+    context.insert(
+        "snippet_b".to_string(),
+        serde_json::json!(snippet_for_trigger(&rows[new].1)),
+    );
+    context.insert("similarity".to_string(), serde_json::json!(sim));
+    context.insert("rid_a".to_string(), serde_json::json!(rows[old].0));
+    context.insert("rid_b".to_string(), serde_json::json!(rows[new].0));
+    context.insert("scope".to_string(), serde_json::json!("namespace"));
+    context.insert("namespace".to_string(), serde_json::json!(namespace));
+    context.insert("relation".to_string(), serde_json::json!(h_new.relation));
+    context.insert("value_old".to_string(), serde_json::json!(h_old.object));
+    context.insert("value_new".to_string(), serde_json::json!(h_new.object));
+    context.insert("change_cue".to_string(), serde_json::json!(change_cue));
+    Some(Trigger {
+        trigger_type: "potential_conflict".to_string(),
+        reason,
+        urgency: sim,
+        source_rids: vec![rows[old].0.clone(), rows[new].0.clone()],
+        suggested_action: "review_conflict".to_string(),
+        context,
+    })
+}
+
 /// Check if two memory texts differ by tokens in the same substitution category.
 /// Returns (category_name, token_a, token_b) if a match is found.
+#[cfg(test)]
 fn check_substitution_category_pair(
     pairs: &std::collections::HashMap<(String, String), String>,
     words_a: &std::collections::HashSet<String>,
     words_b: &std::collections::HashSet<String>,
 ) -> Option<(String, String, String)> {
+    differing_substitution_pairs(pairs, words_a, words_b)
+        .into_iter()
+        .next()
+        .map(|(ta, tb, cat)| (cat.clone(), ta.clone(), tb.clone()))
+}
+
+/// Every substitution pair whose first token occurs only in A and second only
+/// in B, sorted, as `(token_a, token_b, category)`.
+fn differing_substitution_pairs<'p>(
+    pairs: &'p std::collections::HashMap<(String, String), String>,
+    words_a: &std::collections::HashSet<String>,
+    words_b: &std::collections::HashSet<String>,
+) -> Vec<(&'p String, &'p String, &'p String)> {
     // Iterate the substitution pairs, not the token cross-product.
     //
     // The old form built `diff_a x diff_b` and probed each combination: two ADR
@@ -1430,10 +1646,7 @@ fn check_substitution_category_pair(
         .map(|((ta, tb), cat)| (ta, tb, cat))
         .collect();
     hits.sort();
-    if let Some((ta, tb, cat_name)) = hits.into_iter().next() {
-        return Some((cat_name.clone(), ta.clone(), tb.clone()));
-    }
-    None
+    hits
 }
 
 #[cfg(test)]
@@ -2969,5 +3182,217 @@ mod namespace_scope_tests {
             vec!["alpha".to_string(), "beta".to_string()],
             "each namespace gets its own trigger, labelled"
         );
+    }
+}
+
+#[cfg(test)]
+mod relation_aware_substitution_tests {
+    use super::*;
+    use crate::engine::YantrikDB;
+
+    /// Identical vectors: every pair is above both similarity thresholds, so
+    /// only the text rules decide.
+    const EMB: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    fn rec_at(db: &YantrikDB, text: &str, at: f64) -> String {
+        db.record_with_idempotency(
+            text,
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &EMB,
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+            None,
+            Some(at),
+        )
+        .unwrap()
+    }
+
+    fn conflicts(db: &YantrikDB) -> Vec<crate::types::Conflict> {
+        db.get_conflicts(None, None, None, None, None, 100).unwrap()
+    }
+
+    fn set_category_mode(db: &YantrikDB, category: &str, mode: &str) {
+        db.load_relation_registry_json(&format!(
+            r#"{{"categories":[{{"name":"{category}","mode":"{mode}"}}]}}"#
+        ))
+        .unwrap();
+    }
+
+    /// Many-valued usage is not a contradiction: a `relational` category
+    /// needs a single-valued relation cue, and "use" is not one.
+    #[test]
+    fn many_valued_usage_is_not_flagged() {
+        // The built-in default alone: the seeded categories are `relational`.
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        rec_at(&db, "We use Python for the data pipeline", 1_000.0);
+        rec_at(&db, "We also use Rust for the data pipeline", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        assert!(conflicts(&db).is_empty(), "{:?}", conflicts(&db));
+    }
+
+    /// Control for the test above: forcing the category back to `exclusive`
+    /// flags the very same pair, so the mode is what suppresses it.
+    #[test]
+    fn exclusive_override_restores_context_free_flags() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        set_category_mode(&db, "programming_languages", "exclusive");
+        rec_at(&db, "We use Python for the data pipeline", 1_000.0);
+        rec_at(&db, "We also use Rust for the data pipeline", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0]
+            .detection_reason
+            .contains("programming_languages substitution"));
+    }
+
+    /// Control for the test above: a category no registry names keeps its
+    /// stored `exclusive` mode, so a context-free swap IS still flagged —
+    /// unknown means today's behaviour.
+    #[test]
+    fn unknown_category_keeps_its_stored_mode() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO substitution_categories
+                 (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)
+                 VALUES ('cat-c', 'learned_colour', 'exclusive', 'active', 0.0, 0.0, x'00', 'test')",
+                [],
+            )
+            .unwrap();
+            for tok in ["teal", "mauve"] {
+                conn.execute(
+                    "INSERT INTO substitution_members
+                     (id, category_id, token_normalized, token_display, confidence, source,
+                      status, created_at, updated_at, hlc, origin_actor)
+                     VALUES (?1, 'cat-c', ?2, ?2, 0.9, 'test', 'active', 0.0, 0.0, x'00', 'test')",
+                    rusqlite::params![format!("m_{tok}"), tok],
+                )
+                .unwrap();
+            }
+        }
+        rec_at(&db, "We painted the hallway teal last spring", 1_000.0);
+        rec_at(&db, "We painted the hallway mauve last spring", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0]
+            .detection_reason
+            .contains("learned_colour substitution"));
+    }
+
+    #[test]
+    fn multi_category_never_conflicts() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        set_category_mode(&db, "programming_languages", "multi");
+        rec_at(&db, "My team lives in Python land", 1_000.0);
+        rec_at(&db, "My team lives in Rust land", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        // "lives in python" vs "lives in rust" is still a relation change on
+        // the text layer; the category itself contributes nothing.
+        assert!(conflicts(&db)
+            .iter()
+            .all(|c| !c.detection_reason.contains("substitution")));
+    }
+
+    /// A `relational` category's swap counts when both tokens are objects of
+    /// the same single-valued cue.
+    #[test]
+    fn relational_category_fires_under_a_single_valued_cue() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        set_category_mode(&db, "cloud_providers", "relational");
+        rec_at(&db, "Our API is pinned to AWS", 1_000.0);
+        rec_at(&db, "Our API is pinned to Azure", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0]
+            .detection_reason
+            .contains("cloud_providers substitution"));
+    }
+
+    /// A single-valued change is flagged and ordered: memory_a is the older
+    /// record, memory_b the newer one.
+    #[test]
+    fn residence_change_is_flagged_oldest_first() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let old = rec_at(&db, "I live in Denver with my two cats", 1_000.0);
+        let new = rec_at(&db, "I moved to Austin with my two cats", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].memory_a, old, "older record first");
+        assert_eq!(c[0].memory_b, new, "newer record second");
+        assert_eq!(c[0].rel_type.as_deref(), Some("lives_in"));
+        assert_eq!(c[0].entity.as_deref(), Some("self"));
+        assert!(
+            c[0].detection_reason
+                .contains("lives_in changed: 'denver' -> 'austin'"),
+            "{}",
+            c[0].detection_reason
+        );
+        assert!(c[0].detection_reason.contains("change cue"));
+    }
+
+    /// Order comes from created_at, not from insertion order.
+    #[test]
+    fn ordering_follows_created_at_not_insertion() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let new = rec_at(&db, "CT128 is now on 0.28 after the upgrade", 2_000.0);
+        let old = rec_at(&db, "CT128 runs 0.27 after the upgrade", 1_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(
+            (c[0].memory_a.as_str(), c[0].memory_b.as_str()),
+            (old.as_str(), new.as_str())
+        );
+        assert!(c[0]
+            .detection_reason
+            .contains("runs changed: '0.27' -> '0.28'"));
+    }
+
+    #[test]
+    fn different_subjects_or_same_value_are_not_flagged() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        rec_at(&db, "I live in Denver these days", 1_000.0);
+        rec_at(&db, "My sister lives in Boston these days", 2_000.0);
+        rec_at(&db, "I still live in Denver these days", 3_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        assert!(conflicts(&db).is_empty(), "{:?}", conflicts(&db));
+    }
+
+    /// A relation the registry does not know produces nothing on the text
+    /// layer; plugging it in turns the same pair into a conflict.
+    #[test]
+    fn plugged_relation_extends_the_text_layer() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        rec_at(&db, "I work at Initech on the payments team", 1_000.0);
+        rec_at(&db, "I work at Globex on the payments team", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        assert!(
+            conflicts(&db).is_empty(),
+            "works_at is multi-valued by default"
+        );
+
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.load_relation_registry_json(
+            r#"{"relations":[{"name":"works_at","cardinality":"single","aliases":["work at"]}]}"#,
+        )
+        .unwrap();
+        rec_at(&db, "I work at Initech on the payments team", 1_000.0);
+        rec_at(&db, "I work at Globex on the payments team", 2_000.0);
+        check_redundancy(&db, 0.85).unwrap();
+        let c = conflicts(&db);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].rel_type.as_deref(), Some("works_at"));
     }
 }

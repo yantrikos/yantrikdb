@@ -1510,7 +1510,7 @@ const RELATION_PATTERNS: &[(&[&str], &str)] = &[
     // and 877 of them came from "runs" — "CT128 runs 0.15.2", "the compactor
     // runs every 100 ms". On an engineering corpus "runs" means EXECUTES /
     // IS AT VERSION, which is exactly the functional relation the claim
-    // scanner already models as `runs` (FUNCTIONAL_REL_TYPES: runs,
+    // scanner already models as `runs` (functional in the relation registry: runs,
     // runs_version) for succession detection. Minting those as `leads`
     // produced the dominant junk edge class the claim-chain would follow.
     (&["leads", "heads", "manages", "directs"], "leads"),

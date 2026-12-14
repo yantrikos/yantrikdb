@@ -17,7 +17,7 @@
 //! contradictions, and no tuning makes a word-set diff a contradiction test,
 //! so that path was REMOVED, not patched. The remaining ten were multi-valued
 //! relations walked pairwise, phantom subjects, and self-conflicts — each now
-//! blocked structurally (see [`FUNCTIONAL_REL_TYPES`], [`subject_admissible`],
+//! blocked structurally (see [`is_functional_relation`], [`subject_admissible`],
 //! [`conflict_pair_eligible`]).
 
 use rusqlite::{params, OptionalExtension};
@@ -65,54 +65,20 @@ fn classify_conflict(rel_type: &str) -> ConflictType {
 /// "leads") walked pairwise, O(n²) — one "Pranab created {four projects}"
 /// fact alone generated five conflicts.
 ///
-/// Deliberately conservative: a missed conflict costs one review; a false one
-/// erodes trust in every flag. The set covers the four families the labeled
-/// set names as genuinely functional — version-of, located-at,
-/// current-state, is-the-current — and grows only with evidence. Notably
-/// ABSENT: "created", "founded", "leads", "acquired", "works_at", "likes" —
-/// all legitimately many-valued (or, for "leads", known extraction junk).
-const FUNCTIONAL_REL_TYPES: &[&str] = &[
-    // Copular attribute claims — attribute_claims.rs mints rel = "is" for
-    // "<subject> is <value>" ("brand color is blue" → "is now green").
-    "is",
-    // version-of
-    "runs",
-    "runs_version",
-    "is_at_version",
-    "version_of",
-    "schema_version",
-    "pinned_to",
-    "pin_range",
-    // located-at
-    "located_at",
-    "located_in",
-    "based_in",
-    "lives_in",
-    "hometown",
-    "born_in",
-    "headquartered_in",
-    // current-state
-    "current_state",
-    "deployed_state",
-    "released_state",
-    // is-the-current (role identity: one CEO, one parent company, one spouse)
-    "ceo_of",
-    "cto_of",
-    "cfo_of",
-    "married_to",
-    "spouse",
-    "subsidiary_of",
-    // single-valued personal identity facts
-    "birthday",
-    "age",
-    "email",
-    "phone",
-    "full_name",
-];
-
-/// Is this relation single-valued (and therefore able to conflict)?
-fn is_functional_relation(rel_type: &str) -> bool {
-    FUNCTIONAL_REL_TYPES.contains(&rel_type)
+/// The set lives in the relation registry ([`crate::relation_registry`]): the
+/// built-in default (`knowledge/relations.default.json`) holds exactly the
+/// list that used to be hard-coded here — version-of, located-at,
+/// current-state, is-the-current, and single-valued identity facts — and a
+/// host can plug more relations from data. Deliberately conservative: a
+/// missed conflict costs one review; a false one erodes trust in every flag.
+/// Notably ABSENT from the default: "created", "founded", "leads",
+/// "acquired", "works_at", "likes" — all legitimately many-valued (or, for
+/// "leads", known extraction junk).
+fn is_functional_relation(
+    registry: &crate::relation_registry::RelationRegistry,
+    rel_type: &str,
+) -> bool {
+    registry.is_functional(rel_type)
 }
 
 /// Can this name anchor a conflict as a claim subject?
@@ -760,7 +726,7 @@ struct ClaimPairCandidate {
 /// entities or word bags. Gates, in order:
 ///
 /// - **Functional relations only.** A pair fires only when the relation is in
-///   [`FUNCTIONAL_REL_TYPES`] (single-valued); everything else is multi-valued
+///   the relation registry (single-valued); everything else is multi-valued
 ///   by default and distinct objects are just distinct facts. A relation
 ///   policy can additionally SUPPRESS (`overlap_allowed = 1`) but no longer
 ///   ADMITS a relation the functional model excludes — the seeded `leads`
@@ -784,11 +750,8 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
     // Only positive, asserted/reported claims on FUNCTIONAL relations
     // participate — filtering in SQL keeps multi-valued junk from crowding
     // real candidates out of the LIMIT window.
-    let functional_in = FUNCTIONAL_REL_TYPES
-        .iter()
-        .map(|r| format!("'{r}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let registry = db.relation_registry();
+    let functional_in = registry.functional_sql_list();
 
     let candidates: Vec<ClaimPairCandidate> = {
         let conn = db.conn();
@@ -854,7 +817,7 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
         }
 
         // Defense in depth: the SQL already filters to functional relations.
-        if !is_functional_relation(&c.rel_type) {
+        if !is_functional_relation(&registry, &c.rel_type) {
             continue;
         }
 
