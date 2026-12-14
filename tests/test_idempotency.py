@@ -146,6 +146,7 @@ class TestTypedExceptions:
             "InvalidIdempotencyKey",
             "ProvenanceInconsistent",
             "RecallContended",
+            "WriteExceedsDeltaCapacity",
         ):
             cls = getattr(y, name)
             assert issubclass(cls, RuntimeError), name

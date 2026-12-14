@@ -17,6 +17,10 @@ fn _yantrikdb_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `except RuntimeError:` handlers keep working; new code branches on type.
     m.add("Backpressure", m.py().get_type::<py_errors::Backpressure>())?;
     m.add(
+        "WriteExceedsDeltaCapacity",
+        m.py().get_type::<py_errors::WriteExceedsDeltaCapacity>(),
+    )?;
+    m.add(
         "CorrectionDeferredDuringReembed",
         m.py()
             .get_type::<py_errors::CorrectionDeferredDuringReembed>(),

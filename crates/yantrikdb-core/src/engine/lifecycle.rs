@@ -1725,6 +1725,20 @@ impl YantrikDB {
             // violation — and constructing the guard below over an entry this
             // call does not own would let a failure path remove another
             // write's published vector (4a.6d-3, sol r1 finding 1).
+            //
+            // #415: the vector and its windows reserve together; a set larger
+            // than the delta can ever hold is refused as non-retryable before
+            // the first reservation, not reported as Backpressure forever.
+            if let Err(e) = state_for_commit
+                .vec_index
+                .ensure_fits("correct", 1 + new_chunks.len())
+            {
+                drop(_epoch);
+                drop(tx_slot);
+                drop(conn);
+                drop(sync_guard);
+                return Err(e);
+            }
             match state_for_commit.vec_index.append_reserved(
                 rid.to_string(),
                 new_embedding.clone(),
@@ -2433,6 +2447,15 @@ impl YantrikDB {
             // (rid, seq) entry — an invariant violation; constructing the
             // guard over an entry this call does not own would let a failure
             // path remove another write's published vector (4a.6d-3).
+            //
+            // #415: the vector and its windows reserve together; a set larger
+            // than this node's delta can ever hold is a permanent refusal,
+            // not Backpressure.
+            if new_vec.is_some() {
+                state
+                    .vec_index
+                    .ensure_fits("apply correction", 1 + new_chunks.len())?;
+            }
             let seq_new = if let Some(v) = &new_vec {
                 let s = self
                     .vec_seq

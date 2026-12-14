@@ -813,6 +813,12 @@ impl YantrikDB {
             }
         }
 
+        // #415: the record and its chunk windows are reserved together, so a
+        // write needing more slots than the delta can ever hold is refused
+        // as non-retryable here, after the duplicate probe (a hit writes
+        // nothing) and before the retryable admission checks below.
+        state.vec_index.ensure_fits("record", 1 + chunks.len())?;
+
         // THE authoritative admission check: under the lock, before the
         // reservation and before any durable write. The pre-lock check above is a
         // TOCTOU on its own (sol 4a.6a finding 1) — at MAX_PENDING_OPS-1, N
@@ -1705,6 +1711,17 @@ impl YantrikDB {
             // minted under the conn lock for the same reason record() mints
             // there: search resolves a rid to its HIGHEST seq, so minting must
             // serialize with the commits that act on it.
+            //
+            // #415: the whole batch reserves at once and reserved entries
+            // cannot be compacted, so more fresh slots than `delta_max` can
+            // NEVER fit. That used to surface as Backpressure on reservation
+            // delta_max + 1, on every retry, forever. Refuse it here as
+            // non-retryable, counting only the items that write (hits and
+            // aliases reserve nothing), after the locked probe settled them.
+            let writing = (0..n)
+                .filter(|&i| resolved[i].is_none() && alias_of[i].is_none())
+                .count();
+            state.vec_index.ensure_fits("record_batch", writing)?;
             for (i, input) in inputs.iter().enumerate() {
                 if resolved[i].is_some() || alias_of[i].is_some() {
                     continue;

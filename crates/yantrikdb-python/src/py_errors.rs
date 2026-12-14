@@ -8,6 +8,8 @@
 //!
 //! - retryable-later: `Backpressure`, `CorrectionDeferredDuringReembed`,
 //!   `BatchDeferredDuringReembed`
+//! - never-retryable as-is: `WriteExceedsDeltaCapacity` (#415: the write
+//!   needs more vector slots than the engine can ever hold; split it)
 //! - caller-decision: `IdempotencyConflict` (the message carries the existing
 //!   rid — the first write's content stands), `InvalidIdempotencyKey`,
 //!   `ProvenanceInconsistent`
@@ -26,6 +28,19 @@ create_exception!(
     "The engine is saturated (pending-op queue or delta capacity); nothing \
      was written. Retryable: back off and reissue the identical call. Keyed \
      duplicate retries resolve even under saturation."
+);
+
+create_exception!(
+    yantrikdb,
+    WriteExceedsDeltaCapacity,
+    PyRuntimeError,
+    "One write needs more fresh vector slots than the engine's delta tier can \
+     EVER hold (delta_max, set by YANTRIKDB_DELTA_MAX; default 256), so it can \
+     never fit and nothing was written. NOT retryable: the identical call \
+     fails identically. Split the batch into writes of at most delta_max \
+     items (the message names both numbers), or raise YANTRIKDB_DELTA_MAX. \
+     Deliberately not a subclass of Backpressure, so a retry-on-Backpressure \
+     loop stops instead of spinning (#415)."
 );
 
 create_exception!(

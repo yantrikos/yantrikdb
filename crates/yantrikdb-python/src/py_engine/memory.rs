@@ -1599,6 +1599,11 @@ impl PyYantrikDB {
     /// after every item has been read, with the GIL released (#271). So if
     /// item 3 has a bad argument and the engine cannot embed item 1, the
     /// argument error is the one reported. Either way nothing is recorded.
+    ///
+    /// A batch whose new items exceed the engine's delta capacity
+    /// (`YANTRIKDB_DELTA_MAX`, default 256) can never fit and raises
+    /// `WriteExceedsDeltaCapacity`, which is not retryable: split it.
+    /// `Backpressure` means the batch fits once the engine drains; retry.
     fn record_batch(
         slf: &Bound<'_, Self>,
         inputs: Vec<Bound<'_, PyDict>>,

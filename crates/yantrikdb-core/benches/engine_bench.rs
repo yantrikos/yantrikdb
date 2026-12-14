@@ -77,16 +77,27 @@ fn record_or_wait(
     }
 }
 
+/// Writes in parts of at most `delta_max` records, as a client must: one
+/// batch reserves all its vector slots at once, so a larger one can never
+/// fit and is refused with `WriteExceedsDeltaCapacity` (#415). The 500- and
+/// 1,000-record benches therefore measure two or four calls.
 fn record_batch_or_wait(db: &YantrikDB, inputs: &[RecordInput]) -> Vec<String> {
-    loop {
-        match db.record_batch(inputs) {
-            Ok(rids) => return rids,
-            Err(YantrikDbError::Backpressure { retry_after_ms, .. }) => {
-                std::thread::sleep(Duration::from_millis(retry_after_ms.max(1)));
+    let mut rids = Vec::with_capacity(inputs.len());
+    for part in inputs.chunks(db.delta_max().max(1)) {
+        loop {
+            match db.record_batch(part) {
+                Ok(r) => {
+                    rids.extend(r);
+                    break;
+                }
+                Err(YantrikDbError::Backpressure { retry_after_ms, .. }) => {
+                    std::thread::sleep(Duration::from_millis(retry_after_ms.max(1)));
+                }
+                Err(e) => panic!("bench record_batch failed: {e}"),
             }
-            Err(e) => panic!("bench record_batch failed: {e}"),
         }
     }
+    rids
 }
 
 fn seed_db(db: &YantrikDB, n: usize, dim: usize) {

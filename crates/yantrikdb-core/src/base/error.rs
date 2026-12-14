@@ -294,6 +294,32 @@ pub enum YantrikDbError {
         retry_after_ms: u64,
     },
 
+    /// One atomic write needs more fresh vector slots than the delta tier
+    /// can EVER hold, so waiting cannot help (#415). **Not retryable.**
+    ///
+    /// A write reserves its delta slots all at once before it commits: one
+    /// per written item of a `record_batch`, or one for a record plus one
+    /// per chunk window. Reserved entries are unpublished, so compaction
+    /// cannot drain them, and the most a single write can ever get is the
+    /// whole of an empty delta (`delta_max`). A write needing more used to
+    /// get [`Self::Backpressure`] with a retry hint, and a caller that
+    /// obeyed it looped forever. Nothing was written.
+    ///
+    /// Caller policy: split the batch into writes of at most `max` items,
+    /// or raise `YANTRIKDB_DELTA_MAX`. Ordinary saturation, where the write
+    /// would fit once the compactor drains the delta, stays `Backpressure`.
+    #[error(
+        "{op} needs {needed} fresh vector slots in one atomic write, but the delta tier \
+         holds at most {max} (delta_max, set by YANTRIKDB_DELTA_MAX), so it can never fit \
+         and retrying will not help. Nothing was written. Split the batch into writes of \
+         at most {max} items, or raise YANTRIKDB_DELTA_MAX."
+    )]
+    WriteExceedsDeltaCapacity {
+        op: &'static str,
+        needed: usize,
+        max: usize,
+    },
+
     /// **v0.10 Item 3.** A text-changing `correct()` needs to re-embed and
     /// tombstone+append the vector, but a `db.reembed()` cutover is in
     /// flight (the write-router is in Queueing state), so the vector-index
