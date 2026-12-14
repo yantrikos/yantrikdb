@@ -311,6 +311,8 @@ class TestStats:
             # Issue #247: a failed integrity check is its own refusal.
             "integrity_tainted", "integrity_checks_unconfirmed_since_boot",
             "foreign_sqlite_detected_since_boot", "foreign_sqlite_refused_since_boot",
+            # Per-stage recall timers (stage timers PR).
+            "recall_stage_ms_since_boot", "recall_stage_calls_since_boot",
             # Provenance-origin census: explicitly verified records and
             # legacy/user-source rows without an explicit verification marker.
             "provenance_verified_records", "unverified_user_source_records",
