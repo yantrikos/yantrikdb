@@ -6,6 +6,7 @@ use crate::error::{Result, YantrikDbError};
 use crate::scoring;
 use crate::types::*;
 
+use super::stage_timer::RecallStage;
 use super::{now, TextMetadataRow, YantrikDB};
 
 /// Issue #46: how the final `recall()` top_k is ordered after MMR.
@@ -1065,8 +1066,8 @@ impl YantrikDB {
     /// Snapshotted earlier it would show a healthy vector lane and tell
     /// you nothing; later it would only show survivors again (a k=50
     /// survivors comparison once cleared a defect living at pool
-    /// positions 51–99). Explain is DEFAULT-LANE ONLY: `recall_profiled`
-    /// has no explain parameter, so it cannot silently return less.
+    /// positions 51–99). The report also carries `stage_ms`, the wall
+    /// time of each pipeline stage of this call.
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip(self, query_embedding), fields(top_k, expand_entities, namespace))]
     pub fn recall_explained(
@@ -1183,6 +1184,9 @@ impl YantrikDB {
         // a discarded one never assigns). None costs nothing.
         mut explain_sink: Option<&mut Option<crate::types::RecallExplain>>,
     ) -> Result<Option<(Vec<RecallResult>, crate::types::RetrievalLimits)>> {
+        // Per-stage wall time (engine/stage_timer.rs): one Instant per
+        // boundary, reported through explain and stats().
+        let mut timer = super::stage_timer::StageTimer::start();
         // Validate `order` upfront so callers get a clear error rather
         // than silently falling back to relevance when they typo a value.
         let recall_order = parse_recall_order(order)?;
@@ -1241,6 +1245,7 @@ impl YantrikDB {
         // the full recall path so the HNSW search sees the same
         // generation-anchored index every time it's queried within
         // this call.
+        timer.mark(RecallStage::Setup);
         let state = self.search_state.load_full();
         // Fetch a large pool so selective post-filters and MMR do not silently
         // underfill top_k. Namespace is the ordinary partition key, so making
@@ -1293,6 +1298,7 @@ impl YantrikDB {
             .into_iter()
             .map(|(rid, dist, _)| (rid, dist))
             .collect();
+        timer.mark(RecallStage::VectorSearch);
 
         let capture_inst = self as *const Self as usize;
         // v0.13.1 explain: lane-admission tracking. Rows created by lanes
@@ -1343,6 +1349,7 @@ impl YantrikDB {
             }
             // Explain must not be silently empty on this path: the vector
             // lane RAN and found nothing, and no pack was mounted — say so.
+            self.recall_stage_totals.add(&timer);
             if let Some(sink) = explain_sink.as_deref_mut() {
                 let mut lanes = std::collections::BTreeMap::new();
                 lanes.insert(
@@ -1361,6 +1368,7 @@ impl YantrikDB {
                     bm25_near_best_fraction: None,
                     lanes,
                     pool: Vec::new(),
+                    stage_ms: timer.to_ms_map(),
                 });
             }
             return Ok(Some((vec![], retrieval_limits)));
@@ -1501,6 +1509,7 @@ impl YantrikDB {
                 });
             }
         } // drop cache borrow
+        timer.mark(RecallStage::CacheScore);
 
         let explain_len_before_fallback = scored.len();
         // Step 2.5: High-importance memory fallback (similarity-gated)
@@ -1622,6 +1631,8 @@ impl YantrikDB {
                 }
             }
         }
+
+        timer.mark(RecallStage::ImportanceFallback);
 
         if explain_on {
             explain_fallback_rids.extend(
@@ -1757,6 +1768,8 @@ impl YantrikDB {
                 }
             }
         }
+
+        timer.mark(RecallStage::EventUniverse);
 
         // rid → per-query lexical strength from FTS5 bm25 ranks (fusion:
         // see engine/lexical.rs). Filled by the keyword lane below, read
@@ -2404,6 +2417,8 @@ impl YantrikDB {
             }
         }
 
+        timer.mark(RecallStage::Fts);
+
         // Step 1.6 (C4): the claims lane — retrieval reads the one store
         // that knows relation DIRECTION (engine/claims_lane.rs). Runs on
         // encrypted databases too; needs only query text + the graph
@@ -2424,6 +2439,8 @@ impl YantrikDB {
             ts,
             query_sentiment,
         )?;
+
+        timer.mark(RecallStage::Claims);
 
         let explain_len_before_valence = scored.len();
         // Step 2.7: Valence-based retrieval for emotional queries
@@ -2584,6 +2601,8 @@ impl YantrikDB {
                     .map(|r| r.rid.clone()),
             );
         }
+
+        timer.mark(RecallStage::Valence);
 
         // Step 2.9: Lexical rescue fallback
         //
@@ -2841,6 +2860,8 @@ impl YantrikDB {
                 }
             }
         }
+
+        timer.mark(RecallStage::LexicalRescue);
 
         // Step 3: Graph expansion (when enabled)
         if expand_entities {
@@ -3181,6 +3202,8 @@ impl YantrikDB {
             }
         }
 
+        timer.mark(RecallStage::Graph);
+
         // Step 3.45 (packs): merge candidates from mounted packs.
         //
         // Placed after host candidate generation and BEFORE the status
@@ -3229,6 +3252,8 @@ impl YantrikDB {
             }
         }
 
+        timer.mark(RecallStage::Packs);
+
         // Step 3.4 (v0.10 Item 1): status-led eligibility filter.
         //
         // Eligibility, not demotion: when the status read policy is
@@ -3247,6 +3272,8 @@ impl YantrikDB {
                 scored.retain(|r| !superseded.contains(&r.rid));
             }
         }
+
+        timer.mark(RecallStage::Superseded);
 
         // Step 3.5: Keyword slot reservation
         //
@@ -3327,6 +3354,7 @@ impl YantrikDB {
         // pre-MMR-truncation: the set that ENTERS final selection.
         // Earlier would show a healthy vector lane and tell you nothing;
         // later would only show survivors again.
+        timer.mark(RecallStage::Rank);
         let mut explain_report: Option<crate::types::RecallExplain> = None;
         if explain_on {
             let mut sim_order: Vec<usize> = (0..scored.len()).collect();
@@ -3539,8 +3567,10 @@ impl YantrikDB {
                 bm25_near_best_fraction,
                 lanes,
                 pool,
+                stage_ms: Default::default(),
             });
         }
+        timer.mark(RecallStage::Explain);
 
         // Novelty selection REPLACES MMR rather than composing with it.
         // They are two diversity mechanisms with different notions of
@@ -3683,6 +3713,8 @@ impl YantrikDB {
         // score-desc order untouched.
         apply_presentation_order(&mut scored, recall_order);
 
+        timer.mark(RecallStage::Select);
+
         // Step 5: Hydrate final top_k with text + metadata from SQLite
         let final_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
         let text_meta = {
@@ -3719,6 +3751,8 @@ impl YantrikDB {
             );
         }
 
+        timer.mark(RecallStage::Hydrate);
+
         // Step 5.5: snippet spans — report WHERE in each long record the
         // match lives. The vector layer's winning window is trusted only
         // for records with chunk vectors; everything else (FTS-sourced,
@@ -3738,6 +3772,8 @@ impl YantrikDB {
                 self.snippet_window(),
             );
         }
+
+        timer.mark(RecallStage::Snippets);
 
         // **v0.10 Item 3 seqlock recheck (sol r4).** Vector candidate
         // generation (above) and text hydration (just now) read different
@@ -3769,9 +3805,13 @@ impl YantrikDB {
             );
         }
 
+        timer.mark(RecallStage::SideEffects);
+
         if stamp {
             self.stamp_recall_results(&mut scored)?;
         }
+        timer.mark(RecallStage::Stamp);
+        self.recall_stage_totals.add(&timer);
 
         // v0.13.1 explain: mark survivors and hand the report through the
         // sink — on the success path only, AFTER the epoch recheck, so a
@@ -3783,6 +3823,7 @@ impl YantrikDB {
                 for row in &mut report.pool {
                     row.selected = selected.contains(row.rid.as_str());
                 }
+                report.stage_ms = timer.to_ms_map();
                 *sink = Some(report);
             }
         }
@@ -4522,1915 +4563,6 @@ impl YantrikDB {
             .retain(|r| !exclude.contains(r.rid.as_str()));
 
         Ok(response)
-    }
-
-    /// Profiled version of recall() that returns per-phase timing breakdown.
-    ///
-    /// Mirrors `recall()` exactly but wraps each phase in timing
-    /// instrumentation — including the v0.10 Item 3 correction seqlock
-    /// (sol r4): a thin retry wrapper around `recall_profiled_inner`.
-    #[cfg(feature = "profiling")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn recall_profiled(
-        &self,
-        query_embedding: &[f32],
-        top_k: usize,
-        time_window: Option<(f64, f64)>,
-        memory_type: Option<&str>,
-        include_consolidated: bool,
-        expand_entities: bool,
-        query_text: Option<&str>,
-        skip_reinforce: bool,
-        namespace: Option<&str>,
-        domain: Option<&str>,
-        source: Option<&str>,
-    ) -> Result<RecallProfiledResult> {
-        const MAX_ATTEMPTS: u32 = 8;
-        for attempt in 0..MAX_ATTEMPTS {
-            let Some(epoch0) = self.correction_epoch_even() else {
-                // Report attempts completed so far (sol r6: accurate count).
-                return Err(YantrikDbError::RecallContended { attempts: attempt });
-            };
-            if let Some(r) = self.recall_profiled_inner(
-                query_embedding,
-                top_k,
-                time_window,
-                memory_type,
-                include_consolidated,
-                expand_entities,
-                query_text,
-                skip_reinforce,
-                namespace,
-                domain,
-                source,
-                None, // certainty_min — the public profiled surface has no
-                // certainty param; None = no floor, matching recall()
-                // when the caller sets none.
-                epoch0,
-            )? {
-                return Ok(r);
-            }
-        }
-        Err(YantrikDbError::RecallContended {
-            attempts: MAX_ATTEMPTS,
-        })
-    }
-
-    #[cfg(feature = "profiling")]
-    #[allow(clippy::too_many_arguments)]
-    fn recall_profiled_inner(
-        &self,
-        query_embedding: &[f32],
-        top_k: usize,
-        time_window: Option<(f64, f64)>,
-        memory_type: Option<&str>,
-        include_consolidated: bool,
-        expand_entities: bool,
-        query_text: Option<&str>,
-        skip_reinforce: bool,
-        namespace: Option<&str>,
-        domain: Option<&str>,
-        source: Option<&str>,
-        // Added 2026-08-15: the 08-13 filter-integrity fix pasted
-        // passes_recall_filters(..certainty_min) calls into this copy while
-        // its signature never carried the parameter — the profiled build
-        // (--features profiling, built by no CI job) shipped uncompilable
-        // and stayed broken through several later commits. The duplicated
-        // pipeline receives fixes only when someone remembers; nothing
-        // checks. Until the copies are collapsed, profiling MUST be in CI.
-        certainty_min: Option<f64>,
-        epoch0: u64,
-    ) -> Result<Option<RecallProfiledResult>> {
-        use std::time::Instant;
-        let t_start = Instant::now();
-
-        let learned_weights = self.load_learned_weights()?;
-
-        let query_sentiment = query_text
-            .map(scoring::detect_query_sentiment)
-            .unwrap_or(0.0);
-
-        // ── Phase 1: Vector search (HNSW) ──
-        let t_vec = Instant::now();
-        let ts = now();
-        // **Issue #41 brainstorm-4 §1.** SearchState snapshot for the
-        // profiled-recall variant. Same generation-anchoring contract
-        // as `recall_ranked`.
-        let state = self.search_state.load_full();
-        let has_post_filters = time_window.is_some()
-            || memory_type.is_some()
-            || domain.is_some()
-            || source.is_some()
-            || certainty_min.is_some();
-        let fetch_plan = recall_fetch_plan(top_k, state.vec_index.len(), has_post_filters);
-        if fetch_plan.cap_bound {
-            self.note_recall_candidate_cap_bound(namespace);
-            tracing::debug!(
-                target: "yantrikdb::recall",
-                requested_top_k = top_k,
-                requested_candidates = fetch_plan.requested_candidates,
-                fetch_k = fetch_plan.fetch_k,
-                candidate_cap = fetch_plan.candidate_cap,
-                index_len = state.vec_index.len(),
-                has_post_filters,
-                profiled = true,
-                "recall candidate cap bound"
-            );
-        }
-        let fetch_k = fetch_plan.fetch_k;
-        // v0.9.3 contract gate — same as `recall` (profiled duplicate).
-        crate::validate::validate_embedding("recall_profiled", query_embedding, state.dim())?;
-        let vec_results = state
-            .vec_index
-            .search_with_windows(query_embedding, fetch_k)?;
-        // Mirrors recall(): winning chunk window per candidate for
-        // snippet-span stamping after hydration.
-        let mut win_by_rid: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::with_capacity(vec_results.len());
-        for (rid, _, w) in &vec_results {
-            win_by_rid.insert(rid.clone(), *w);
-        }
-        let vec_results: Vec<(String, f64)> = vec_results
-            .into_iter()
-            .map(|(rid, dist, _)| (rid, dist))
-            .collect();
-        let vec_search_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
-        let candidate_count = vec_results.len();
-
-        if vec_results.is_empty() {
-            // Validate the epoch even for an empty result (sol r6) — a
-            // successful recall is never returned during an unvalidated
-            // correction interval. On mismatch the wrapper retries.
-            if !self.correction_epoch_validate(epoch0) {
-                return Ok(None);
-            }
-            return Ok(Some(RecallProfiledResult {
-                results: vec![],
-                timings: RecallTimings {
-                    vec_search_ms,
-                    cache_score_ms: 0.0,
-                    fetch_ms: 0.0,
-                    scoring_ms: 0.0,
-                    graph_ms: 0.0,
-                    reinforce_ms: 0.0,
-                    sort_truncate_ms: 0.0,
-                    total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
-                    candidate_count: 0,
-                    graph_expansion_count: 0,
-                },
-            }));
-        }
-
-        // ── Phase 2: Score from in-memory cache ──
-        let t_cache_score = Instant::now();
-        let mut scored: Vec<RecallResult> = Vec::new();
-        {
-            let cache = self.scoring_cache.read();
-            for (rid, distance) in &vec_results {
-                let Some(row) = cache.get(rid) else { continue };
-
-                let status_ok = if include_consolidated {
-                    row.consolidation_status == "active"
-                        || row.consolidation_status == "consolidated"
-                } else {
-                    row.consolidation_status == "active"
-                };
-                if !status_ok {
-                    continue;
-                }
-                if let Some(mt) = memory_type {
-                    if row.memory_type != mt {
-                        continue;
-                    }
-                }
-                if let Some((start, end)) = time_window {
-                    if row.created_at < start || row.created_at > end {
-                        continue;
-                    }
-                }
-                if let Some(ns) = namespace {
-                    if row.namespace != ns {
-                        continue;
-                    }
-                }
-                if let Some(d) = domain {
-                    if row.domain != d {
-                        continue;
-                    }
-                }
-                if let Some(s) = source {
-                    if row.source != s {
-                        continue;
-                    }
-                }
-
-                let sim_score = (1.0 - distance).max(0.0);
-                let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                let age = ts - row.created_at;
-                let recency = scoring::recency_score(age);
-                let composite = scoring::adaptive_composite_score(
-                    sim_score,
-                    decay,
-                    recency,
-                    row.importance,
-                    row.valence,
-                    query_sentiment,
-                    &learned_weights,
-                );
-                let why = scoring::build_why(sim_score, recency, decay, row.valence);
-                let contributions = scoring::adaptive_contributions(
-                    sim_score,
-                    decay,
-                    recency,
-                    row.importance,
-                    &learned_weights,
-                );
-                let valence_multiplier = scoring::query_valence_boost(row.valence, query_sentiment);
-
-                scored.push(RecallResult {
-                    rid: rid.clone(),
-                    memory_type: row.memory_type.clone(),
-                    text: String::new(),
-                    created_at: row.created_at,
-                    importance: row.importance,
-                    valence: row.valence,
-                    score: composite,
-                    scores: ScoreBreakdown {
-                        similarity: sim_score,
-                        decay,
-                        recency,
-                        importance: row.importance,
-                        graph_proximity: 0.0,
-                        contributions,
-                        valence_multiplier,
-                    },
-                    why_retrieved: why,
-                    metadata: serde_json::Value::Null,
-                    namespace: row.namespace.clone(),
-                    certainty: row.certainty,
-                    domain: row.domain.clone(),
-                    source: row.source.clone(),
-                    emotional_state: row.emotional_state.clone(),
-                    current_status: Default::default(),
-                    superseded_by: None,
-                    disputed_with: Vec::new(),
-                    aged_last_verified: None,
-                    best_span: None,
-                    pack: None,
-                    event_time_min: None,
-                    event_time_max: None,
-                });
-            }
-        }
-        let cache_score_ms = t_cache_score.elapsed().as_secs_f64() * 1000.0;
-
-        // ── Phase 2.5: High-importance memory fallback (similarity-gated) ──
-        let t_fallback = Instant::now();
-        {
-            let total_memories = self.scoring_cache.read().len();
-            let high_imp_threshold = if total_memories > 5000 { 0.5 } else { 0.7 };
-            let min_sim_for_fallback = if total_memories > 5000 { 0.15 } else { 0.20 };
-            let existing_rids: std::collections::HashSet<&str> =
-                scored.iter().map(|r| r.rid.as_str()).collect();
-            let important_rids: Vec<String> = {
-                let cache = self.scoring_cache.read();
-                cache
-                    .iter()
-                    .filter(|(rid, row)| {
-                        // EIGHTH admission path. It listed most filters by hand
-                        // and omitted certainty_min, so a high-importance,
-                        // low-certainty row the vector pool missed could be
-                        // re-admitted against an explicit certainty floor.
-                        // One predicate, like every other lane.
-                        row.importance >= high_imp_threshold
-                            && !existing_rids.contains(rid.as_str())
-                            && passes_recall_filters(
-                                rid,
-                                row,
-                                include_consolidated,
-                                memory_type,
-                                time_window,
-                                namespace,
-                                domain,
-                                source,
-                                certainty_min,
-                                None,
-                            )
-                    })
-                    .map(|(rid, _)| rid.clone())
-                    .collect()
-            };
-
-            if !important_rids.is_empty() {
-                let rid_refs: Vec<&str> = important_rids.iter().map(|r| r.as_str()).collect();
-                let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
-                let cache = self.scoring_cache.read();
-                for rid in &important_rids {
-                    let Some(row) = cache.get(rid) else { continue };
-                    let Some(emb_blob) = emb_map.get(rid.as_str()) else {
-                        continue;
-                    };
-                    let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                    let sim_score =
-                        crate::consolidate::cosine_similarity(query_embedding, &mem_emb) as f64;
-                    if sim_score < min_sim_for_fallback {
-                        continue;
-                    }
-
-                    let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                    let age = ts - row.created_at;
-                    let recency = scoring::recency_score(age);
-                    let composite = scoring::adaptive_composite_score(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        row.valence,
-                        query_sentiment,
-                        &learned_weights,
-                    );
-                    let why = scoring::build_why(sim_score, recency, decay, row.valence);
-                    let contributions = scoring::adaptive_contributions(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        &learned_weights,
-                    );
-                    let valence_multiplier =
-                        scoring::query_valence_boost(row.valence, query_sentiment);
-
-                    scored.push(RecallResult {
-                        rid: rid.clone(),
-                        memory_type: row.memory_type.clone(),
-                        text: String::new(),
-                        created_at: row.created_at,
-                        importance: row.importance,
-                        valence: row.valence,
-                        score: composite,
-                        scores: ScoreBreakdown {
-                            similarity: sim_score,
-                            decay,
-                            recency,
-                            importance: row.importance,
-                            graph_proximity: 0.0,
-                            contributions,
-                            valence_multiplier,
-                        },
-                        why_retrieved: why,
-                        metadata: serde_json::Value::Null,
-                        namespace: row.namespace.clone(),
-                        certainty: row.certainty,
-                        domain: row.domain.clone(),
-                        source: row.source.clone(),
-                        emotional_state: row.emotional_state.clone(),
-                        current_status: Default::default(),
-                        superseded_by: None,
-                        disputed_with: Vec::new(),
-                        aged_last_verified: None,
-                        best_span: None,
-                        pack: None,
-                        event_time_min: None,
-                        event_time_max: None,
-                    });
-                }
-            }
-        }
-        let fallback_ms = t_fallback.elapsed().as_secs_f64() * 1000.0;
-
-        // ── Phase 1.5: FTS5 keyword fallback ──
-        // (mirrors recall() Step 1.5 — see comments there for full rationale)
-        let mut lex_by_rid: std::collections::HashMap<String, f64> =
-            std::collections::HashMap::new();
-        let t_fts = Instant::now();
-        if !self.is_encrypted() {
-            // Wired to tuning: YANTRIKDB_FTS_MIN_SIM (default 0.05). This was a
-            // local const while tuning parsed-and-fingerprinted the knob nobody
-            // read — the exact unwired-parameter failure tuning.rs exists to end.
-            let fts_min_sim: f64 = crate::base::tuning::tuning().fts_min_sim;
-
-            const STOPWORDS: &[&str] = &[
-                "a", "an", "the", "is", "are", "am", "was", "were", "be", "been", "what", "who",
-                "how", "when", "where", "which", "why", "do", "did", "does", "have", "has", "had",
-                "i", "me", "my", "mine", "we", "our", "you", "your", "to", "of", "in", "on", "at",
-                "by", "for", "with", "from", "about", "tell", "and", "or", "but", "not", "no",
-                "it", "its", "that", "this", "there", "s", "she", "her", "he", "his", "they",
-                "them", "most", "each", "any", "all", "every", "been", "being", "up", "out", "so",
-                "if", "than", "very", "just", "also",
-                // v0.9.3 accuracy work: function words that were slipping
-                // through and anchoring keyword_match boosts on unrelated
-                // memories (eval diagnosis: "during" in "what did we learn
-                // DURING the project?" boosted a memory-leak memory to rank 1
-                // while the actual lesson memories missed top-10 entirely).
-                "during", "while", "after", "before", "between", "into", "over", "under", "through",
-                "against", "within", "without", "us", "as", "then", "some", "more", "other",
-                "these", "those", "will", "would", "could", "should", "can", "may", "might",
-                "must", "shall", "get", "got", "make", "made", "let",
-            ];
-
-            {
-                if let Some(qt) = query_text {
-                    let raw_keywords: Vec<String> = qt
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|s| !s.is_empty() && s.len() > 1)
-                        .filter(|s| !STOPWORDS.contains(&s.to_lowercase().as_str()))
-                        .map(|s| s.to_string())
-                        .collect();
-
-                    // (mirrors recall() — see comments there for full rationale)
-                    let mut keywords: Vec<String> = {
-                        let gi = self.graph_index.read();
-                        let query_tokens = crate::graph::tokenize(qt);
-                        let matched = gi.entity_matches_query(&query_tokens);
-                        let person_matches: Vec<_> = matched
-                            .into_iter()
-                            .filter(|(_, etype, _)| etype == "person")
-                            .collect();
-                        if person_matches.is_empty() {
-                            raw_keywords
-                        } else {
-                            let person_tokens: std::collections::HashSet<String> = person_matches
-                                .into_iter()
-                                .flat_map(|(name, _, _)| {
-                                    let mut tokens = vec![name.to_lowercase()];
-                                    for token in name.split_whitespace() {
-                                        tokens.push(token.to_lowercase());
-                                    }
-                                    tokens
-                                })
-                                .collect();
-                            let filtered: Vec<String> = raw_keywords
-                                .iter()
-                                .filter(|kw| !person_tokens.contains(&kw.to_lowercase()))
-                                .cloned()
-                                .collect();
-                            if filtered.is_empty() {
-                                raw_keywords
-                            } else {
-                                filtered
-                            }
-                        }
-                    };
-
-                    // Entity-seeded FTS for group/aggregation queries (mirrors recall())
-                    {
-                        const GROUP_FTS_WORDS: &[&str] = &[
-                            "team",
-                            "group",
-                            "colleagues",
-                            "coworkers",
-                            "friends",
-                            "family",
-                            "staff",
-                            "members",
-                            "people",
-                        ];
-                        let qt_lower = qt.to_lowercase();
-                        if GROUP_FTS_WORDS.iter().any(|kw| qt_lower.contains(kw)) {
-                            let gi = self.graph_index.read();
-                            let query_tokens = crate::graph::tokenize(qt);
-                            let matched = gi.entity_matches_query(&query_tokens);
-                            if !matched.is_empty() {
-                                let seed_names: Vec<&str> =
-                                    matched.iter().map(|(n, _, _)| n.as_str()).collect();
-                                let expanded = gi.expand_bfs(&seed_names, 2, 30);
-                                let mut injected = 0usize;
-                                for (name, hops, _) in &expanded {
-                                    if *hops == 0 || injected >= 15 {
-                                        continue;
-                                    }
-                                    if gi.entity_type(name).map_or(false, |t| t == "person") {
-                                        for part in name.split_whitespace() {
-                                            if part.len() > 1
-                                                && !keywords
-                                                    .iter()
-                                                    .any(|k| k.eq_ignore_ascii_case(part))
-                                            {
-                                                keywords.push(part.to_string());
-                                            }
-                                        }
-                                        injected += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !keywords.is_empty() {
-                        // Build FTS5 query with AND conjunction (mirrors recall())
-                        let mut keyword_groups: Vec<String> = Vec::new();
-                        for kw in &keywords {
-                            let kw_lower = kw.to_lowercase();
-                            let mut parts: Vec<String> = Vec::new();
-                            parts.push(format!("\"{}\"", kw.replace('"', "")));
-                            if let Some(stem) = simple_stem(&kw_lower) {
-                                parts.push(format!("{}*", stem));
-                            }
-                            if let Some(alts) = irregular_verb_forms(&kw_lower) {
-                                for alt in alts {
-                                    parts.push(format!("\"{}\"", alt));
-                                }
-                            }
-                            keyword_groups.push(if parts.len() == 1 {
-                                parts[0].clone()
-                            } else {
-                                format!("({})", parts.join(" OR "))
-                            });
-                        }
-                        let fts_query_and = if keyword_groups.len() >= 2 {
-                            Some(keyword_groups.join(" AND "))
-                        } else {
-                            None
-                        };
-                        let fts_query_or = keyword_groups.join(" OR ");
-                        let fts_query = fts_query_and.as_deref().unwrap_or(&fts_query_or);
-
-                        let total_memories = self.scoring_cache.read().len();
-                        let fts_limit = (total_memories / 100).max(30).min(200);
-
-                        let mean_importance = {
-                            let cache = self.scoring_cache.read();
-                            if cache.is_empty() {
-                                0.5
-                            } else {
-                                let sum: f64 = cache.values().map(|r| r.importance).sum();
-                                let mean = sum / cache.len() as f64;
-                                (mean * 0.7).max(0.25)
-                            }
-                        };
-
-                        let fts_sql = if memory_type.is_some() {
-                            format!(
-                                "SELECT m.rid, memories_fts.rank FROM memories m \
-                                 JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                 WHERE memories_fts MATCH ?1 \
-                                 AND m.consolidation_status = 'active' \
-                                 AND m.type = ?2 \
-                                 {} \
-                                 ORDER BY rank * (0.5 + m.importance) \
-                                 LIMIT {}",
-                                if namespace.is_some() {
-                                    "AND m.namespace = ?3"
-                                } else {
-                                    ""
-                                },
-                                fts_limit,
-                            )
-                        } else {
-                            format!(
-                                "SELECT m.rid, memories_fts.rank FROM memories m \
-                                 JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                 WHERE memories_fts MATCH ?1 \
-                                 AND m.consolidation_status = 'active' \
-                                 {} \
-                                 ORDER BY rank * (0.5 + m.importance) \
-                                 LIMIT {}",
-                                if namespace.is_some() {
-                                    "AND m.namespace = ?2"
-                                } else {
-                                    ""
-                                },
-                                fts_limit,
-                            )
-                        };
-
-                        let run_fts_phase1 = |q: &str| -> Vec<(String, f64)> {
-                            let conn = self.read_conn();
-                            let mut stmt = conn.prepare_cached(&fts_sql).ok();
-                            if let Some(ref mut stmt) = stmt {
-                                let result: std::result::Result<Vec<(String, f64)>, _> =
-                                    if let Some(mt) = memory_type {
-                                        if let Some(ns) = namespace {
-                                            stmt.query_map(params![q, mt, ns], rid_rank_row)
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        } else {
-                                            stmt.query_map(params![q, mt], rid_rank_row)
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        }
-                                    } else if let Some(ns) = namespace {
-                                        stmt.query_map(params![q, ns], rid_rank_row)
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                    } else {
-                                        stmt.query_map(params![q], rid_rank_row)
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                    };
-                                result.unwrap_or_default()
-                            } else {
-                                vec![]
-                            }
-                        };
-
-                        let mut fts_hits = run_fts_phase1(fts_query);
-                        if fts_hits.len() < 5 && fts_query_and.is_some() {
-                            fts_hits = run_fts_phase1(&fts_query_or);
-                        }
-                        // (rid, bm25 rank) rows feeding the per-query lexical
-                        // strengths; every later FTS phase appends its rows.
-                        let mut lex_ranked: Vec<(String, f64)> = fts_hits.clone();
-                        let mut fts_rids: Vec<String> =
-                            fts_hits.into_iter().map(|(rid, _)| rid).collect();
-
-                        // Phase 2: Importance-filtered FTS (mirrors recall())
-                        // Uses AND first, falls back to OR when AND is too strict.
-                        {
-                            let imp_fts_sql = if memory_type.is_some() {
-                                format!(
-                                    "SELECT m.rid, memories_fts.rank FROM memories m \
-                                     JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                     WHERE memories_fts MATCH ?1 \
-                                     AND m.consolidation_status = 'active' \
-                                     AND m.importance > ?2 \
-                                     AND m.type = ?3 \
-                                     {} \
-                                     ORDER BY m.importance DESC \
-                                     LIMIT 100",
-                                    if namespace.is_some() {
-                                        "AND m.namespace = ?4"
-                                    } else {
-                                        ""
-                                    },
-                                )
-                            } else {
-                                format!(
-                                    "SELECT m.rid, memories_fts.rank FROM memories m \
-                                     JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                     WHERE memories_fts MATCH ?1 \
-                                     AND m.consolidation_status = 'active' \
-                                     AND m.importance > ?2 \
-                                     {} \
-                                     ORDER BY m.importance DESC \
-                                     LIMIT 100",
-                                    if namespace.is_some() {
-                                        "AND m.namespace = ?3"
-                                    } else {
-                                        ""
-                                    },
-                                )
-                            };
-
-                            let run_fts_phase2 = |q: &str| -> Vec<(String, f64)> {
-                                let conn = self.read_conn();
-                                let mut stmt = conn.prepare_cached(&imp_fts_sql).ok();
-                                if let Some(ref mut stmt) = stmt {
-                                    let result: std::result::Result<Vec<(String, f64)>, _> =
-                                        if let Some(mt) = memory_type {
-                                            if let Some(ns) = namespace {
-                                                stmt.query_map(
-                                                    params![q, mean_importance, mt, ns],
-                                                    rid_rank_row,
-                                                )
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                            } else {
-                                                stmt.query_map(
-                                                    params![q, mean_importance, mt],
-                                                    rid_rank_row,
-                                                )
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                            }
-                                        } else if let Some(ns) = namespace {
-                                            stmt.query_map(
-                                                params![q, mean_importance, ns],
-                                                rid_rank_row,
-                                            )
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        } else {
-                                            stmt.query_map(
-                                                params![q, mean_importance],
-                                                rid_rank_row,
-                                            )
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        };
-                                    result.unwrap_or_default()
-                                } else {
-                                    vec![]
-                                }
-                            };
-
-                            // Run AND first, fall back to OR if too few results.
-                            let mut imp_hits = run_fts_phase2(fts_query);
-                            if imp_hits.len() < 10 && fts_query_and.is_some() {
-                                let or_hits = run_fts_phase2(&fts_query_or);
-                                let existing: std::collections::HashSet<String> =
-                                    imp_hits.iter().map(|(rid, _)| rid.clone()).collect();
-                                imp_hits.extend(
-                                    or_hits
-                                        .into_iter()
-                                        .filter(|(rid, _)| !existing.contains(rid)),
-                                );
-                            }
-
-                            lex_ranked.extend(imp_hits.iter().cloned());
-                            // Own the set so it doesn't borrow `fts_rids` —
-                            // we push into `fts_rids` below, which requires
-                            // a mutable borrow that conflicts with any live
-                            // immutable borrow. (E0502 caught by clippy
-                            // --all-features in CI 2026-05-14.)
-                            let existing_set: std::collections::HashSet<String> =
-                                fts_rids.iter().cloned().collect();
-                            for (rid, _) in imp_hits {
-                                if !existing_set.contains(&rid) {
-                                    fts_rids.push(rid);
-                                }
-                            }
-                        }
-
-                        // Phase 2.5: Per-keyword anchor scan (mirrors recall())
-                        if keyword_groups.len() >= 2 {
-                            let anchor_fts_sql = if memory_type.is_some() {
-                                format!(
-                                    "SELECT m.rid, memories_fts.rank FROM memories m \
-                                     JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                     WHERE memories_fts MATCH ?1 \
-                                     AND m.consolidation_status = 'active' \
-                                     AND m.importance > 0.5 \
-                                     AND m.type = ?2 \
-                                     {} \
-                                     ORDER BY m.importance DESC \
-                                     LIMIT 10",
-                                    if namespace.is_some() {
-                                        "AND m.namespace = ?3"
-                                    } else {
-                                        ""
-                                    },
-                                )
-                            } else {
-                                format!(
-                                    "SELECT m.rid, memories_fts.rank FROM memories m \
-                                     JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                     WHERE memories_fts MATCH ?1 \
-                                     AND m.consolidation_status = 'active' \
-                                     AND m.importance > 0.5 \
-                                     {} \
-                                     ORDER BY m.importance DESC \
-                                     LIMIT 10",
-                                    if namespace.is_some() {
-                                        "AND m.namespace = ?2"
-                                    } else {
-                                        ""
-                                    },
-                                )
-                            };
-
-                            let existing_fts: std::collections::HashSet<String> =
-                                fts_rids.iter().cloned().collect();
-
-                            for group in &keyword_groups {
-                                let anchor_hits: Vec<(String, f64)> = {
-                                    let conn = self.read_conn();
-                                    let mut stmt = conn.prepare_cached(&anchor_fts_sql).ok();
-                                    if let Some(ref mut stmt) = stmt {
-                                        let result: std::result::Result<Vec<(String, f64)>, _> =
-                                            if let Some(mt) = memory_type {
-                                                if let Some(ns) = namespace {
-                                                    stmt.query_map(
-                                                        params![group, mt, ns],
-                                                        rid_rank_row,
-                                                    )
-                                                    .map(|rows| {
-                                                        rows.filter_map(|r| r.ok()).collect()
-                                                    })
-                                                } else {
-                                                    stmt.query_map(params![group, mt], rid_rank_row)
-                                                        .map(|rows| {
-                                                            rows.filter_map(|r| r.ok()).collect()
-                                                        })
-                                                }
-                                            } else if let Some(ns) = namespace {
-                                                stmt.query_map(params![group, ns], rid_rank_row)
-                                                    .map(|rows| {
-                                                        rows.filter_map(|r| r.ok()).collect()
-                                                    })
-                                            } else {
-                                                stmt.query_map(params![group], rid_rank_row).map(
-                                                    |rows| rows.filter_map(|r| r.ok()).collect(),
-                                                )
-                                            };
-                                        result.unwrap_or_default()
-                                    } else {
-                                        vec![]
-                                    }
-                                };
-
-                                for (rid, rank) in anchor_hits {
-                                    lex_ranked.push((rid.clone(), rank));
-                                    if !existing_fts.contains(&rid) {
-                                        fts_rids.push(rid);
-                                    }
-                                }
-                            }
-                        }
-
-                        // Per-query lexical strengths from every phase's bm25
-                        // rows — read by the keyword reserve, the only
-                        // consumer left (see engine/lexical.rs).
-                        lex_by_rid = crate::engine::lexical::lexical_strengths(&lex_ranked);
-
-                        {
-                            let fts_rid_set: std::collections::HashSet<&str> =
-                                fts_rids.iter().map(|r| r.as_str()).collect();
-                            for result in &mut scored {
-                                if fts_rid_set.contains(result.rid.as_str())
-                                    && !result.why_retrieved.iter().any(|w| w == "keyword_match")
-                                {
-                                    let sim = result.scores.similarity;
-                                    let lex =
-                                        lex_by_rid.get(result.rid.as_str()).copied().unwrap_or(1.0);
-                                    let boost = crate::engine::lexical::keyword_lane_boost(
-                                        learned_weights.keyword_boost,
-                                        sim,
-                                        lex,
-                                    );
-                                    result.score += boost;
-                                    result.why_retrieved.push("keyword_match".to_string());
-                                }
-                            }
-                        }
-
-                        let existing_rids: std::collections::HashSet<String> =
-                            scored.iter().map(|r| r.rid.clone()).collect();
-                        let new_fts_rids: Vec<String> = fts_rids
-                            .into_iter()
-                            .filter(|r| !existing_rids.contains(r))
-                            .collect();
-
-                        if !new_fts_rids.is_empty() {
-                            let rid_refs: Vec<&str> =
-                                new_fts_rids.iter().map(|r| r.as_str()).collect();
-                            let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
-
-                            let cache = self.scoring_cache.read();
-                            for rid in &new_fts_rids {
-                                let Some(row) = cache.get(rid) else { continue };
-                                // ONE predicate, same as the vector lane. This
-                                // path used to check only status and time, so a
-                                // record the caller excluded by domain, source or
-                                // certainty could be re-admitted here.
-                                if !passes_recall_filters(
-                                    rid,
-                                    row,
-                                    include_consolidated,
-                                    memory_type,
-                                    time_window,
-                                    namespace,
-                                    domain,
-                                    source,
-                                    certainty_min,
-                                    None,
-                                ) {
-                                    continue;
-                                }
-
-                                let Some(emb_blob) = emb_map.get(rid.as_str()) else {
-                                    continue;
-                                };
-                                let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                                let sim_score = crate::consolidate::cosine_similarity(
-                                    query_embedding,
-                                    &mem_emb,
-                                ) as f64;
-
-                                let lex = lex_by_rid.get(rid.as_str()).copied().unwrap_or(0.0);
-                                if sim_score < fts_min_sim
-                                    && lex < crate::engine::lexical::LEX_STRONG
-                                {
-                                    // Below the cosine noise floor AND not a
-                                    // near-best lexical match — noise. A top
-                                    // bm25 match passes regardless: dilution
-                                    // parks exact-phrase records at any sim.
-                                    continue;
-                                }
-
-                                let decay =
-                                    scoring::ranking_decay(row.importance, row.created_at, ts);
-                                let age = ts - row.created_at;
-                                let recency = scoring::recency_score(age);
-                                let composite = scoring::adaptive_composite_score(
-                                    sim_score,
-                                    decay,
-                                    recency,
-                                    row.importance,
-                                    row.valence,
-                                    query_sentiment,
-                                    &learned_weights,
-                                );
-                                let kw_boost = crate::engine::lexical::keyword_lane_boost(
-                                    learned_weights.keyword_boost,
-                                    sim_score,
-                                    lex,
-                                );
-                                let mut why =
-                                    scoring::build_why(sim_score, recency, decay, row.valence);
-                                why.push("keyword_match".to_string());
-                                why.push("fts_sourced".to_string());
-                                let contributions = scoring::adaptive_contributions(
-                                    sim_score,
-                                    decay,
-                                    recency,
-                                    row.importance,
-                                    &learned_weights,
-                                );
-                                let valence_multiplier =
-                                    scoring::query_valence_boost(row.valence, query_sentiment);
-
-                                scored.push(RecallResult {
-                                    rid: rid.clone(),
-                                    memory_type: row.memory_type.clone(),
-                                    text: String::new(),
-                                    created_at: row.created_at,
-                                    importance: row.importance,
-                                    valence: row.valence,
-                                    score: composite + kw_boost,
-                                    scores: ScoreBreakdown {
-                                        similarity: sim_score,
-                                        decay,
-                                        recency,
-                                        importance: row.importance,
-                                        graph_proximity: 0.0,
-                                        contributions,
-                                        valence_multiplier,
-                                    },
-                                    why_retrieved: why,
-                                    metadata: serde_json::Value::Null,
-                                    namespace: row.namespace.clone(),
-                                    certainty: row.certainty,
-                                    domain: row.domain.clone(),
-                                    source: row.source.clone(),
-                                    emotional_state: row.emotional_state.clone(),
-                                    current_status: Default::default(),
-                                    superseded_by: None,
-                                    disputed_with: Vec::new(),
-                                    aged_last_verified: None,
-                                    best_span: None,
-                                    pack: None,
-                                    event_time_min: None,
-                                    event_time_max: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let fts_ms = t_fts.elapsed().as_secs_f64() * 1000.0;
-
-        // ── Phase 1.6 (C4): claims lane (mirrors recall() Step 1.6) ──
-        self.apply_claims_lane(
-            &mut scored,
-            query_embedding,
-            query_text,
-            namespace,
-            time_window,
-            include_consolidated,
-            memory_type,
-            domain,
-            source,
-            certainty_min,
-            None, // #149: valid-time bounds are default-lane only (like explain)
-            &learned_weights,
-            ts,
-            query_sentiment,
-        )?;
-
-        // ── Phase 2.7: Valence-based retrieval for emotional queries ──
-        // (mirrors recall() Step 2.7)
-        if query_sentiment.abs() > 0.5 {
-            const VALENCE_SCAN_THRESHOLD: f64 = 0.4;
-            const VALENCE_SCAN_MAX: usize = 30;
-            let valence_min_sim: f64 = crate::base::tuning::tuning().valence_min_sim;
-
-            let existing_rids: std::collections::HashSet<&str> =
-                scored.iter().map(|r| r.rid.as_str()).collect();
-
-            let valence_rids: Vec<String> = {
-                let cache = self.scoring_cache.read();
-                let mut candidates: Vec<(String, f64)> = cache
-                    .iter()
-                    .filter(|(rid, row)| {
-                        row.consolidation_status == "active"
-                            && !existing_rids.contains(rid.as_str())
-                            && row.valence.abs() >= VALENCE_SCAN_THRESHOLD
-                            && (query_sentiment * row.valence > 0.0
-                                || (query_sentiment < 0.0 && row.valence < -0.2))
-                            && row.importance >= 0.5
-                            && memory_type.map_or(true, |mt| row.memory_type == mt)
-                            && time_window
-                                .map_or(true, |(s, e)| row.created_at >= s && row.created_at <= e)
-                            && namespace.map_or(true, |ns| row.namespace == ns)
-                    })
-                    .map(|(rid, row)| {
-                        let rank = row.valence.abs() * row.importance;
-                        (rid.clone(), rank)
-                    })
-                    .collect();
-                // Fix (k): this rank feeds a truncation, and on uniform
-                // corpora it is a massive tie — the total order (quantized
-                // rank desc, rid asc) is what keeps the admitted subset
-                // identical across opens (the audit rule from fixes (e)/(f),
-                // applied to every remaining rank-and-take site at once).
-                candidates.sort_by(|a, b| {
-                    crate::engine::lexical::quantize_score(b.1)
-                        .total_cmp(&crate::engine::lexical::quantize_score(a.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                candidates
-                    .into_iter()
-                    .take(VALENCE_SCAN_MAX)
-                    .map(|(rid, _)| rid)
-                    .collect()
-            };
-
-            if !valence_rids.is_empty() {
-                let rid_refs: Vec<&str> = valence_rids.iter().map(|r| r.as_str()).collect();
-                let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
-                let cache = self.scoring_cache.read();
-                for rid in &valence_rids {
-                    let Some(row) = cache.get(rid) else { continue };
-                    let Some(emb_blob) = emb_map.get(rid.as_str()) else {
-                        continue;
-                    };
-                    let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                    let sim_score =
-                        crate::consolidate::cosine_similarity(query_embedding, &mem_emb) as f64;
-
-                    if sim_score < valence_min_sim {
-                        continue;
-                    }
-
-                    let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                    let age = ts - row.created_at;
-                    let recency = scoring::recency_score(age);
-                    let composite = scoring::adaptive_composite_score(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        row.valence,
-                        query_sentiment,
-                        &learned_weights,
-                    );
-                    // Bounded multiplicative lift, not an unbounded add:
-                    // a strongly-valenced record still competes, but one
-                    // with no semantic match cannot outrank a real answer.
-                    let valence_lift = scoring::lane_lift_mult(row.valence.abs() * row.importance);
-                    let mut why = scoring::build_why(sim_score, recency, decay, row.valence);
-                    why.push("valence_match".to_string());
-                    let contributions = scoring::adaptive_contributions(
-                        sim_score,
-                        decay,
-                        recency,
-                        row.importance,
-                        &learned_weights,
-                    );
-                    let valence_multiplier =
-                        scoring::query_valence_boost(row.valence, query_sentiment);
-
-                    scored.push(RecallResult {
-                        rid: rid.clone(),
-                        memory_type: row.memory_type.clone(),
-                        text: String::new(),
-                        created_at: row.created_at,
-                        importance: row.importance,
-                        valence: row.valence,
-                        score: composite * valence_lift,
-                        scores: ScoreBreakdown {
-                            similarity: sim_score,
-                            decay,
-                            recency,
-                            importance: row.importance,
-                            graph_proximity: 0.0,
-                            contributions,
-                            valence_multiplier,
-                        },
-                        why_retrieved: why,
-                        metadata: serde_json::Value::Null,
-                        namespace: row.namespace.clone(),
-                        certainty: row.certainty,
-                        domain: row.domain.clone(),
-                        source: row.source.clone(),
-                        emotional_state: row.emotional_state.clone(),
-                        current_status: Default::default(),
-                        superseded_by: None,
-                        disputed_with: Vec::new(),
-                        aged_last_verified: None,
-                        best_span: None,
-                        pack: None,
-                        event_time_min: None,
-                        event_time_max: None,
-                    });
-                }
-            }
-        }
-
-        // ── Step 2.9: Lexical rescue fallback (mirrors recall()) ──
-        if !self.is_encrypted() {
-            if let Some(qt) = query_text {
-                let best_score = scored.iter().map(|r| r.score).fold(0.0f64, f64::max);
-                const COLD_ACTIVATION_THRESHOLD: f64 = 0.55;
-                // Wired to tuning: YANTRIKDB_COLD_MIN_SIM (default 0.10).
-                let cold_min_sim: f64 = crate::base::tuning::tuning().cold_min_sim;
-                const COLD_MAX_CANDIDATES: usize = 30;
-
-                if best_score < COLD_ACTIVATION_THRESHOLD {
-                    let cold_keywords: Vec<String> = qt
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|s| !s.is_empty() && s.len() > 1)
-                        .filter(|s| {
-                            const STOP: &[&str] = &[
-                                "a", "an", "the", "is", "are", "am", "was", "were", "be", "been",
-                                "what", "who", "how", "when", "where", "which", "why", "do", "did",
-                                "does", "have", "has", "had", "i", "me", "my", "mine", "we", "our",
-                                "you", "your", "to", "of", "in", "on", "at", "by", "for", "with",
-                                "from", "about", "tell", "and", "or", "but", "not", "no", "it",
-                                "its", "that", "this", "there", "s", "she", "her", "he", "his",
-                                "they", "them",
-                            ];
-                            !STOP.contains(&s.to_lowercase().as_str())
-                        })
-                        .map(|s| s.to_string())
-                        .collect();
-
-                    if !cold_keywords.is_empty() {
-                        let mut fts_parts: Vec<String> = Vec::new();
-                        for kw in &cold_keywords {
-                            let kw_lower = kw.to_lowercase();
-                            fts_parts.push(format!("\"{}\"", kw.replace('"', "")));
-                            if let Some(stem) = simple_stem(&kw_lower) {
-                                fts_parts.push(format!("{}*", stem));
-                            }
-                            if let Some(alts) = irregular_verb_forms(&kw_lower) {
-                                for alt in alts {
-                                    fts_parts.push(format!("\"{}\"", alt));
-                                }
-                            }
-                        }
-                        let cold_fts = fts_parts.join(" OR ");
-
-                        let cold_sql = if memory_type.is_some() {
-                            format!(
-                                "SELECT m.rid FROM memories m \
-                                 JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                 WHERE memories_fts MATCH ?1 \
-                                 AND m.consolidation_status = 'active' \
-                                 AND m.type = ?2 \
-                                 {} \
-                                 ORDER BY m.importance DESC \
-                                 LIMIT {}",
-                                if namespace.is_some() {
-                                    "AND m.namespace = ?3"
-                                } else {
-                                    ""
-                                },
-                                COLD_MAX_CANDIDATES,
-                            )
-                        } else {
-                            format!(
-                                "SELECT m.rid FROM memories m \
-                                 JOIN memories_fts ON memories_fts.rowid = m.rowid \
-                                 WHERE memories_fts MATCH ?1 \
-                                 AND m.consolidation_status = 'active' \
-                                 {} \
-                                 ORDER BY m.importance DESC \
-                                 LIMIT {}",
-                                if namespace.is_some() {
-                                    "AND m.namespace = ?2"
-                                } else {
-                                    ""
-                                },
-                                COLD_MAX_CANDIDATES,
-                            )
-                        };
-
-                        let cold_rids: Vec<String> = {
-                            let conn = self.read_conn();
-                            let mut stmt = conn.prepare_cached(&cold_sql).ok();
-                            if let Some(ref mut stmt) = stmt {
-                                let result: std::result::Result<Vec<String>, _> = if let Some(mt) =
-                                    memory_type
-                                {
-                                    if let Some(ns) = namespace {
-                                        stmt.query_map(params![cold_fts, mt, ns], |row| {
-                                            row.get::<_, String>(0)
-                                        })
-                                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                    } else {
-                                        stmt.query_map(params![cold_fts, mt], |row| {
-                                            row.get::<_, String>(0)
-                                        })
-                                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                    }
-                                } else if let Some(ns) = namespace {
-                                    stmt.query_map(params![cold_fts, ns], |row| {
-                                        row.get::<_, String>(0)
-                                    })
-                                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                } else {
-                                    stmt.query_map(params![cold_fts], |row| row.get::<_, String>(0))
-                                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                };
-                                result.unwrap_or_default()
-                            } else {
-                                vec![]
-                            }
-                        };
-
-                        let existing_rids: std::collections::HashSet<String> =
-                            scored.iter().map(|r| r.rid.clone()).collect();
-                        let new_cold: Vec<String> = cold_rids
-                            .into_iter()
-                            .filter(|r| !existing_rids.contains(r))
-                            .collect();
-
-                        if !new_cold.is_empty() {
-                            let rid_refs: Vec<&str> = new_cold.iter().map(|r| r.as_str()).collect();
-                            let emb_map = self.fetch_embeddings_by_rids(&rid_refs)?;
-                            let cache = self.scoring_cache.read();
-
-                            for rid in &new_cold {
-                                let Some(row) = cache.get(rid) else { continue };
-                                // The cold-lane SQL filters only status,
-                                // access_count, type and namespace, so domain,
-                                // source and certainty must be enforced here.
-                                if !passes_recall_filters(
-                                    rid,
-                                    row,
-                                    include_consolidated,
-                                    memory_type,
-                                    time_window,
-                                    namespace,
-                                    domain,
-                                    source,
-                                    certainty_min,
-                                    None,
-                                ) {
-                                    continue;
-                                }
-                                let Some(emb_blob) = emb_map.get(rid.as_str()) else {
-                                    continue;
-                                };
-                                let mem_emb = crate::serde_helpers::deserialize_f32(emb_blob);
-                                let sim_score = crate::consolidate::cosine_similarity(
-                                    query_embedding,
-                                    &mem_emb,
-                                ) as f64;
-
-                                if sim_score < cold_min_sim {
-                                    continue;
-                                }
-
-                                let decay =
-                                    scoring::ranking_decay(row.importance, row.created_at, ts);
-                                let age = ts - row.created_at;
-                                let recency = scoring::recency_score(age);
-                                let composite = scoring::adaptive_composite_score(
-                                    sim_score,
-                                    decay,
-                                    recency,
-                                    row.importance,
-                                    row.valence,
-                                    query_sentiment,
-                                    &learned_weights,
-                                );
-                                // Bounded multiplicative lift (see
-                                // LANE_LIFT_MAX): admission is the lane's
-                                // job; it does not buy relevance.
-                                let cold_lift = scoring::lane_lift_mult(row.importance);
-                                let mut why =
-                                    scoring::build_why(sim_score, recency, decay, row.valence);
-                                why.push("lexical_rescue".to_string());
-                                let contributions = scoring::adaptive_contributions(
-                                    sim_score,
-                                    decay,
-                                    recency,
-                                    row.importance,
-                                    &learned_weights,
-                                );
-                                let valence_multiplier =
-                                    scoring::query_valence_boost(row.valence, query_sentiment);
-
-                                scored.push(RecallResult {
-                                    rid: rid.clone(),
-                                    memory_type: row.memory_type.clone(),
-                                    text: String::new(),
-                                    created_at: row.created_at,
-                                    importance: row.importance,
-                                    valence: row.valence,
-                                    score: composite * cold_lift,
-                                    scores: ScoreBreakdown {
-                                        similarity: sim_score,
-                                        decay,
-                                        recency,
-                                        importance: row.importance,
-                                        graph_proximity: 0.0,
-                                        contributions,
-                                        valence_multiplier,
-                                    },
-                                    why_retrieved: why,
-                                    metadata: serde_json::Value::Null,
-                                    namespace: row.namespace.clone(),
-                                    certainty: row.certainty,
-                                    domain: row.domain.clone(),
-                                    source: row.source.clone(),
-                                    emotional_state: row.emotional_state.clone(),
-                                    current_status: Default::default(),
-                                    superseded_by: None,
-                                    disputed_with: Vec::new(),
-                                    aged_last_verified: None,
-                                    best_span: None,
-                                    pack: None,
-                                    event_time_min: None,
-                                    event_time_max: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── Phase 3: Graph expansion ──
-        let t_graph = Instant::now();
-        let mut graph_expansion_count = 0usize;
-        if expand_entities {
-            let gi = self.graph_index.read();
-            let query_entities: Vec<(String, String, u32)> = if let Some(qt) = query_text {
-                let query_tokens = crate::graph::tokenize(qt);
-                gi.entity_matches_query(&query_tokens)
-            } else {
-                vec![]
-            };
-
-            let (mut base_boost, mut seed_entities, entity_idfs): (
-                f64,
-                Vec<String>,
-                std::collections::HashMap<String, f64>,
-            ) = if !query_entities.is_empty() {
-                let has_person = query_entities.iter().any(|(_, etype, _)| etype == "person");
-                let factor = if has_person {
-                    0.20
-                } else if query_entities.len() >= 2 {
-                    0.15
-                } else {
-                    0.12
-                };
-                let idfs: std::collections::HashMap<String, f64> = query_entities
-                    .iter()
-                    .map(|(name, _, mc)| {
-                        let idf = 1.0 / (1.0 + (*mc as f64).max(1.0).ln());
-                        (name.to_lowercase(), idf)
-                    })
-                    .collect();
-                let names: Vec<String> = query_entities.into_iter().map(|(n, _, _)| n).collect();
-                (factor, names, idfs)
-            } else if query_text.is_none() {
-                // Embedding-only search (no query text): seed from top results
-                let mut seed_sorted = scored.clone();
-                seed_sorted.sort_by(crate::engine::lexical::rank_cmp);
-                let seed_count = 3.min(seed_sorted.len());
-                let seed_rids: Vec<&str> = seed_sorted[..seed_count]
-                    .iter()
-                    .map(|r| r.rid.as_str())
-                    .collect();
-                let seeds = gi.entities_for_memories(&seed_rids);
-                (0.05, seeds, std::collections::HashMap::new())
-            } else {
-                (0.0, vec![], std::collections::HashMap::new())
-            };
-
-            // Group query expansion: if query mentions "team", "family", etc.,
-            // seed expansion with person entities CONNECTED to query entities.
-            //
-            // Previous approach: entities_by_type("person").take(15) grabbed
-            // arbitrary person entities, often filler characters unrelated to
-            // the query. New approach: BFS from query entities finds people
-            // actually connected to the subject (e.g., Priya → Arjun, Meera,
-            // Appa, Amma for "family"; Priya → Deepa, Neha for "team").
-            const GROUP_KEYWORDS: &[&str] = &[
-                "team",
-                "group",
-                "colleagues",
-                "coworkers",
-                "friends",
-                "family",
-                "staff",
-                "members",
-                "people",
-            ];
-            if let Some(qt) = query_text {
-                let qt_lower = qt.to_lowercase();
-                if GROUP_KEYWORDS.iter().any(|kw| qt_lower.contains(kw)) {
-                    if !seed_entities.is_empty() {
-                        // BFS from query entities to find connected person entities
-                        let query_seeds: Vec<&str> =
-                            seed_entities.iter().map(|s| s.as_str()).collect();
-                        let nearby = gi.expand_bfs(&query_seeds, 2, 50);
-                        for (name, hops, _) in &nearby {
-                            if *hops > 0
-                                && gi.entity_type(name).map_or(false, |t| t == "person")
-                                && !seed_entities.contains(&name.to_string())
-                            {
-                                seed_entities.push(name.clone());
-                            }
-                        }
-                    } else {
-                        // No query entities — fall back to type-based expansion
-                        let person_entities = gi.entities_by_type("person");
-                        for person in person_entities.into_iter().take(15) {
-                            if !seed_entities.contains(&person) {
-                                seed_entities.push(person);
-                            }
-                        }
-                    }
-                    base_boost = base_boost.max(0.20_f64);
-                }
-            }
-
-            const MAX_BOOST_PER_MEMORY: f64 = 0.25;
-            const MAX_GRAPH_FRACTION: f64 = 1.0;
-            const MAX_SEED_ENTITIES: usize = 8;
-
-            // Cap seed entities to prevent graph explosion with many entities
-            if seed_entities.len() > MAX_SEED_ENTITIES {
-                seed_entities.truncate(MAX_SEED_ENTITIES);
-            }
-
-            if !seed_entities.is_empty() && base_boost > 0.0 {
-                let seed_refs: Vec<&str> = seed_entities.iter().map(|s| s.as_str()).collect();
-                let expanded = gi.expand_bfs(&seed_refs, 2, 30);
-                let expanded_map: std::collections::HashMap<String, (u8, f64)> = expanded
-                    .iter()
-                    .map(|(name, hops, weight)| (name.clone(), (*hops, *weight)))
-                    .collect();
-
-                for result in &mut scored {
-                    let prox = gi.graph_proximity(&result.rid, &expanded_map);
-                    if prox > 0.0 {
-                        let mem_entities: Vec<String> = gi
-                            .entities_for_memory(&result.rid)
-                            .into_iter()
-                            .map(|s| s.to_string())
-                            .collect();
-                        let mut best_idf = 1.0f64;
-                        let mut connecting_entity = String::new();
-                        for entity in &mem_entities {
-                            if expanded_map.contains_key(entity) {
-                                let idf = entity_idfs
-                                    .get(&entity.to_lowercase())
-                                    .copied()
-                                    .unwrap_or(1.0);
-                                if connecting_entity.is_empty() || idf > best_idf {
-                                    best_idf = idf;
-                                    connecting_entity = entity.clone();
-                                }
-                            }
-                        }
-                        let consolidation_factor = {
-                            let cache = self.scoring_cache.read();
-                            cache
-                                .get(&result.rid)
-                                .map(|r| {
-                                    if r.consolidation_status == "consolidated" {
-                                        0.5
-                                    } else {
-                                        1.0
-                                    }
-                                })
-                                .unwrap_or(1.0)
-                        };
-                        // MULTIPLICATIVE, not additive. This was
-                        // `result.score += boost` with boost capped at 0.25 —
-                        // on composites that typically run 0.2-0.6, a flat
-                        // +0.25 could nearly double a weak score, so a graph
-                        // edge promoted records relevance had ranked below
-                        // them. Same wall as importance, freshness and the
-                        // graph composite; this was the last additive site.
-                        //
-                        // The quality modifiers are kept and now shape the
-                        // EVIDENCE rather than the magnitude: proximity,
-                        // discounted by the connecting entity's inverse
-                        // document frequency (a hub entity is weak evidence)
-                        // and by the consolidation penalty, scaled by the
-                        // expansion strength. GRAPH_SCALE alone sets the
-                        // ceiling: ~+3.5% at defaults (ln 1.30 x 0.13).
-                        let evidence = ((base_boost / MAX_BOOST_PER_MEMORY)
-                            * prox
-                            * best_idf
-                            * consolidation_factor)
-                            .clamp(0.0, 1.0);
-                        result.scores.graph_proximity = prox;
-                        result.score *= scoring::graph_mult(evidence);
-                        if !connecting_entity.is_empty() {
-                            result
-                                .why_retrieved
-                                .push(format!("graph-connected via {connecting_entity}"));
-                        }
-                    }
-                }
-
-                let max_graph_only = ((MAX_GRAPH_FRACTION * top_k as f64).ceil() as usize).max(1);
-                let all_entity_names: Vec<&str> =
-                    expanded.iter().map(|(n, _, _)| n.as_str()).collect();
-                let graph_rids = gi.memories_for_entities(&all_entity_names);
-                let existing_rids: std::collections::HashSet<&str> =
-                    scored.iter().map(|r| r.rid.as_str()).collect();
-
-                let preselect_pool = max_graph_only * 5;
-                let new_rids: Vec<String> = {
-                    let cache = self.scoring_cache.read();
-                    let mut candidates: Vec<(String, f64)> = graph_rids
-                        .into_iter()
-                        .filter(|r| !existing_rids.contains(r.as_str()))
-                        .filter_map(|r| {
-                            let row = cache.get(r.as_str())?;
-                            // Graph-only admission used to skip domain,
-                            // source and certainty; one predicate now.
-                            if !passes_recall_filters(
-                                &r,
-                                row,
-                                include_consolidated,
-                                memory_type,
-                                time_window,
-                                namespace,
-                                domain,
-                                source,
-                                certainty_min,
-                                None,
-                            ) {
-                                return None;
-                            }
-                            let prox = gi.graph_proximity(&r, &expanded_map);
-                            let rank = row.importance * (0.3 + 0.7 * prox);
-                            Some((r, rank))
-                        })
-                        .collect();
-                    // Fix (k): this rank feeds a truncation, and on uniform
-                    // corpora it is a massive tie — the total order (quantized
-                    // rank desc, rid asc) is what keeps the admitted subset
-                    // identical across opens (the audit rule from fixes (e)/(f),
-                    // applied to every remaining rank-and-take site at once).
-                    candidates.sort_by(|a, b| {
-                        crate::engine::lexical::quantize_score(b.1)
-                            .total_cmp(&crate::engine::lexical::quantize_score(a.1))
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
-                    candidates
-                        .into_iter()
-                        .take(preselect_pool)
-                        .map(|(rid, _)| rid)
-                        .collect()
-                };
-                graph_expansion_count = new_rids.len();
-
-                if !new_rids.is_empty() {
-                    let new_rid_refs: Vec<&str> = new_rids.iter().map(|r| r.as_str()).collect();
-                    let emb_map = self.fetch_embeddings_by_rids(&new_rid_refs)?;
-
-                    let cache = self.scoring_cache.read();
-                    for rid in &new_rids {
-                        if let (Some(row), Some(emb_blob)) =
-                            (cache.get(rid.as_str()), emb_map.get(rid.as_str()))
-                        {
-                            let mem_embedding = crate::serde_helpers::deserialize_f32(emb_blob);
-                            let sim_score = crate::consolidate::cosine_similarity(
-                                query_embedding,
-                                &mem_embedding,
-                            ) as f64;
-                            let decay = scoring::ranking_decay(row.importance, row.created_at, ts);
-                            let age = ts - row.created_at;
-                            let recency = scoring::recency_score(age);
-                            let prox = gi.graph_proximity(rid, &expanded_map);
-                            let composite = scoring::adaptive_graph_composite_score(
-                                sim_score,
-                                decay,
-                                recency,
-                                row.importance,
-                                row.valence,
-                                prox,
-                                query_sentiment,
-                                &learned_weights,
-                            );
-                            let mut why =
-                                scoring::build_why(sim_score, recency, decay, row.valence);
-
-                            let mem_entities: Vec<String> = gi
-                                .entities_for_memory(rid)
-                                .into_iter()
-                                .map(|s| s.to_string())
-                                .collect();
-                            for entity in &mem_entities {
-                                if expanded_map.contains_key(entity) {
-                                    why.push(format!("graph-connected via {entity}"));
-                                    break;
-                                }
-                            }
-
-                            let contributions = scoring::adaptive_graph_contributions(
-                                sim_score,
-                                decay,
-                                recency,
-                                row.importance,
-                                prox,
-                                &learned_weights,
-                            );
-                            let valence_multiplier =
-                                scoring::query_valence_boost(row.valence, query_sentiment);
-
-                            scored.push(RecallResult {
-                                rid: rid.clone(),
-                                memory_type: row.memory_type.clone(),
-                                text: String::new(),
-                                created_at: row.created_at,
-                                importance: row.importance,
-                                valence: row.valence,
-                                score: composite,
-                                scores: ScoreBreakdown {
-                                    similarity: sim_score,
-                                    decay,
-                                    recency,
-                                    importance: row.importance,
-                                    graph_proximity: prox,
-                                    contributions,
-                                    valence_multiplier,
-                                },
-                                why_retrieved: why,
-                                metadata: serde_json::Value::Null,
-                                namespace: row.namespace.clone(),
-                                certainty: row.certainty,
-                                domain: row.domain.clone(),
-                                source: row.source.clone(),
-                                emotional_state: row.emotional_state.clone(),
-                                current_status: Default::default(),
-                                superseded_by: None,
-                                disputed_with: Vec::new(),
-                                aged_last_verified: None,
-                                best_span: None,
-                                pack: None,
-                                event_time_min: None,
-                                event_time_max: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        let graph_ms = t_graph.elapsed().as_secs_f64() * 1000.0;
-
-        // ── Phase 3.4: status-led eligibility filter (mirrors recall()) ──
-        // Profiled variant applies the policy default (no per-call
-        // include_superseded override) so timings stay representative
-        // of the real read path.
-        if self.status_read_policy() && !scored.is_empty() {
-            let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let superseded = self.superseded_rids_among(&pool_rids)?;
-            if !superseded.is_empty() {
-                scored.retain(|r| !superseded.contains(&r.rid));
-            }
-        }
-
-        // ── Phase 3.5: Keyword slot reservation (mirrors recall()) ──
-        apply_lane_agreement(&mut scored, &win_by_rid);
-        crate::engine::lexical::apply_keyword_reserve(&mut scored, &lex_by_rid, top_k);
-
-        // Lifecycle eligibility is rechecked after all profiled lanes merge,
-        // matching the default recall path's final admission boundary.
-        {
-            let cache = self.scoring_cache.read();
-            scored.retain(|result| {
-                cache
-                    .get(&result.rid)
-                    .is_some_and(synthesis_lifecycle_allows)
-            });
-            apply_synthesis_representation_preference(&mut scored, &cache, query_text);
-        }
-
-        // ── Phase 4: MMR diversity selection ──
-        let t_sort = Instant::now();
-        scored.sort_by(crate::engine::lexical::rank_cmp);
-        // Quotas run AFTER the sort, not before: the sort re-orders the
-        // whole pool by score, so a quota pass placed above it was silently
-        // undone by the very next statement. The function was correct and
-        // correctly called, and had no effect whatsoever.
-        apply_lane_quotas(&mut scored, &win_by_rid, top_k);
-
-        // Novelty selection REPLACES MMR rather than composing with it.
-        // They are two diversity mechanisms with different notions of
-        // redundancy (embedding vs lexical); running both in sequence would
-        // make each one's weight mean something different depending on what
-        // the other did first, which is unsweepable.
-        let novelty_w = crate::base::tuning::tuning().novelty_weight;
-        let min_pool_for_mmr = top_k.saturating_mul(3).max(20);
-        // Set-level re-selection.
-        //
-        // Needs TEXT, and step 5 below hydrates text only for the final
-        // top_k — by design, so a 100-candidate recall does not fetch 100
-        // bodies. The first version of this ran here against the
-        // pre-hydration structs, where every `text` is String::new(); every
-        // novelty score was therefore 0, every candidate tied, and the
-        // greedy reproduced score order EXACTLY. It looked like a working
-        // feature with a weight that did nothing.
-        //
-        // So when novelty is enabled we hydrate the SELECTION POOL early —
-        // capped, and only on this path, so the default costs nothing.
-        if std::env::var("YANTRIKDB_DEBUG_NOVELTY").is_ok() {
-            eprintln!(
-                "[novelty-gate] w={:.3} scored={} top_k={} enters={}",
-                novelty_w,
-                scored.len(),
-                top_k,
-                novelty_w > 0.0 && scored.len() > top_k
-            );
-        }
-        if novelty_w > 0.0 && scored.len() > top_k {
-            let pool = scored
-                .len()
-                .min(top_k.saturating_mul(10).max(min_pool_for_mmr));
-            scored.truncate(pool);
-            let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let pool_text = self.fetch_text_metadata_by_rids(&pool_rids)?;
-            for r in &mut scored {
-                if let Some(tm) = pool_text.get(&r.rid) {
-                    r.text = tm.text.clone();
-                }
-            }
-            // Diagnostic, off unless asked for: distinguishes "pool too
-            // small to select from" and "text never arrived" from "policy
-            // ran and chose this". Without it the three are indistinguishable
-            // from the outside, which cost a full debugging cycle.
-            if std::env::var("YANTRIKDB_DEBUG_NOVELTY").is_ok() {
-                let hydrated = scored.iter().filter(|r| !r.text.is_empty()).count();
-                let before: Vec<String> =
-                    scored.iter().take(top_k).map(|r| r.rid.clone()).collect();
-                apply_novelty_selection(&mut scored, top_k);
-                let after: Vec<String> = scored.iter().take(top_k).map(|r| r.rid.clone()).collect();
-                eprintln!(
-                    "[novelty] w={:.3} pool={} hydrated={} top_k={} reordered={}",
-                    novelty_w,
-                    pool,
-                    hydrated,
-                    top_k,
-                    before != after
-                );
-            } else {
-                apply_novelty_selection(&mut scored, top_k);
-            }
-            scored.truncate(top_k);
-        }
-
-        if novelty_w <= 0.0 && scored.len() > top_k && scored.len() >= min_pool_for_mmr {
-            let pool_size = scored.len().min(top_k.saturating_mul(10));
-            scored.truncate(pool_size);
-
-            let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let emb_map = self.fetch_embeddings_by_rids(&pool_rids)?;
-
-            let pool_embeddings: Vec<Option<Vec<f32>>> = scored
-                .iter()
-                .map(|r| {
-                    emb_map
-                        .get(r.rid.as_str())
-                        .map(|blob| crate::serde_helpers::deserialize_f32(blob))
-                })
-                .collect();
-
-            // λ = 0.9 (2026-08-05): see recall_inner's MMR block for the
-            // production-clone measurement behind the raise from 0.7.
-            // Wired to tuning: YANTRIKDB_MMR_LAMBDA (default 0.9, clamped 0..=1
-            // at parse). The hardcoded const made every λ sweep a silent no-op
-            // while the fingerprint stamped the env value as if it governed.
-            let lambda: f64 = crate::base::tuning::tuning().mmr_lambda;
-            const SIM_THRESHOLD: f64 = 0.98;
-
-            let mut selected: Vec<usize> = Vec::with_capacity(top_k);
-            let mut selected_embeddings: Vec<&[f32]> = Vec::with_capacity(top_k);
-
-            if !scored.is_empty() {
-                selected.push(0);
-                if let Some(Some(ref emb)) = pool_embeddings.first() {
-                    selected_embeddings.push(emb);
-                }
-            }
-
-            for _ in 1..top_k {
-                let mut best_idx = None;
-                let mut best_mmr = f64::NEG_INFINITY;
-
-                for (idx, result) in scored.iter().enumerate() {
-                    if selected.contains(&idx) {
-                        continue;
-                    }
-
-                    let relevance = result.score;
-                    let max_sim = if let Some(Some(ref cand_emb)) = pool_embeddings.get(idx) {
-                        selected_embeddings
-                            .iter()
-                            .map(|sel_emb| {
-                                crate::consolidate::cosine_similarity(cand_emb, sel_emb) as f64
-                            })
-                            .fold(0.0f64, f64::max)
-                    } else {
-                        0.0
-                    };
-
-                    if max_sim > SIM_THRESHOLD {
-                        continue;
-                    }
-
-                    let mmr = lambda * relevance - (1.0 - lambda) * max_sim;
-                    if mmr > best_mmr {
-                        best_mmr = mmr;
-                        best_idx = Some(idx);
-                    }
-                }
-
-                match best_idx {
-                    Some(idx) => {
-                        selected.push(idx);
-                        if let Some(Some(ref emb)) = pool_embeddings.get(idx) {
-                            selected_embeddings.push(emb);
-                        }
-                    }
-                    None => break,
-                }
-            }
-
-            let mut diverse_results = Vec::with_capacity(selected.len());
-            for i in selected {
-                diverse_results.push(scored[i].clone());
-            }
-            scored = diverse_results;
-        } else {
-            scored.truncate(top_k);
-        }
-
-        let sort_truncate_ms = t_sort.elapsed().as_secs_f64() * 1000.0;
-
-        // ── Phase 5: Hydrate final top_k with text + metadata ──
-        let t_fetch = Instant::now();
-        {
-            let final_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let text_map = self.fetch_text_metadata_by_rids(&final_rids)?;
-            // Chunk lookup BEFORE the mutable hydration loop — final_rids
-            // borrows `scored`, and using it after `&mut scored` is the
-            // E0502 that only clippy --all-features compiles (this whole
-            // function is feature-gated; same trap as 2026-05-14).
-            let chunked = self.rids_with_chunks(&final_rids);
-            for result in &mut scored {
-                if let Some(tm) = text_map.get(result.rid.as_str()) {
-                    result.text = tm.text.clone();
-                    result.metadata = serde_json::from_str(&tm.metadata)
-                        .unwrap_or(serde_json::Value::Object(Default::default()));
-                    // #181 — mirrors recall() Step 5.
-                    result.event_time_min = tm.event_time_min;
-                    result.event_time_max = tm.event_time_max;
-                }
-            }
-            // Snippet spans (mirrors recall() Step 5.5).
-            win_by_rid.retain(|rid, _| chunked.contains(rid));
-            crate::engine::snippet::stamp_best_spans(
-                &mut scored,
-                &win_by_rid,
-                query_text,
-                self.snippet_window(),
-            );
-        }
-        let fetch_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
-
-        // v0.10 Item 3 seqlock recheck (sol r4/r5) — Acquire-fenced validate
-        // before reinforcement, so a discarded (incoherent) result leaves no
-        // spaced-repetition effect.
-        if !self.correction_epoch_validate(epoch0) {
-            return Ok(None);
-        }
-
-        // ── Phase 6: Reinforce ──
-        // Best-effort, same as the unprofiled twin: a read that found its
-        // results must return them even when the bookkeeping UPDATE fails.
-        let t_reinforce = Instant::now();
-        if !skip_reinforce {
-            for r in &scored {
-                if let Err(e) = self.reinforce(&r.rid) {
-                    tracing::warn!(rid = %r.rid, error = %e, "reinforce failed; recall unaffected");
-                }
-            }
-        }
-        let reinforce_ms = t_reinforce.elapsed().as_secs_f64() * 1000.0;
-
-        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-
-        Ok(Some(RecallProfiledResult {
-            results: scored,
-            timings: RecallTimings {
-                vec_search_ms,
-                cache_score_ms: cache_score_ms + fallback_ms + fts_ms,
-                fetch_ms,
-                scoring_ms: 0.0,
-                graph_ms,
-                reinforce_ms,
-                sort_truncate_ms,
-                total_ms,
-                candidate_count,
-                graph_expansion_count,
-            },
-        }))
     }
 
     /// Fetch only text and metadata for a set of RIDs (post-scoring hydration).

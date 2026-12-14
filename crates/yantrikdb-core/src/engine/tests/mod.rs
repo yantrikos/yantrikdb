@@ -74,6 +74,7 @@ mod replication_api;
 mod rerank;
 mod ryw_visibility;
 mod source_turn_columns;
+mod sqlite_cache;
 #[cfg(feature = "bundled-embedder")]
 mod stated_claims;
 mod stats_deadlock;

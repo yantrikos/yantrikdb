@@ -303,6 +303,8 @@ impl YantrikDB {
             recall_candidate_cap_namespace_stats_truncated_since_boot: self
                 .recall_candidate_cap_namespace_stats_truncated_since_boot
                 .load(std::sync::atomic::Ordering::Relaxed),
+            recall_stage_calls_since_boot: self.recall_stage_totals.calls(),
+            recall_stage_ms_since_boot: self.recall_stage_totals.ms_map(),
             synthesis_fanout_cap,
             synthesis_fanout_refused_since_boot: self
                 .synthesis_fanout_refused_since_boot
@@ -1490,14 +1492,12 @@ impl YantrikDB {
             }
         }
 
-        // Compose candidate set: heuristic + already-known entities.
+        // Compose candidate set: heuristic + already-known entities, the
+        // latter through the graph index's entity-name index (it used to
+        // clone and re-tokenize every known name for every record).
         let mut candidates: std::collections::HashSet<String> =
             heuristic_entities.iter().cloned().collect();
-        for known in self.graph_index.read().all_entity_names() {
-            if crate::graph::entity_matches_text(&known, &text_tokens) {
-                candidates.insert(known);
-            }
-        }
+        candidates.extend(self.graph_index.read().known_entities_in(&text_tokens));
 
         if !candidates.is_empty() {
             // Loop B: memory_entities INSERT OR IGNORE.

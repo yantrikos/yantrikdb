@@ -74,6 +74,7 @@ mod session;
 mod skills;
 mod snippet;
 pub mod split;
+pub(crate) mod stage_timer;
 mod stats;
 mod storage;
 mod suggest;
@@ -222,6 +223,10 @@ pub struct YantrikDB {
     /// would have excluded before opting in. In-memory by design — a
     /// durable counter would put a write on the recall hot path.
     pub(crate) superseded_served_since_boot: std::sync::atomic::AtomicU64,
+    /// Since-boot wall time per recall stage, summed over successful
+    /// `recall_inner` attempts (engine/stage_timer.rs). Relaxed atomics,
+    /// no persistence: surfaced in `stats()`.
+    pub(crate) recall_stage_totals: stage_timer::RecallStageTotals,
     /// Since-boot count of recalls whose desired HNSW candidate pool exceeded
     /// the engine's bounded oversampling ceiling. This makes a quality-relevant
     /// cap visible without adding persistence or a write to the recall path.
@@ -926,6 +931,7 @@ impl YantrikDB {
                  PRAGMA journal_size_limit=4194304;",
             ),
         )?;
+        Self::apply_sqlite_cache_pragmas(&conn, db_path);
 
         // Verify critical pragmas actually took effect. SQLite silently
         // ignores some pragmas in certain modes (e.g. journal_mode on
@@ -1639,6 +1645,7 @@ impl YantrikDB {
                      PRAGMA busy_timeout=5000;",
                 ),
             )?;
+            Self::apply_sqlite_cache_pragmas(&rc, db_path);
             read_conns.push(Mutex::new(rc));
         }
         if pool_size > 0 {
@@ -1826,6 +1833,7 @@ impl YantrikDB {
             pending_op_count: std::sync::atomic::AtomicI64::new(initial_pending),
             exclude_superseded_reads: std::sync::atomic::AtomicBool::new(exclude_superseded_reads),
             superseded_served_since_boot: std::sync::atomic::AtomicU64::new(0),
+            recall_stage_totals: stage_timer::RecallStageTotals::new(),
             recall_candidate_cap_bound_since_boot: parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             ),
@@ -1903,6 +1911,47 @@ impl YantrikDB {
                 persisted_embedder_present,
             ),
         })
+    }
+
+    /// Size SQLite's page cache and memory-mapped window on one connection
+    /// from `tuning().sqlite_cache_mb` / `sqlite_mmap_mb`. Called for the
+    /// write connection and each read-pool connection.
+    ///
+    /// The engine never set either, so SQLite's 2 MB default page cache
+    /// served stores of 75 MB to 1 GB and every recall re-read pages from
+    /// the file (2026-12-14 profile: SQLite was 61 to 86% of recall time).
+    /// Neither pragma changes what a query returns.
+    ///
+    /// Best effort: a cache setting must never fail an open, so an error is
+    /// logged and the connection keeps SQLite's defaults. In-memory
+    /// databases are skipped (their pages already live in the cache).
+    fn apply_sqlite_cache_pragmas(conn: &Connection, db_path: &str) {
+        if db_path == ":memory:" || db_path.starts_with("file::memory:") {
+            return;
+        }
+        let t = crate::base::tuning::tuning();
+        let mut sql = String::new();
+        if t.sqlite_cache_mb > 0 {
+            // Negative cache_size is KiB, independent of page size.
+            sql.push_str(&format!(
+                "PRAGMA cache_size=-{};",
+                t.sqlite_cache_mb.saturating_mul(1024)
+            ));
+        }
+        // Always set mmap_size, so 0 really turns mapping off even if a
+        // build's SQLITE_DEFAULT_MMAP_SIZE is non-zero.
+        sql.push_str(&format!(
+            "PRAGMA mmap_size={};",
+            t.sqlite_mmap_mb.saturating_mul(1024 * 1024)
+        ));
+        if let Err(e) = conn.execute_batch(&sql) {
+            tracing::warn!(
+                error = %e,
+                cache_mb = t.sqlite_cache_mb,
+                mmap_mb = t.sqlite_mmap_mb,
+                "SQLite cache pragmas not applied; using SQLite defaults"
+            );
+        }
     }
 
     fn get_schema_version(conn: &Connection) -> Option<i32> {
