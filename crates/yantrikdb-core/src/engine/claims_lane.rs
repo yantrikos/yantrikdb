@@ -570,8 +570,7 @@ impl super::YantrikDB {
     /// (see `lexical::apply_keyword_reserve`), the same rescue
     /// guarantee that flipped the exact-phrase repro.
     ///
-    /// Shared by `recall_inner` and `recall_profiled_inner` — one
-    /// definition, two callers.
+    /// Called from `recall_inner`, the one recall pipeline.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_claims_lane(

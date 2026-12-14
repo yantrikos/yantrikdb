@@ -303,6 +303,8 @@ impl YantrikDB {
             recall_candidate_cap_namespace_stats_truncated_since_boot: self
                 .recall_candidate_cap_namespace_stats_truncated_since_boot
                 .load(std::sync::atomic::Ordering::Relaxed),
+            recall_stage_calls_since_boot: self.recall_stage_totals.calls(),
+            recall_stage_ms_since_boot: self.recall_stage_totals.ms_map(),
             synthesis_fanout_cap,
             synthesis_fanout_refused_since_boot: self
                 .synthesis_fanout_refused_since_boot

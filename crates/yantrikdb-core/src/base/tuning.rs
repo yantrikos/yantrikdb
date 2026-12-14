@@ -197,6 +197,32 @@ pub struct Tuning {
     /// Breadth questions want coverage; pointed ones want the best match.
     /// Hence a knob, defaulting to OFF.
     pub novelty_weight: f64,
+
+    /// SQLite page cache per connection, in MiB (`YANTRIKDB_SQLITE_CACHE_MB`,
+    /// default 64, clamped to 0..=65536; 0 leaves SQLite's own 2 MB default).
+    /// Applied to the write connection and to every read-pool connection, so
+    /// the worst case is five times this with the default pool of four.
+    ///
+    /// The engine never set it before, so the 2 MB default served stores of
+    /// 75 MB to 1 GB. Measured 2026-12-14 on public LongMemEval-S stores:
+    /// raising it made recall faster at every size tested (see the CHANGELOG
+    /// for the split against `sqlite_mmap_mb`). It does not change results.
+    pub sqlite_cache_mb: u64,
+    /// SQLite memory-mapped I/O window per connection, in MiB
+    /// (`YANTRIKDB_SQLITE_MMAP_MB`, clamped to 0..=65536; 0 turns mapping
+    /// off). Mapped pages live in the OS page cache and are shared by every
+    /// connection to the file, so this is address space, not five private
+    /// copies. SQLite caps it at its compile-time maximum.
+    ///
+    /// Default 256 MiB, except **0 on Windows**. There a mapped file cannot
+    /// be truncated while another connection maps it, so the VACUUM that
+    /// erases freed pages (the oplog-seal migration, `engine/mod.rs`) left
+    /// the file at its old length with the plaintext still in the tail:
+    /// `encryption_canary::migration_erases_freed_pages_not_merely_live_rows`
+    /// fails on Windows with mapping on and passes on Linux (checked under
+    /// WSL2, 2026-12-14). An I/O error on a mapped page also surfaces as an
+    /// access violation there rather than an error code.
+    pub sqlite_mmap_mb: u64,
 }
 
 impl Default for Tuning {
@@ -225,6 +251,8 @@ impl Default for Tuning {
             quota_graph: 1.0,
             quota_exploration: 1.0,
             novelty_weight: 0.0,
+            sqlite_cache_mb: 64,
+            sqlite_mmap_mb: if cfg!(windows) { 0 } else { 256 },
         }
     }
 }
@@ -283,6 +311,10 @@ impl Tuning {
             quota_exploration: env_f64("YANTRIKDB_QUOTA_EXPLORATION", d.quota_exploration)
                 .clamp(0.0, 1.0),
             novelty_weight: env_f64("YANTRIKDB_NOVELTY_WEIGHT", d.novelty_weight).clamp(0.0, 1.0),
+            sqlite_cache_mb: env_f64("YANTRIKDB_SQLITE_CACHE_MB", d.sqlite_cache_mb as f64)
+                .clamp(0.0, 65536.0) as u64,
+            sqlite_mmap_mb: env_f64("YANTRIKDB_SQLITE_MMAP_MB", d.sqlite_mmap_mb as f64)
+                .clamp(0.0, 65536.0) as u64,
         }
     }
 
