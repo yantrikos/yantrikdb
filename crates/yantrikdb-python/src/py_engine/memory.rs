@@ -1212,7 +1212,10 @@ impl PyYantrikDB {
 
     // ── Issue #48 — record-to-record links ──
 
-    /// Record a memory and atomically attach record-to-record links.
+    /// Commit a memory and all its links in one local transaction.
+    /// If a link fails, the record and all its links roll back. During
+    /// re-embedding cutover, retry nonempty linked writes after the swap.
+    /// Use `record_with_links_partial` for independent link outcomes.
     /// `links` is a list of dicts: `{"target_rid": "...", "link_type": "supersedes"}`.
     /// link_type is one of advances/supersedes/contradicts/supports/
     /// questions/derived_from, or "custom:<name>".

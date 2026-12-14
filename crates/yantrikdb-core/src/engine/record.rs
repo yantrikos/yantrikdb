@@ -191,6 +191,7 @@ impl YantrikDB {
             true,
             None,
             crate::payload_digest::PayloadVariant::Record,
+            &[],
         )
     }
 
@@ -291,6 +292,7 @@ impl YantrikDB {
             true,
             None,
             crate::payload_digest::PayloadVariant::Record,
+            &[],
         )
     }
 
@@ -336,11 +338,12 @@ impl YantrikDB {
             false,
             synthesis,
             digest_variant,
+            &[],
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_with_idempotency_routed(
+    pub(super) fn record_with_idempotency_routed(
         &self,
         text: &str,
         memory_type: &str,
@@ -363,6 +366,7 @@ impl YantrikDB {
         // leaves the engine-derived importance, valence and half_life out —
         // see `PayloadVariant`.
         digest_variant: crate::payload_digest::PayloadVariant,
+        links: &[RecordLink],
     ) -> Result<String> {
         // v0.9.3 contract gate: validate before anything else. (Historically
         // "before any side effect" because importance calibration used to
@@ -501,6 +505,11 @@ impl YantrikDB {
         // RAII at function return, panic-safe.
         let sync_guard = self.write_router.try_enter_sync_writer();
         if sync_guard.is_none() {
+            // The queued record op has no link payload. Queueing it alone
+            // would resurrect an unlinked record after cutover (#423).
+            if !links.is_empty() {
+                return Err(crate::error::YantrikDbError::LinkedRecordDeferredDuringReembed);
+            }
             if !allow_queued_route {
                 return Err(crate::error::YantrikDbError::ConsolidationDeferredDuringReembed);
             }
@@ -588,6 +597,7 @@ impl YantrikDB {
             idem,
             created_at,
             synthesis,
+            links,
         )
     }
 
@@ -630,6 +640,7 @@ impl YantrikDB {
         idem: Option<(&str, [u8; 32])>,
         created_at: Option<f64>,
         synthesis: Option<&SynthesisAdmission>,
+        links: &[RecordLink],
     ) -> Result<String> {
         let rid = crate::id::new_id();
         // Caller-supplied event time (validated finite at entry) or the
@@ -885,6 +896,7 @@ impl YantrikDB {
         // none is. Returns Some(existing_rid) on an idempotent hit, in which
         // case the transaction is dropped un-committed (it wrote nothing — the
         // claim lost its ON CONFLICT and everything else comes after).
+        let mut inserted_targets = Vec::new();
         let mut superseded_syntheses = Vec::new();
         let mut invalidated_synthesis_dependents = Vec::new();
         let mut committed_synthesis_state = synthesis.map(|_| "verified".to_string());
@@ -1181,6 +1193,16 @@ impl YantrikDB {
                 None,
             )?;
 
+            // Check each edge against the same writer snapshot as the
+            // new row. A late conflict rolls back earlier edges, both kinds
+            // of oplog entry and the record; the reservation guard unwinds.
+            for link in links {
+                let (_, inserted) = self.link_on(&tx, &rid, link)?;
+                if inserted {
+                    inserted_targets.push(&link.target_rid);
+                }
+            }
+
             tx.commit()?;
             Ok(None)
         })();
@@ -1290,6 +1312,12 @@ impl YantrikDB {
         self.bump_visible_seq(namespace, seq);
 
         drop(conn);
+        // As in link(), label only newly inserted edges. This takes the
+        // connection lock, so it must run after commit and unlock.
+        for target in inserted_targets {
+            self.note_caller_used(&rid);
+            self.note_caller_used(target);
+        }
         Ok(rid)
     }
 
