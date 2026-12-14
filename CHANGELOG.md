@@ -8,6 +8,62 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Changed
+
+- **The importance fallback lane is bounded (route A of the 2026-12 perf
+  plan).** Above 5,000 records the lane admitted `importance >= 0.5`, the
+  default importance, so every record qualified and recall read the
+  embedding of every record the vector search had not returned, from
+  SQLite, on every call: 54 to 71% of recall time in the profile, and the
+  HNSW decided nothing. Now:
+  - above 5,000 records only importance strictly above 0.5 qualifies
+    (`YANTRIKDB_FALLBACK_STRICT`, default on; off restores `>= 0.5`);
+  - at most `YANTRIKDB_FALLBACK_CAP` records (default 256), highest
+    importance first, rid breaking ties (0 turns the lane off);
+  - the lane and the valid-time universe lane read vectors from the live
+    index in RAM, with the same cosine as before. SQLite is read only for
+    a rid the index does not hold (a follower before vector sync).
+  - Guarded by a new test: a store above 5,000 records, 300 near
+    distractors (more than the 200-row vector pool), one important anchor
+    with moderate similarity and no keyword route. The anchor must reach
+    the top 10 through the lane. It does with the old lane and with this
+    one, and does not with the lane off.
+- **Namespace-aware candidate generation (#414).** A scoped recall drew its
+  vector candidates from the whole store's index and filtered by namespace
+  afterwards, so a small namespace beside a large one could get none.
+  Above 5,000 records the unbounded fallback lane hid this; below, nothing
+  did. When the vector pool yields fewer than half of `fetch_k` eligible
+  rows, the new namespace lane scores every eligible row of the namespace
+  exactly from RAM vectors and admits the most similar `fetch_k` as vector
+  candidates, with the vector lane's similarity formula
+  (`YANTRIKDB_NAMESPACE_LANE_MAX`, default 100,000 rows; 0 turns it off).
+  A namespace that fills the vector pool by itself skips the scan.
+  - Explain reports it as lane `namespace` (scoped recalls only) and the
+    stage timers as `namespace_lane`.
+  - Test: a 40-record namespace beside a 600-record one returned 0 results
+    before; it now returns 10, ranked exactly as the same records rank
+    alone in a store (#414's own measure).
+  - Not addressed here: keyword (BM25) statistics are still store-wide.
+- Measured on public LongMemEval-S stores against main, same machine and
+  session (Windows, heavily loaded; main ran 2 times slower than in the
+  plan's profile), p50 / p95 ms:
+
+  | Store | Call | main | this branch |
+  |---|---|---|---|
+  | 5,500 | vector-only | 154 / 320 | 7 / 23 |
+  | 5,500 | full | 280 / 659 | 43 / 140 |
+  | 5,500 | one namespace | 89 / 293 | 43 / 155 |
+  | 20,000 | vector-only | 685 / 1,416 | 10 / 27 |
+  | 20,000 | full | 984 / 2,126 | 127 / 322 |
+  | 20,000 | one namespace | 324 / 989 | 110 / 224 |
+
+  This branch includes the SQLite cache. Top-10 sets were identical to
+  main's on every question unscoped (36 of 36 at 20,000 records, 10 of 10
+  at 5,500, and 22 of 22 on a 12,000-record store with importance spread
+  over 0.2 to 0.9). Scoped to the gold session's namespace, hit@1/5/10
+  were unchanged and top-10 sets matched on 31 of 36 and 8 of 10; main
+  returned a short list once, this branch never.
+
 ### Added
 
 - **Per-stage timers in the one recall pipeline.** `recall_inner` marks
