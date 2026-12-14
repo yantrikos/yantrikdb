@@ -7,16 +7,10 @@
 //! [`YantrikDB::link`], [`YantrikDB::unlink`],
 //! [`YantrikDB::linked_records`].
 //!
-//! **Atomicity boundary (honest).** The engine's `record()` is decoupled
-//! (oplog → materializer), so there is no single SQLite transaction that
-//! spans "the memories row + the links." `record_with_links` therefore
-//! commits the record first (durable via the oplog), then inserts each
-//! link via [`YantrikDB::link`], which is itself durable + idempotent.
-//! The only non-atomic window is "record committed, a subsequent link
-//! insert failed" — recoverable by re-calling `link()` (idempotent on the
-//! UNIQUE(source_rid, target_rid, link_type) constraint). This is the
-//! same shape as the rest of the decoupled write path and is documented
-//! rather than overclaimed.
+//! **Local atomicity.** `record_with_links` inserts the links and their
+//! oplog entries in the record transaction, before vector publication.
+//! Only `record_with_links_partial` commits the record first and reports
+//! independent outcomes for each link.
 //!
 //! **Replication.** Each link emits a standalone `link` oplog op (and
 //! `unlink` emits `unlink`). They replicate independently and apply
@@ -166,10 +160,10 @@ pub struct FactKeyListing {
 }
 
 impl YantrikDB {
-    /// Record a memory and atomically(-ish; see module docs) attach
-    /// record-to-record links. `record()`'s signature is intentionally
-    /// left unchanged (100+ call sites); this is the link-aware entry
-    /// point. Callers with no links should just use `record()`.
+    /// Commit the record and all its links in one local transaction.
+    /// If any link fails, neither the record nor any links are committed.
+    /// During re-embedding cutover, retry nonempty linked writes after the
+    /// swap. An empty link list follows the regular [`Self::record`] route.
     #[allow(clippy::too_many_arguments)]
     pub fn record_with_links(
         &self,
@@ -187,7 +181,8 @@ impl YantrikDB {
         emotional_state: Option<&str>,
         links: &[RecordLink],
     ) -> Result<String> {
-        let rid = self.record(
+        self.foreign_commit_precheck()?;
+        self.record_with_idempotency_routed(
             text,
             memory_type,
             importance,
@@ -200,11 +195,14 @@ impl YantrikDB {
             domain,
             source,
             emotional_state,
-        )?;
-        for link in links {
-            self.link(&rid, link)?;
-        }
-        Ok(rid)
+            None,
+            None,
+            &[],
+            true,
+            None,
+            crate::payload_digest::PayloadVariant::Record,
+            links,
+        )
     }
 
     /// Like [`Self::record_with_links`] but returns a per-link outcome
@@ -317,6 +315,17 @@ impl YantrikDB {
     ///   insert happen under ONE connection lock, so two concurrent callers
     ///   cannot both pass the gate.
     fn link_core(&self, source_rid: &str, link: &RecordLink) -> Result<(String, bool)> {
+        self.link_on(&self.conn.lock(), source_rid, link)
+    }
+
+    /// The caller holds the writer lock. The link savepoint nests inside
+    /// the record transaction for `record_with_links` (#423).
+    pub(super) fn link_on(
+        &self,
+        conn: &rusqlite::Connection,
+        source_rid: &str,
+        link: &RecordLink,
+    ) -> Result<(String, bool)> {
         if source_rid.is_empty() {
             return Err(YantrikDbError::InvalidInput(
                 "link: source_rid must be non-empty".to_string(),
@@ -336,12 +345,10 @@ impl YantrikDB {
         let link_type_str = link.link_type.as_str();
         let is_supersedes = matches!(link.link_type, crate::types::LinkType::Supersedes);
         let ts = now();
-        // Mint the canonical identity BEFORE the transaction (one id, one HLC).
+        // Mint one canonical identity for the row and its replication op.
         let edge_id = crate::id::new_id();
         let hlc_bytes = self.tick_hlc().to_bytes().to_vec();
         let applied_generation: i64 = self.search_state.load().generation as i64;
-
-        let conn = self.conn.lock();
 
         // Idempotent duplicate: return the ORIGINAL identity, no new op.
         if let Some(existing_id) = conn
@@ -363,7 +370,7 @@ impl YantrikDB {
             // the gate stays a pure function of the connection plus a
             // resolved endpoint.
             let target_in_pack = self.pack_row_ns_status(&link.target_rid)?;
-            Self::gate_supersedes(&conn, source_rid, &link.target_rid, target_in_pack)?;
+            Self::gate_supersedes(conn, source_rid, &link.target_rid, target_in_pack)?;
         }
 
         let payload = serde_json::json!({
@@ -379,7 +386,7 @@ impl YantrikDB {
         // 0.13.2: sealed on encrypted databases (see encode_oplog_payload).
         let payload_str = self.encode_oplog_payload(&serde_json::to_string(&payload)?)?;
 
-        let sp = crate::engine::savepoint::SavepointGuard::new(&conn, "link_core_txn")?;
+        let sp = crate::engine::savepoint::SavepointGuard::new(conn, "link_core_txn")?;
 
         conn.execute(
             "INSERT INTO record_links \
@@ -1425,6 +1432,121 @@ mod tests {
             .iter()
             .any(|l| l.rid == b && l.link_type == "supersedes"));
         assert!(out.iter().any(|l| l.rid == c && l.link_type == "supports"));
+    }
+
+    // #423: use the public API, including its empty-link and cutover routes.
+    fn write_linked(db: &YantrikDB, text: &str, links: &[RecordLink]) -> Result<String> {
+        db.record_with_links(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({"fact_key": "demo.reply"}),
+            &vec_seed(1.0, 8),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+            links,
+        )
+    }
+
+    fn oplog_len(db: &YantrikDB) -> i64 {
+        db.conn()
+            .query_row("SELECT count(*) FROM oplog", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn record_with_links_rolls_back_earlier_links_on_conflict() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let original = write_linked(&db, "original", &[]).unwrap();
+        let successor = RecordLink {
+            target_rid: original.clone(),
+            link_type: LinkType::Supersedes,
+        };
+        let accepted = write_linked(&db, "accepted", std::slice::from_ref(&successor)).unwrap();
+        let before = oplog_len(&db);
+        let support = RecordLink {
+            target_rid: original.clone(),
+            link_type: LinkType::Supports,
+        };
+        let err = write_linked(&db, "rejected", &[support, successor]).unwrap_err();
+        assert!(matches!(err, YantrikDbError::SupersedeConflict { .. }));
+        assert_eq!(
+            db.fact_key_heads("demo.reply", "default").unwrap(),
+            vec![accepted]
+        );
+        assert_eq!(oplog_len(&db), before);
+        assert_eq!(
+            db.linked_records(&original, LinkDirection::Inbound, None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn record_with_links_rolls_back_when_link_oplog_insert_fails() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let before = oplog_len(&db);
+        // Fail after the memory, its oplog entries and the edge have all
+        // been inserted. Preflight validation alone cannot catch this.
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_link BEFORE INSERT ON oplog
+             WHEN NEW.op_type = 'link'
+             BEGIN SELECT RAISE(ABORT, 'forced link failure'); END;",
+            )
+            .unwrap();
+        let link = RecordLink {
+            target_rid: "external".into(),
+            link_type: LinkType::Supports,
+        };
+        let err = write_linked(&db, "Alice Chen is the CEO of Acme Corp", &[link]).unwrap_err();
+        assert!(err.to_string().contains("forced link failure"), "{err}");
+        assert_eq!(oplog_len(&db), before);
+        assert_eq!(db.delta_len(), 0);
+        assert!(db
+            .search_state
+            .load()
+            .vec_index
+            .search(&vec_seed(1.0, 8), 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.apply_pending_ops_once(100).unwrap(), 0);
+        assert!(db
+            .fact_key_heads("demo.reply", "default")
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.graph_index.read().entity_count(), 0);
+        for table in ["memories", "record_links", "entities", "memory_entities"] {
+            let count: i64 = db
+                .conn()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn record_with_links_never_queues_a_record_without_its_links() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.write_router.switch_to_queueing();
+        let before = oplog_len(&db);
+        let link = RecordLink {
+            target_rid: "external".into(),
+            link_type: LinkType::Supports,
+        };
+        assert!(matches!(
+            write_linked(&db, "linked", &[link]),
+            Err(YantrikDbError::LinkedRecordDeferredDuringReembed)
+        ));
+        assert_eq!(oplog_len(&db), before);
+        write_linked(&db, "plain", &[]).unwrap();
+        assert_eq!(oplog_len(&db), before + 1);
     }
 
     #[test]
