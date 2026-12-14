@@ -8,10 +8,52 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.29.0 — 2026-12-14
+
+### Upgrade notes
+
+- **Upgrade from 0.28.0 promptly**: 0.28.0 can hang in `stats()` and
+  `think()` (#416, under Fixed).
+- Schema unchanged (v56). Rolling back to 0.28.0 opens the same store.
+- Rust API: `YantrikDbError` gains `WriteExceedsDeltaCapacity`, so an
+  exhaustive `match` on it needs a new arm; `recall_profiled`,
+  `RecallTimings`, `RecallProfiledResult` and the `profiling` feature are
+  removed (use the explain report's `stage_ms`).
+- A batch with more new records than the delta holds (`YANTRIKDB_DELTA_MAX`,
+  default 256) now fails at once with `WriteExceedsDeltaCapacity` instead of
+  `Backpressure` forever. Split such batches.
+- In the default `refuse` foreign-SQLite mode, an engine whose commit hook
+  cannot be registered now fails to open instead of opening without it.
+
 ### Fixed
 
+- **`stats()` and `think()` could hang forever (#416).** `stats()` read the graph
+  index count and edge count with two `graph_index.read()` calls inside one
+  struct literal, so the first read guard was still held when the second
+  was requested. `parking_lot`'s `RwLock` is task-fair: once a writer is
+  waiting, new readers block, even on a thread that already holds a read
+  guard. A materializer thread linking entities (`graph_index.write()`)
+  that queued between the two reads waited on the first guard, and the
+  second read waited on the materializer. Both blocked for good, and every
+  other materializer queued behind them. `think()` calls `stats()` twice
+  per cycle (the consolidation trigger and phase 3), so the hang mostly
+  showed up there. Native stacks of a stalled process show the main thread
+  in `think` → `check_consolidation_triggers` → `stats` →
+  `RawRwLock::lock_shared_slow`, and materializers in
+  `apply_pending_ops_once` → `lock_exclusive_slow`/`wait_for_readers`.
+  The same literal also held its `scoring_cache.read()` guard through the
+  stuck read, so when `stats()` ran on another thread, the next write hung
+  too: `record` holds the write connection and waits in `cache_insert` for
+  `scoring_cache.write()`, and the materializers then wait for the
+  connection. `stats()` now takes each in-memory lock in its own statement
+  and holds no guard while acquiring another.
+  - Stress, 24 processes running the LongMemEval `record_text` +
+    `think()` loop for 40 minutes: 0.28.0 stalled 24 times in 230
+    questions; the fix stalled 0 times in 349 questions.
+  - `record_text` on one thread with `stats()` polled from another,
+    6 processes for 5 minutes: 0.28.0 hung in all 6; the fix in none.
 - **A write that can never fit is refused instead of retried forever
-  (#415).** A `record_batch` reserves one delta slot per new item, all at
+  (#415, #421).** A `record_batch` reserves one delta slot per new item, all at
   once, before it commits. Reserved entries cannot be compacted, so the most
   one write can ever get is an empty delta: `delta_max` slots
   (`YANTRIKDB_DELTA_MAX`, default 256). A batch of 257 or more new records
@@ -33,11 +75,32 @@ this file up to date; contributors are welcome to add an entry under
     instead of answering `Backpressure` forever.
   - The bench seeders (`bench_utils`, `engine_bench`) wrote 500- and
     1,000-record batches and hung; they now write in parts of `delta_max`.
+- **Fail closed when the commit hook cannot be registered (#401).** The
+  result of registering the foreign-write commit hook was dropped, so if
+  registration failed the engine opened without the guarantee that a
+  foreign SQLite write is refused. In the default `ForeignSqliteMode::Refuse`
+  the error now fails `open()` (reusing `Error::Database`); `Warn` and `Off`
+  log it at error level and continue.
+- **The WAL file is bounded (#403, part of #299).** A passive checkpoint
+  resets the WAL's write offset but never shrinks the file, so one growth
+  episode (for example a long-held read snapshot) left the `-wal` file at
+  its high-water mark for the life of the process: 76 MB beside a 12 MB
+  database in one reproduction. The write connection now sets
+  `PRAGMA journal_size_limit=4194304`, one autocheckpoint band. The file
+  can still grow while a reader pins a snapshot, and returns to 4 MB once a
+  checkpoint completes and writes resume.
+- **The adaptive score reads the runtime tuning (#409).** `YANTRIKDB_PW_*`
+  and `YANTRIKDB_POLICY_BUDGET` changed the late multipliers but not the base
+  score, which read compile-time constants, so an operator tuned half the
+  formula. `adaptive_composite_score_with` and `adaptive_contributions_with`
+  take a `&Tuning`; the existing functions delegate with the process tuning.
+  At the defaults the score is bit-identical to before (a test pins it), and
+  `explain` contributions come from the same source as the score.
 
 ### Changed
 
-- **The importance fallback lane is bounded (route A of the 2026-12 perf
-  plan).** Above 5,000 records the lane admitted `importance >= 0.5`, the
+- **The importance fallback lane is bounded (#420; route A of the 2026-12
+  perf plan).** Above 5,000 records the lane admitted `importance >= 0.5`, the
   default importance, so every record qualified and recall read the
   embedding of every record the vector search had not returned, from
   SQLite, on every call: 54 to 71% of recall time in the profile, and the
@@ -54,7 +117,7 @@ this file up to date; contributors are welcome to add an entry under
     with moderate similarity and no keyword route. The anchor must reach
     the top 10 through the lane. It does with the old lane and with this
     one, and does not with the lane off.
-- **Namespace-aware candidate generation (#414).** A scoped recall drew its
+- **Namespace-aware candidate generation (#414, #420).** A scoped recall drew its
   vector candidates from the whole store's index and filtered by namespace
   afterwards, so a small namespace beside a large one could get none.
   Above 5,000 records the unbounded fallback lane hid this; below, nothing
@@ -89,56 +152,8 @@ this file up to date; contributors are welcome to add an entry under
   over 0.2 to 0.9). Scoped to the gold session's namespace, hit@1/5/10
   were unchanged and top-10 sets matched on 31 of 36 and 8 of 10; main
   returned a short list once, this branch never.
-
-### Added
-
-- **Per-stage timers in the one recall pipeline.** `recall_inner` marks
-  each stage boundary (vector search, cache scoring, importance fallback,
-  valid-time universe, FTS, claims, valence, lexical rescue, graph, packs,
-  superseded check, ranking, explain, selection, hydration, snippets, side
-  effects, stamps). The stages tile the call, so their sum is the call's
-  wall time. One `Instant::now()` per boundary; no allocation unless an
-  explain report is requested.
-  - The explain report (`recall_explained`, `recall_text_explained`,
-    Python `recall_text(..., explain=True)`) carries `stage_ms`: this
-    call's milliseconds per stage, plus `total`.
-  - `stats()` carries `recall_stage_ms_since_boot` (cumulative ms per
-    stage) and `recall_stage_calls_since_boot` (successful recalls; a
-    discarded seqlock attempt is not counted).
-- **SQLite page cache and memory-mapped I/O are sized** on the write
-  connection and on every read-pool connection. The engine set neither, so
-  SQLite's 2 MB default cache served stores of 75 MB to 1 GB.
-  - `YANTRIKDB_SQLITE_CACHE_MB`: page cache per connection, default 64
-    (five connections with the default pool, so 320 MB at most). 0 keeps
-    SQLite's default.
-  - `YANTRIKDB_SQLITE_MMAP_MB`: memory-mapped window per connection,
-    default 256, **0 on Windows**. On Windows a mapped file cannot be
-    truncated while another connection maps it, so the VACUUM that erases
-    freed pages after the oplog-seal migration left the plaintext in the
-    file's tail: `encryption_canary::migration_erases_freed_pages_not_merely_live_rows`
-    fails there with mapping on. It passes on Linux (checked under WSL2).
-  - In-memory databases are left alone. A pragma that fails is logged and
-    never fails the open. Neither setting changes a result.
-  - Measured on public LongMemEval-S stores (Windows, heavily loaded
-    machine, same binary, full recall p50): 20,000 records 1,799 ms with
-    neither, 644 ms with the 64 MB cache, 559 ms with a 256 MB map, 528 ms
-    with both; 5,500 records 257, 119, 163 and 175 ms. The cache alone
-    takes most of the gain, which is why mapping can stay off on Windows.
-
-### Removed
-
-- **`recall_profiled`, `RecallTimings`, `RecallProfiledResult` and the
-  `profiling` cargo feature.** The profiled recall was a second copy of
-  the pipeline. It received fixes only when someone remembered, shipped
-  uncompilable once, and reported the importance fallback and the FTS
-  lanes as one number. The stage timers above replace it; the
-  `profile_recall` example now reads them from the explain report and
-  builds without a feature flag.
-
-### Changed
-
 - **Entity names are indexed, so ingest no longer slows as the store
-  grows.** Every write matched the new record against every known entity
+  grows (#419).** Every write matched the new record against every known entity
   name, re-tokenizing each name each time (`record.rs`, and the
   materializer in `stats.rs` for single writes). Entities grow about 2.4
   per record, so batch ingest fell from 264 to 9.5 records/s between 500
@@ -166,34 +181,81 @@ this file up to date; contributors are welcome to add an entry under
     known entities: the heuristic pass runs first, then the index is read
     under a single read guard (no connection lock is taken while it is
     held).
+- **Text substitution conflicts need a relation (#417).** The eight seeded
+  substitution categories (roles, cloud providers, languages and the rest)
+  are now `relational`: a token swap is a conflict only when it is the
+  object of the same single-valued relation cue. "We use Python" beside "we
+  also use Rust" no longer conflicts. Learned and unknown categories keep
+  their stored mode. On LongMemEval-S stores ingested the way the Hermes
+  plugin does (500 stores, no LLM), false conflict flags fell from 3.35 to
+  0.02 per store; in a hand-labelled sample of 30 old flags, none was true.
+  True changed-fact detection is unchanged (0 of 70), which is the job of
+  named facts written by the caller.
+- **pyo3 0.29.3 (#400).** Clears RUSTSEC-2026-0176 and RUSTSEC-2026-0177 in
+  0.28.3. No change to the Python API.
 
-### Fixed
+### Added
 
-- **`stats()` and `think()` could hang forever.** `stats()` read the graph
-  index count and edge count with two `graph_index.read()` calls inside one
-  struct literal, so the first read guard was still held when the second
-  was requested. `parking_lot`'s `RwLock` is task-fair: once a writer is
-  waiting, new readers block, even on a thread that already holds a read
-  guard. A materializer thread linking entities (`graph_index.write()`)
-  that queued between the two reads waited on the first guard, and the
-  second read waited on the materializer. Both blocked for good, and every
-  other materializer queued behind them. `think()` calls `stats()` twice
-  per cycle (the consolidation trigger and phase 3), so the hang mostly
-  showed up there. Native stacks of a stalled process show the main thread
-  in `think` → `check_consolidation_triggers` → `stats` →
-  `RawRwLock::lock_shared_slow`, and materializers in
-  `apply_pending_ops_once` → `lock_exclusive_slow`/`wait_for_readers`.
-  The same literal also held its `scoring_cache.read()` guard through the
-  stuck read, so when `stats()` ran on another thread, the next write hung
-  too: `record` holds the write connection and waits in `cache_insert` for
-  `scoring_cache.write()`, and the materializers then wait for the
-  connection. `stats()` now takes each in-memory lock in its own statement
-  and holds no guard while acquiring another.
-  - Stress, 24 processes running the LongMemEval `record_text` +
-    `think()` loop for 40 minutes: 0.28.0 stalled 24 times in 230
-    questions; the fix stalled 0 times in 349 questions.
-  - `record_text` on one thread with `stats()` polled from another,
-    6 processes for 5 minutes: 0.28.0 hung in all 6; the fix in none.
+- **Per-stage timers in the one recall pipeline (#418).** `recall_inner` marks
+  each stage boundary (vector search, cache scoring, importance fallback,
+  valid-time universe, FTS, claims, valence, lexical rescue, graph, packs,
+  superseded check, ranking, explain, selection, hydration, snippets, side
+  effects, stamps). The stages tile the call, so their sum is the call's
+  wall time. One `Instant::now()` per boundary; no allocation unless an
+  explain report is requested.
+  - The explain report (`recall_explained`, `recall_text_explained`,
+    Python `recall_text(..., explain=True)`) carries `stage_ms`: this
+    call's milliseconds per stage, plus `total`.
+  - `stats()` carries `recall_stage_ms_since_boot` (cumulative ms per
+    stage) and `recall_stage_calls_since_boot` (successful recalls; a
+    discarded seqlock attempt is not counted).
+- **SQLite page cache and memory-mapped I/O are sized (#418)** on the write
+  connection and on every read-pool connection. The engine set neither, so
+  SQLite's 2 MB default cache served stores of 75 MB to 1 GB.
+  - `YANTRIKDB_SQLITE_CACHE_MB`: page cache per connection, default 64
+    (five connections with the default pool, so 320 MB at most). 0 keeps
+    SQLite's default.
+  - `YANTRIKDB_SQLITE_MMAP_MB`: memory-mapped window per connection,
+    default 256, **0 on Windows**. On Windows a mapped file cannot be
+    truncated while another connection maps it, so the VACUUM that erases
+    freed pages after the oplog-seal migration left the plaintext in the
+    file's tail: `encryption_canary::migration_erases_freed_pages_not_merely_live_rows`
+    fails there with mapping on. It passes on Linux (checked under WSL2).
+  - In-memory databases are left alone. A pragma that fails is logged and
+    never fails the open. Neither setting changes a result.
+  - Measured on public LongMemEval-S stores (Windows, heavily loaded
+    machine, same binary, full recall p50): 20,000 records 1,799 ms with
+    neither, 644 ms with the 64 MB cache, 559 ms with a 256 MB map, 528 ms
+    with both; 5,500 records 257, 119, 163 and 175 ms. The cache alone
+    takes most of the gain, which is why mapping can stay off on Windows.
+- **A pluggable relation registry (#417).** `knowledge/relation_registry.rs`
+  with a built-in default (`relations.default.json`) that is exactly the old
+  functional-relation list, so the claims layer behaves as before; a test
+  pins it. Domain registries load from JSON: `load_relation_registry(path)`,
+  `load_relation_registry_json(json)`, `reset_relation_registry()` and the
+  `functional_relations()` probe, in Rust and Python. A definition carries
+  `name` and `cardinality` (`single`/`multi`), which take effect, and
+  aliases, text cues, `change_cues`, `inverse`, `transitive` and `maps_to`
+  (schema.org, FOAF or PROV-O ids), which are parsed and stored for later
+  use. Unknown relations behave as before.
+- **Relation-change conflicts (#417).** Two texts giving different values for
+  the same single-valued relation ("live in Denver" then "moved to Austin")
+  are flagged, older record as A and newer as B, with the newer value and
+  whether a change cue was used in the reason. It needs an "I"/"we" or a
+  repeated proper-name subject and a capitalised or numeric object, and
+  stays out of the way when both records already carry claims.
+- **`WriteExceedsDeltaCapacity` (#421)**, a new `YantrikDbError` variant and
+  Python exception; see Fixed.
+
+### Removed
+
+- **`recall_profiled`, `RecallTimings`, `RecallProfiledResult` and the
+  `profiling` cargo feature (#418).** The profiled recall was a second copy of
+  the pipeline. It received fixes only when someone remembered, shipped
+  uncompilable once, and reported the importance fallback and the FTS
+  lanes as one number. The stage timers above replace it; the
+  `profile_recall` example now reads them from the explain report and
+  builds without a feature flag.
 
 ## 0.28.0 — 2026-12-10
 
