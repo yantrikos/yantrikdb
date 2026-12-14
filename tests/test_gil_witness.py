@@ -777,6 +777,10 @@ RELEASES = {
 
 # Detached, but not witnessable offline: see the module docstring's limit.
 UNWITNESSED = {
+    "load_relation_registry": (
+        "detached for the file read, but reading a small JSON registry takes "
+        "microseconds; a witness could not see the release without faking it"
+    ),
     "unmount_pack": (
         "detached because dropping a pack closes its SQLite connection, but "
         "only the first call has a pack to drop, and closing a read-only "
@@ -802,6 +806,10 @@ UNWITNESSED = {
 }
 
 HOLDS = {
+    # relation registry (#417): in-memory registry, no store
+    "functional_relations": "in-memory registry read, no store",
+    "reset_relation_registry": "in-memory registry swap, no store",
+    "load_relation_registry_json": "parses a small document and swaps the in-memory registry; no store",
     # no store involved
     "with_default": "constructor",
     "generate_pack_keypair": "static helper: no store",

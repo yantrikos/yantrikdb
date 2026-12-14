@@ -331,6 +331,13 @@ pub struct YantrikDB {
     pub(crate) reranker: RwLock<Option<std::sync::Arc<dyn crate::types::Reranker>>>,
     /// Cache of active sessions: namespace → session_id
     pub(crate) active_sessions: RwLock<HashMap<String, String>>,
+    /// The relation registry both conflict detectors read: which relations
+    /// are single-valued, their text cues, and per-category substitution
+    /// modes. Starts as the built-in default; hosts merge domain registries
+    /// over it with [`Self::load_relation_registry`]. Readers clone the `Arc`
+    /// and drop the lock at once.
+    pub(crate) relation_registry:
+        RwLock<std::sync::Arc<crate::relation_registry::RelationRegistry>>,
     /// **Issue #41 reembed primitive.** Synchronized cutover barrier
     /// between synchronous writes (`Normal` state) and queued writes
     /// (`Queueing` state during reembed). Writers acquire via
@@ -1852,6 +1859,7 @@ impl YantrikDB {
             embedder: None,
             reranker: RwLock::new(None),
             active_sessions: RwLock::new(active_sessions),
+            relation_registry: RwLock::new(crate::relation_registry::builtin_registry()),
             // Issue #41: WriteRouter starts in Normal state. Reembed
             // is the only path that flips it to Queueing; until then,
             // every record/record_text takes the synchronous path

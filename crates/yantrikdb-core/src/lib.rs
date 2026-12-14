@@ -23,7 +23,7 @@ pub use cognition::{
     tick, triggers, world_model,
 };
 pub use distributed::{conflict, replication, sync};
-pub use knowledge::{graph, graph_index};
+pub use knowledge::{graph, graph_index, relation_registry};
 pub use vector::hnsw;
 
 // ── Convenience re-exports ──
