@@ -1961,9 +1961,18 @@ pub struct RelationshipDepth {
 pub struct SubstitutionCategory {
     pub id: String,
     pub name: String,
+    /// The STORED mode (`substitution_categories.conflict_mode`). For a
+    /// category the relation registry names, this is not what runs: see
+    /// `effective_mode`.
     pub conflict_mode: String,
     pub status: String,
     pub member_count: i64,
+    /// The mode the conflict scan applies: `exclusive`, `relational` or
+    /// `multi` (never conflicts).
+    pub effective_mode: String,
+    /// `registry` when the relation registry names the category (its mode
+    /// wins), `stored` when `conflict_mode` decides.
+    pub mode_source: String,
 }
 
 /// A member of a substitution category.

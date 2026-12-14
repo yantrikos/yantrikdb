@@ -34,6 +34,20 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **`substitution_categories()` reports the mode the conflict scan applies
+  (#312).** Since 0.29.0 (#417) the relation registry decides each seeded
+  category's mode, so the eight seeds conflict only under a relation
+  (`relational`) while the stored `conflict_mode` column still says
+  `exclusive`. The listing showed only the column, so it reported a mode that
+  was not the one running. Each category now also carries `effective_mode`
+  (`exclusive`, `relational`, or `multi` for never) and `mode_source`
+  (`registry` or `stored`). One function decides the mode for both the scan
+  and the listing, so they cannot disagree. `conflict_mode` keeps its
+  meaning (the stored value). Rust: `SubstitutionCategory` gains two public
+  fields.
+
+### Fixed
+
 - **`fact_key_heads` no longer walks the whole namespace.** Its
   `ORDER BY created_at` led SQLite to use `idx_memories_source_turn`
   (namespace, created_at, …) and scan every row of the namespace instead of
