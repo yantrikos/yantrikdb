@@ -1253,8 +1253,11 @@ impl YantrikDB {
         })
     }
 
-    /// List all substitution categories with member counts.
+    /// List all substitution categories with member counts, each with the
+    /// mode the conflict scan actually applies (`effective_mode`) and where it
+    /// comes from (`mode_source`). `conflict_mode` stays the stored column.
     pub fn substitution_categories(&self) -> Result<Vec<SubstitutionCategory>> {
+        let registry = self.relation_registry();
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.name, c.conflict_mode, c.status,
@@ -1266,12 +1269,21 @@ impl YantrikDB {
 
         let cats = stmt
             .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let conflict_mode: String = row.get(2)?;
+                let (mode, source) = crate::relation_registry::effective_category_mode(
+                    &registry,
+                    &name,
+                    &conflict_mode,
+                );
                 Ok(SubstitutionCategory {
                     id: row.get(0)?,
-                    name: row.get(1)?,
-                    conflict_mode: row.get(2)?,
+                    name,
+                    conflict_mode,
                     status: row.get(3)?,
                     member_count: row.get(4)?,
+                    effective_mode: mode.as_str().to_string(),
+                    mode_source: source.as_str().to_string(),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;

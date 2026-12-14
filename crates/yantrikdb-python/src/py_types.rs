@@ -727,6 +727,8 @@ pub fn substitution_category_to_dict(
     dict.set_item("conflict_mode", &c.conflict_mode)?;
     dict.set_item("status", &c.status)?;
     dict.set_item("member_count", c.member_count)?;
+    dict.set_item("effective_mode", &c.effective_mode)?;
+    dict.set_item("mode_source", &c.mode_source)?;
     Ok(dict.into())
 }
 

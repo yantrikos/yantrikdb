@@ -1439,11 +1439,8 @@ impl SubstitutionIndex {
         let mut pairs = std::collections::HashMap::new();
         let mut relational = std::collections::HashSet::new();
         for (key, (cat, stored)) in load_substitution_pairs_with_modes(conn)? {
-            let mode = match registry.category_mode(&cat) {
-                Some(m) => m,
-                None if stored == "exclusive" => CategoryMode::Exclusive,
-                None => continue,
-            };
+            let (mode, _) =
+                crate::relation_registry::effective_category_mode(registry, &cat, &stored);
             match mode {
                 CategoryMode::Multi => continue,
                 CategoryMode::Relational => {
@@ -3317,6 +3314,79 @@ mod relation_aware_substitution_tests {
         assert!(c[0]
             .detection_reason
             .contains("cloud_providers substitution"));
+    }
+
+    /// `substitution_categories()` reports the mode the scan applies, not only
+    /// the stored column (#312: the seeds said `exclusive` while the registry
+    /// applied `relational`). One rule decides both, so they cannot disagree.
+    #[test]
+    fn category_listing_reports_the_mode_the_scan_applies() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.learn_category_members(
+            "pet_names",
+            &[("rex".to_string(), 0.9), ("fido".to_string(), 0.9)],
+            "manual",
+        )
+        .unwrap();
+        let find = |name: &str| {
+            db.substitution_categories()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("no category {name}"))
+        };
+
+        // A seeded category: the registry names it, so its mode wins.
+        let seed = find("llm_providers");
+        assert_eq!(
+            seed.conflict_mode, "exclusive",
+            "the stored column is unchanged"
+        );
+        assert_eq!(seed.effective_mode, "relational");
+        assert_eq!(seed.mode_source, "registry");
+
+        // A learned category the registry does not name: the stored mode decides.
+        let learned = find("pet_names");
+        assert_eq!(learned.effective_mode, learned.conflict_mode);
+        assert_eq!(learned.mode_source, "stored");
+
+        // A plugged registry overrides a seed, and the listing follows.
+        set_category_mode(&db, "llm_providers", "multi");
+        assert_eq!(find("llm_providers").effective_mode, "multi");
+        set_category_mode(&db, "pet_names", "relational");
+        let plugged = find("pet_names");
+        assert_eq!(
+            (
+                plugged.effective_mode.as_str(),
+                plugged.mode_source.as_str()
+            ),
+            ("relational", "registry")
+        );
+    }
+
+    /// The rule behind both the scan and the listing, for every stored value.
+    #[test]
+    fn effective_mode_rule() {
+        use crate::relation_registry::{
+            effective_category_mode, CategoryMode, ModeSource, RelationRegistry,
+        };
+        let reg = RelationRegistry::builtin();
+        assert_eq!(
+            effective_category_mode(&reg, "roles", "exclusive"),
+            (CategoryMode::Relational, ModeSource::Registry)
+        );
+        assert_eq!(
+            effective_category_mode(&reg, "learned_x", "exclusive"),
+            (CategoryMode::Exclusive, ModeSource::Stored)
+        );
+        // Without the registry, only a stored `exclusive` ever conflicts.
+        for stored in ["relational", "multi", "anything"] {
+            assert_eq!(
+                effective_category_mode(&reg, "learned_x", stored),
+                (CategoryMode::Multi, ModeSource::Stored),
+                "{stored}"
+            );
+        }
     }
 
     /// A single-valued change is flagged and ordered: memory_a is the older
