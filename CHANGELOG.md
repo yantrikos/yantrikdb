@@ -8,6 +8,30 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **`fact_keys(namespace, prefix, limit)`: enumerate named facts by key
+  prefix.** Read-only. Returns every named fact in the namespace whose key
+  starts with `prefix`, in ascending key order, each with its current
+  version(s) as `fact_key_heads` defines them (active, not the target of a
+  selected active `supersedes` link), newest first, and each head's rid,
+  `created_at`, text and metadata, so a caller can render values without a
+  read per key. More than one head means two writers raced. One statement
+  (one snapshot) walks the `idx_memories_fact_key` partial index as a range
+  from the prefix and stops after `limit` keys (1 to 1,000);
+  `truncated` says more keys matched, and a key is never split across the
+  limit. The prefix is lowercased and uses the key alphabet; the empty
+  prefix matches every key. Python: `db.fact_keys(prefix="",
+  namespace="default", limit=100)` returns `{"keys": [{"key", "heads":
+  [{"rid", "created_at", "text", "metadata"}]}], "truncated"}` and raises
+  `ValueError` for a bad prefix or limit. Rust: `FactKeyListing`,
+  `FactKeyHeads`, `FactKeyHead`, `FACT_KEYS_MAX_LIMIT`,
+  `fact_key::normalize_fact_key_prefix`. A plan test plans the exact
+  statement: a statement ordered by `created_at` (the shape #425 fixed in
+  `fact_key_heads`) plans as `SEARCH m USING INDEX idx_memories_source_turn
+  (namespace=?)` and fails it. Built for the working-set capsule in the MCP
+  server, which renders current state from the heads under `work/`.
+
 ### Fixed
 
 - **`substitution_categories()` reports the mode the conflict scan applies

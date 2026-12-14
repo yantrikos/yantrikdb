@@ -759,3 +759,271 @@ fn the_head_lookup_uses_the_partial_index() {
     keyed.reverse();
     assert_eq!(db.fact_key_heads("a/b", "default").unwrap(), keyed);
 }
+
+// ── fact_keys: enumerate current heads by prefix ──
+
+fn rec_at(db: &YantrikDB, text: &str, key: &str, ns: &str, ts: f64) -> String {
+    db.record_with_idempotency(
+        text,
+        "semantic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({"fact_key": key, "value": text}),
+        &vec_seed(1.0, 8),
+        ns,
+        0.8,
+        "general",
+        "user",
+        None,
+        None,
+        Some(ts),
+    )
+    .unwrap()
+}
+
+fn listed(listing: &crate::FactKeyListing) -> Vec<(String, Vec<String>)> {
+    listing
+        .keys
+        .iter()
+        .map(|k| {
+            (
+                k.key.clone(),
+                k.heads.iter().map(|h| h.rid.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn fact_keys_groups_current_heads_by_key_in_key_order() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    assert_eq!(
+        db.fact_keys("default", "work/", 100).unwrap(),
+        crate::FactKeyListing::default()
+    );
+
+    let s1 = rec_at(&db, "status one", "work/engine/status", "default", 1_000.0);
+    let s2 = rec_at(&db, "status two", "work/engine/status", "default", 2_000.0);
+    supersede(&db, &s2, &s1);
+    let next = rec_at(&db, "next step", "work/engine/next", "default", 1_500.0);
+    // Two writers raced on the plugin's blocker: both are current.
+    let b1 = rec_at(&db, "blocker a", "work/plugin/blocker", "default", 3_000.0);
+    let b2 = rec_at(&db, "blocker b", "work/plugin/blocker", "default", 4_000.0);
+    // Outside the prefix, and the same key in another namespace.
+    let host = rec_at(&db, "host ip", "ct128/ip", "default", 1_000.0);
+    let lab = rec_at(&db, "lab status", "work/engine/status", "lab", 5_000.0);
+    // Unkeyed records never appear.
+    rec(&db, "an unnamed note", serde_json::json!({}), "default");
+
+    let work = db.fact_keys("default", "work/", 100).unwrap();
+    assert!(!work.truncated);
+    assert_eq!(
+        listed(&work),
+        vec![
+            ("work/engine/next".to_string(), vec![next.clone()]),
+            ("work/engine/status".to_string(), vec![s2.clone()]),
+            (
+                "work/plugin/blocker".to_string(),
+                vec![b2.clone(), b1.clone()]
+            ),
+        ],
+        "keys ascend; a superseded version is not a head; raced heads are newest first"
+    );
+    let status = &work.keys[1].heads[0];
+    assert_eq!(status.text, "status two");
+    assert_eq!(status.created_at, 2_000.0);
+    assert_eq!(status.metadata["value"], "status two");
+    assert_eq!(status.metadata["fact_key"], "work/engine/status");
+
+    // The prefix is normalised like a key, and need not end at a '/'.
+    let engine = db.fact_keys("", " WORK/Engine/ ", 100).unwrap();
+    assert_eq!(engine.keys.len(), 2);
+    assert_eq!(
+        listed(&db.fact_keys("default", "work/engine/status", 100).unwrap()),
+        vec![("work/engine/status".to_string(), vec![s2.clone()])],
+        "a key equal to the prefix is included"
+    );
+    assert_eq!(
+        listed(&db.fact_keys("default", "work/eng", 100).unwrap()).len(),
+        2
+    );
+    assert!(db
+        .fact_keys("default", "work/engine/statuses", 100)
+        .unwrap()
+        .keys
+        .is_empty());
+
+    // The empty prefix is every key in the namespace.
+    let all = db.fact_keys("default", "", 100).unwrap();
+    assert_eq!(all.keys[0].key, "ct128/ip");
+    assert_eq!(all.keys[0].heads[0].rid, host);
+    assert_eq!(all.keys.len(), 4);
+
+    // Another namespace is another set of facts.
+    assert_eq!(
+        listed(&db.fact_keys("lab", "work/", 100).unwrap()),
+        vec![("work/engine/status".to_string(), vec![lab])]
+    );
+
+    // The enumerator agrees with the per-key lookup on every key.
+    for entry in &all.keys {
+        let heads: Vec<String> = entry.heads.iter().map(|h| h.rid.clone()).collect();
+        assert_eq!(db.fact_key_heads(&entry.key, "default").unwrap(), heads);
+    }
+}
+
+#[test]
+fn fact_keys_stops_at_the_limit_and_says_so() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for (i, line) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        // Two versions per key, so a page boundary falls between rows of
+        // one key only if grouping is wrong.
+        let k = format!("work/{line}/status");
+        rec_at(&db, &format!("{line} old"), &k, "default", i as f64);
+        rec_at(&db, &format!("{line} new"), &k, "default", 100.0 + i as f64);
+    }
+    let two = db.fact_keys("default", "work/", 2).unwrap();
+    assert!(two.truncated);
+    assert_eq!(
+        two.keys.iter().map(|k| k.key.as_str()).collect::<Vec<_>>(),
+        vec!["work/a/status", "work/b/status"]
+    );
+    assert!(
+        two.keys.iter().all(|k| k.heads.len() == 2),
+        "a key is never split across the limit"
+    );
+    let five = db.fact_keys("default", "work/", 5).unwrap();
+    assert!(!five.truncated, "exactly `limit` keys is not truncated");
+    assert_eq!(five.keys.len(), 5);
+    assert!(db.fact_keys("default", "work/", 6).unwrap().keys.len() == 5);
+
+    for bad_limit in [0, crate::FACT_KEYS_MAX_LIMIT + 1] {
+        assert!(matches!(
+            db.fact_keys("default", "work/", bad_limit).unwrap_err(),
+            crate::error::YantrikDbError::InvalidInput(_)
+        ));
+    }
+    assert!(db
+        .fact_keys("default", "work/", crate::FACT_KEYS_MAX_LIMIT)
+        .is_ok());
+    for bad_prefix in ["-work", "work/%", "work/ engine", "/"] {
+        assert!(
+            matches!(
+                db.fact_keys("default", bad_prefix, 10).unwrap_err(),
+                crate::error::YantrikDbError::InvalidInput(_)
+            ),
+            "{bad_prefix:?} should be refused"
+        );
+    }
+}
+
+#[test]
+fn fact_keys_omits_forgotten_heads_and_fully_forgotten_keys() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let v1 = rec_at(&db, "v1", "work/x/status", "default", 1.0);
+    let v2 = rec_at(&db, "v2", "work/x/status", "default", 2.0);
+    supersede(&db, &v2, &v1);
+    let gone = rec_at(&db, "only version", "work/y/status", "default", 3.0);
+    assert!(db.forget(&v2).unwrap());
+    assert!(db.forget(&gone).unwrap());
+    let listing = db.fact_keys("default", "work/", 10).unwrap();
+    for entry in &listing.keys {
+        assert!(
+            entry.heads.iter().all(|h| h.rid != v2 && h.rid != gone),
+            "a tombstoned record is never a head: {listing:?}"
+        );
+    }
+    assert!(
+        listing.keys.iter().all(|k| k.key != "work/y/status"),
+        "a key whose only version was forgotten is absent: {listing:?}"
+    );
+    // Same answer as the per-key lookup.
+    let x: Vec<String> = listing
+        .keys
+        .iter()
+        .filter(|k| k.key == "work/x/status")
+        .flat_map(|k| k.heads.iter().map(|h| h.rid.clone()))
+        .collect();
+    assert_eq!(x, db.fact_key_heads("work/x/status", "default").unwrap());
+}
+
+#[test]
+fn fact_keys_decrypts_text_and_metadata_on_an_encrypted_store() {
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(11).wrapping_add(3);
+    }
+    let db = YantrikDB::new_encrypted(":memory:", 8, &key).unwrap();
+    let rid = rec_at(&db, "sealed status", "work/vault/status", "default", 10.0);
+    let listing = db.fact_keys("default", "work/", 10).unwrap();
+    assert_eq!(listing.keys.len(), 1);
+    let head = &listing.keys[0].heads[0];
+    assert_eq!(head.rid, rid);
+    assert_eq!(head.text, "sealed status");
+    assert_eq!(head.metadata["value"], "sealed status");
+}
+
+fn fact_keys_plan(db: &YantrikDB) -> Vec<String> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::engine::links::FACT_KEYS_SQL
+        ))
+        .unwrap();
+    stmt.query_map(rusqlite::params!["default", "work/", "work/~"], |r| {
+        r.get::<_, String>(3)
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+/// Plans the exact statement `fact_keys` runs, on a namespace where most
+/// rows are unkeyed or keyed outside the prefix. The scan must be a range
+/// over the partial index in key order: no walk of the namespace by
+/// `created_at`, and no sort step that would read every match before
+/// returning the first.
+#[test]
+fn the_prefix_scan_is_a_range_over_the_partial_index() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    // 240 rows: under the vector delta's 256-write admission cap.
+    for i in 0..240 {
+        let meta = match i % 3 {
+            0 => serde_json::json!({}),
+            1 => serde_json::json!({"fact_key": format!("host/h{i}")}),
+            _ => serde_json::json!({"fact_key": format!("work/l{i}/status")}),
+        };
+        rec(&db, &format!("row {i}"), meta, "default");
+    }
+    {
+        let conn = db.conn();
+        conn.execute_batch("ANALYZE").unwrap();
+    }
+    let plan = fact_keys_plan(&db);
+    let memories_step: Vec<&String> = plan
+        .iter()
+        .filter(|p| p.contains(" m ") || p.ends_with(" m"))
+        .collect();
+    assert!(
+        memories_step
+            .iter()
+            .any(|p| p.contains("idx_memories_fact_key")
+                && p.contains("fact_key>?")
+                && p.contains("fact_key<?")),
+        "the prefix scan must be a range over the fact_key index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|p| p.contains("TEMP B-TREE")),
+        "the scan must come out in key order without a sort: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|p| p.contains("idx_memories_source_turn")),
+        "the prefix scan must not walk the namespace by created_at: {plan:?}"
+    );
+    let listing = db.fact_keys("default", "work/", 1000).unwrap();
+    assert_eq!(listing.keys.len(), 80);
+    assert!(listing.keys.iter().all(|k| k.key.starts_with("work/")));
+    assert!(listing.keys.windows(2).all(|w| w[0].key < w[1].key));
+}
