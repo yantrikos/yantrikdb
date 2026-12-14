@@ -53,6 +53,34 @@ this file up to date; contributors are welcome to add an entry under
   `profile_recall` example now reads them from the explain report and
   builds without a feature flag.
 
+### Fixed
+
+- **`stats()` and `think()` could hang forever.** `stats()` read the graph
+  index count and edge count with two `graph_index.read()` calls inside one
+  struct literal, so the first read guard was still held when the second
+  was requested. `parking_lot`'s `RwLock` is task-fair: once a writer is
+  waiting, new readers block, even on a thread that already holds a read
+  guard. A materializer thread linking entities (`graph_index.write()`)
+  that queued between the two reads waited on the first guard, and the
+  second read waited on the materializer. Both blocked for good, and every
+  other materializer queued behind them. `think()` calls `stats()` twice
+  per cycle (the consolidation trigger and phase 3), so the hang mostly
+  showed up there. Native stacks of a stalled process show the main thread
+  in `think` → `check_consolidation_triggers` → `stats` →
+  `RawRwLock::lock_shared_slow`, and materializers in
+  `apply_pending_ops_once` → `lock_exclusive_slow`/`wait_for_readers`.
+  The same literal also held its `scoring_cache.read()` guard through the
+  stuck read, so when `stats()` ran on another thread, the next write hung
+  too: `record` holds the write connection and waits in `cache_insert` for
+  `scoring_cache.write()`, and the materializers then wait for the
+  connection. `stats()` now takes each in-memory lock in its own statement
+  and holds no guard while acquiring another.
+  - Stress, 24 processes running the LongMemEval `record_text` +
+    `think()` loop for 40 minutes: 0.28.0 stalled 24 times in 230
+    questions; the fix stalled 0 times in 349 questions.
+  - `record_text` on one thread with `stats()` polled from another,
+    6 processes for 5 minutes: 0.28.0 hung in all 6; the fix in none.
+
 ## 0.28.0 — 2026-12-10
 
 ### Added
