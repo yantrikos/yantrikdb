@@ -146,23 +146,30 @@ fn default_version() -> u32 {
 pub enum CueSubject {
     /// First person: I, we, my, our.
     SelfRef,
-    /// A third-person pronoun: could be anyone except the speaker.
+    /// A third-person pronoun ("it", "she"): cannot be resolved here.
     Pronoun,
-    /// Any other word (a name, a noun).
+    /// A proper name — capitalised in the text ("Rachel", "CT128").
     Named(String),
+    /// A common noun ("the restaurant", "my land"): names a kind, not one
+    /// thing, so two of them are not known to be the same subject.
+    Common(String),
     /// Nothing before the cue (a fragment such as "Moved to Austin.").
     Unknown,
 }
 
 impl CueSubject {
-    /// Can two cues be about the same subject?
+    /// Are two cues known to be about the same subject?
+    ///
+    /// Strict on purpose. Measured on LongMemEval-S (no LLM), a lenient rule
+    /// (pronouns, common nouns and fragments match anything) produced 34
+    /// relation flags in 92 stores and all 34 were false — two hotels
+    /// "located in" different districts, "it is located in", "the student
+    /// runs the course". Only the speaker and a repeated proper name are
+    /// known referents.
     pub fn compatible(&self, other: &CueSubject) -> bool {
         use CueSubject::*;
         match (self, other) {
-            (Unknown, _) | (_, Unknown) => true,
             (SelfRef, SelfRef) => true,
-            (Pronoun, Pronoun) => true,
-            (Pronoun, Named(_)) | (Named(_), Pronoun) => true,
             (Named(a), Named(b)) => a == b,
             _ => false,
         }
@@ -176,6 +183,10 @@ pub struct RelationHit {
     pub subject: CueSubject,
     /// The object word, normalised like substitution tokens.
     pub object: String,
+    /// The object looks like a value, not a description: it carries a digit
+    /// ("0.28", "25:50") or is capitalised in the text ("Austin"). Adjectives
+    /// after a cue ("located in rural ...", "live in small towns") are not.
+    pub object_is_value: bool,
     /// The cue is one of the relation's `change_cues`.
     pub change_cue: bool,
 }
@@ -246,9 +257,14 @@ const NON_OBJECTS: &[&str] = &[
 /// stored (`tokenize_words` in triggers): trim non-alphanumerics, lowercase.
 /// Curly apostrophes become straight ones so "I’ve" and "I've" match.
 pub fn normalize_word(w: &str) -> String {
+    trim_word(w).to_lowercase()
+}
+
+/// [`normalize_word`] without the lowercasing.
+fn trim_word(w: &str) -> String {
     w.replace('\u{2019}', "'")
         .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase()
+        .to_string()
 }
 
 /// Positional word list of a text, normalised; empty words dropped.
@@ -386,7 +402,14 @@ impl RelationRegistry {
         if self.cues.is_empty() {
             return Vec::new();
         }
-        let words = positional_words(text);
+        // Original-case words, index-aligned with `words`, for the
+        // proper-name and value tests.
+        let raw: Vec<String> = text
+            .split_whitespace()
+            .map(trim_word)
+            .filter(|w| !w.is_empty())
+            .collect();
+        let words: Vec<String> = raw.iter().map(|w| w.to_lowercase()).collect();
         let mut out = Vec::new();
         let mut i = 0;
         while i < words.len() {
@@ -408,10 +431,13 @@ impl RelationRegistry {
             }
             if let Some(obj) = words.get(j) {
                 if !NON_OBJECTS.contains(&obj.as_str()) {
+                    let r = &raw[j];
                     out.push(RelationHit {
                         relation: rel.clone(),
-                        subject: subject_before(&words, i),
+                        subject: subject_before(&words, &raw, i),
                         object: obj.clone(),
+                        object_is_value: r.chars().any(|c| c.is_ascii_digit())
+                            || r.chars().next().is_some_and(|c| c.is_uppercase()),
                         change_cue: *change,
                     });
                 }
@@ -423,7 +449,7 @@ impl RelationRegistry {
 }
 
 /// The subject word before position `cue_start`, skipping auxiliaries.
-fn subject_before(words: &[String], cue_start: usize) -> CueSubject {
+fn subject_before(words: &[String], raw: &[String], cue_start: usize) -> CueSubject {
     let mut k = cue_start;
     while k > 0 {
         k -= 1;
@@ -438,7 +464,10 @@ fn subject_before(words: &[String], cue_start: usize) -> CueSubject {
         if PRONOUN_WORDS.contains(&w) || PRONOUN_WORDS.contains(&stem) {
             return CueSubject::Pronoun;
         }
-        return CueSubject::Named(w.to_string());
+        if raw[k].chars().next().is_some_and(|c| c.is_uppercase()) {
+            return CueSubject::Named(w.to_string());
+        }
+        return CueSubject::Common(w.to_string());
     }
     CueSubject::Unknown
 }
@@ -453,6 +482,8 @@ pub fn conflicting_hits<'a>(
     for ha in a {
         for hb in b {
             if ha.relation == hb.relation
+                && ha.object_is_value
+                && hb.object_is_value
                 && ha.object != hb.object
                 && ha.subject.compatible(&hb.subject)
                 // The same text may state both values ("moved from Denver to
@@ -626,6 +657,28 @@ mod tests {
 
         let d = reg.relation_hits("I live in Denver, near the park");
         assert!(conflicting_hits(&a, &d).is_none(), "same value");
+
+        // Unresolvable subjects never match: a pronoun, a common noun.
+        let it_a = reg.relation_hits("It is located in Midtown, near the park");
+        let it_b = reg.relation_hits("It is located in SoHo, near the park");
+        assert!(conflicting_hits(&it_a, &it_b).is_none(), "pronoun subject");
+        let ho_a = reg.relation_hits("The hotel is located in Midtown");
+        let ho_b = reg.relation_hits("The hotel is located in SoHo");
+        assert!(
+            conflicting_hits(&ho_a, &ho_b).is_none(),
+            "common-noun subject"
+        );
+        let nm_a = reg.relation_hits("The Jane Hotel is located in Midtown");
+        let nm_b = reg.relation_hits("The Jane Hotel is located in SoHo");
+        assert!(
+            conflicting_hits(&nm_a, &nm_b).is_some(),
+            "repeated proper name"
+        );
+
+        // A description after the cue is not a value.
+        let adj = reg.relation_hits("I live in small towns mostly");
+        assert!(!adj[0].object_is_value);
+        assert!(conflicting_hits(&a, &adj).is_none(), "adjective object");
 
         let e = reg.relation_hits("I moved from Denver to Austin");
         let f = reg.relation_hits("I moved to Austin");
