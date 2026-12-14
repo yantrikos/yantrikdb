@@ -262,21 +262,25 @@ impl PyYantrikDB {
     }
 
     /// Merge a relation registry document (JSON text) over the current one.
-    fn load_relation_registry_json(slf: &Bound<'_, Self>, json: &str) -> PyResult<()> {
-        Self::detached(slf, |db| db.load_relation_registry_json(json))
+    fn load_relation_registry_json(&self, json: &str) -> PyResult<()> {
+        // Held, not detached: parsing a small document and swapping an
+        // in-memory registry costs microseconds and touches no store.
+        self.get_inner()?
+            .load_relation_registry_json(json)
+            .map_err(map_err)
     }
 
     /// Return to the built-in default registry.
-    fn reset_relation_registry(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Self::detached(slf, |db| {
-            db.reset_relation_registry();
-            Ok(())
-        })
+    fn reset_relation_registry(&self) -> PyResult<()> {
+        // Held, not detached: an in-memory swap, no store.
+        self.get_inner()?.reset_relation_registry();
+        Ok(())
     }
 
     /// The single-valued relation names the conflict detectors use, sorted.
-    fn functional_relations(slf: &Bound<'_, Self>) -> PyResult<Vec<String>> {
-        Self::detached(slf, |db| Ok(db.relation_registry().functional_relations()))
+    fn functional_relations(&self) -> PyResult<Vec<String>> {
+        // Held, not detached: an in-memory read, no store.
+        Ok(self.get_inner()?.relation_registry().functional_relations())
     }
 
     // ── Conflict resolution API (V2) ──
