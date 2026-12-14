@@ -414,7 +414,7 @@ impl RelationRegistry {
                 if t.is_empty() {
                     return None;
                 }
-                let tail = w.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '*'));
+                let tail = w.trim_end_matches(['"', '\'', ')', ']', '*']);
                 Some((t, tail.ends_with(['.', ',', ';', ':', '!', '?'])))
             })
             .unzip();
