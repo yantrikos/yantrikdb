@@ -28,7 +28,13 @@ this file up to date; contributors are welcome to add an entry under
     store got identical entity links on 1,000 of 1,000 records (38,653
     links each).
   - The same 1,000 records ingested at 33.4 records/s against 12.4 before
-    (batches of 200, Windows, loaded machine).
+    (batches of 200, Windows, loaded machine). Building a store from empty
+    in batches of 200, records/s per 5,000-record segment: 158, 99, 78, 66,
+    60, 60, 55, 55, 43 and 31 up to 50,000 (the shipped engine: 67, 41, 23,
+    26, 17, 9.5 and 9.9 up to 35,000, in the plan's profile). Not flat yet:
+    what remains is file I/O.
+  - Recall at 20,000 records, on top of the bounded fallback lane and the
+    SQLite cache, full recall p50 81 -> 48 ms (one run each).
   - `record_batch` still matches a batch against one snapshot of the
     known entities: the heuristic pass runs first, then the index is read
     under a single read guard (no connection lock is taken while it is
