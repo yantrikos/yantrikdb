@@ -87,6 +87,25 @@ use super::{now, YantrikDB};
 /// this many candidates, bounding worst-case fan-out.
 const LINK_EXPANSION_BUDGET: usize = 50;
 
+/// The keyed head lookup behind [`YantrikDB::fact_key_heads`].
+///
+/// `INDEXED BY` pins the v56 partial index. Without it SQLite satisfies the
+/// `ORDER BY created_at` with `idx_memories_source_turn (namespace,
+/// created_at, source_turn)` and walks every row of the namespace: 46-52 ms
+/// per lookup at 6,300 records against 0.03 ms through
+/// `idx_memories_fact_key`, and growing with the namespace. The partial
+/// index's `fact_key IS NOT NULL` is implied by `m.fact_key = ?2`, and every
+/// v56 store creates the index, so the pin always resolves. The plan test
+/// (`tests/fact_key_columns.rs`) plans this exact string.
+pub(crate) const FACT_KEY_HEADS_SQL: &str = "SELECT m.rid FROM memories m \
+     INDEXED BY idx_memories_fact_key \
+     WHERE m.namespace = ?1 AND m.fact_key = ?2 \
+     AND m.consolidation_status = 'active' \
+     AND NOT EXISTS (SELECT 1 FROM record_links l \
+                     WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
+                     AND l.status = 'active' AND l.selection_state = 'selected') \
+     ORDER BY m.created_at DESC, m.rid DESC";
+
 impl YantrikDB {
     /// Commit the record and all its links in one local transaction.
     /// If any link fails, neither the record nor any links are committed.
@@ -505,15 +524,7 @@ impl YantrikDB {
         let key = crate::fact_key::normalize_fact_key(key)?;
         let namespace = super::record::normalize_namespace(namespace);
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT m.rid FROM memories m \
-             WHERE m.namespace = ?1 AND m.fact_key = ?2 \
-             AND m.consolidation_status = 'active' \
-             AND NOT EXISTS (SELECT 1 FROM record_links l \
-                             WHERE l.target_rid = m.rid AND l.link_type = 'supersedes' \
-                             AND l.status = 'active' AND l.selection_state = 'selected') \
-             ORDER BY m.created_at DESC, m.rid DESC",
-        )?;
+        let mut stmt = conn.prepare(FACT_KEY_HEADS_SQL)?;
         let rows = stmt.query_map(params![namespace, key], |r| r.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
