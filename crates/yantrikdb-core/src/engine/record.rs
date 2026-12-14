@@ -1593,34 +1593,49 @@ impl YantrikDB {
         // Two sources:
         //   (a) heuristic extraction from text (capitalized proper-nouns)
         //   (b) match against already-known entities in graph_index
-        let known_entities = self.graph_index.read().all_entity_names();
+        //
+        // (b) used to clone every known entity name and re-tokenize each one
+        // for every record, so batch ingest slowed as the store grew (264 ->
+        // 9.5 records/s from 500 to 30,000 records, 2026-12 profile). It now
+        // probes the graph index's entity-name index. The heuristic pass runs
+        // first and takes the conn lock per item, so the index is read in a
+        // second pass under ONE read guard: the batch still matches against a
+        // single snapshot of the known entities, as the cloned list did, and
+        // no conn lock is taken while the graph index is held.
         // 4a.6d-2b: `None` for items leaving the write set as idempotent hits
         // or in-batch aliases — a hit writes nothing, so it must not
         // re-extract entities (mention_count would inflate on every retry,
         // the #80 class), and an alias is the SAME text as its root (one
         // write, one extraction). Locked-probe hits below leave an unused
         // `Some` here; unused is harmless, used-would-be-the-bug.
-        let per_memory_linkage: Vec<Option<(Vec<String>, std::collections::HashSet<String>)>> =
-            sanitized_texts
-                .iter()
-                .enumerate()
-                .map(|(i, text)| {
-                    if resolved[i].is_some() || alias_of[i].is_some() {
-                        return None;
-                    }
-                    let text = text.as_ref();
-                    let text_tokens = crate::graph::tokenize(text);
-                    let heuristic = self.extract_entities_for(text);
-                    let mut candidates: std::collections::HashSet<String> =
-                        heuristic.iter().cloned().collect();
-                    for known in &known_entities {
-                        if crate::graph::entity_matches_text(known, &text_tokens) {
-                            candidates.insert(known.clone());
-                        }
-                    }
-                    Some((heuristic, candidates))
+        // (heuristic entities, text tokens) per writing item.
+        let extracted: Vec<Option<(Vec<String>, Vec<String>)>> = sanitized_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                if resolved[i].is_some() || alias_of[i].is_some() {
+                    return None;
+                }
+                let text = text.as_ref();
+                let text_tokens = crate::graph::tokenize(text);
+                let heuristic = self.extract_entities_for(text);
+                Some((heuristic, text_tokens))
+            })
+            .collect();
+        let per_memory_linkage: Vec<Option<(Vec<String>, std::collections::HashSet<String>)>> = {
+            let gi = self.graph_index.read();
+            extracted
+                .into_iter()
+                .map(|item| {
+                    item.map(|(heuristic, text_tokens)| {
+                        let mut candidates: std::collections::HashSet<String> =
+                            heuristic.iter().cloned().collect();
+                        candidates.extend(gi.known_entities_in(&text_tokens));
+                        (heuristic, candidates)
+                    })
                 })
-                .collect();
+                .collect()
+        };
 
         // Per-ORIGINAL-index slots: `Some` only for items that actually write.
         // Hits and aliases stay `None` and resolve positionally at return.
