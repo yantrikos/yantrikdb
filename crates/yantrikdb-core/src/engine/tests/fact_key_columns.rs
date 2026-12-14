@@ -703,25 +703,59 @@ fn a_v55_store_gains_the_column_and_index_on_open() {
     );
 }
 
+fn head_lookup_plan(db: &YantrikDB) -> Vec<String> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::engine::links::FACT_KEY_HEADS_SQL
+        ))
+        .unwrap();
+    stmt.query_map(rusqlite::params!["default", "a/b"], |r| {
+        r.get::<_, String>(3)
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+/// Plans the exact statement `fact_key_heads` runs. The earlier version of
+/// this test planned a shorter query without the `ORDER BY`, so it could
+/// not see SQLite satisfy the sort with `idx_memories_source_turn` and walk
+/// the whole namespace.
 #[test]
 fn the_head_lookup_uses_the_partial_index() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
-    let plan: Vec<String> = {
-        let conn = db.conn();
-        let mut stmt = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN SELECT m.rid FROM memories m \
-                 WHERE m.namespace = 'default' AND m.fact_key = 'a/b' \
-                 AND m.consolidation_status = 'active'",
-            )
-            .unwrap();
-        stmt.query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
-    };
+    let mut keyed = Vec::new();
+    for i in 0..200 {
+        let key = if i % 50 == 0 { "a/b" } else { "c/d" };
+        let rid = rec(
+            &db,
+            &format!("version {i}"),
+            serde_json::json!({"fact_key": key}),
+            "default",
+        );
+        if key == "a/b" {
+            keyed.push(rid);
+        }
+    }
+    let plan = head_lookup_plan(&db);
+    let memories_step: Vec<&String> = plan
+        .iter()
+        .filter(|p| p.contains(" m ") || p.ends_with(" m"))
+        .collect();
     assert!(
-        plan.iter().any(|p| p.contains("idx_memories_fact_key")),
-        "keyed lookups must not scan memories: {plan:?}"
+        memories_step
+            .iter()
+            .any(|p| p.contains("idx_memories_fact_key")),
+        "keyed lookups must use the fact_key index: {plan:?}"
     );
+    assert!(
+        !plan.iter().any(|p| p.contains("idx_memories_source_turn")),
+        "keyed lookups must not walk the namespace by created_at: {plan:?}"
+    );
+    // The pinned statement still answers the same: four unlinked writes of
+    // one key are four heads, newest first.
+    keyed.reverse();
+    assert_eq!(db.fact_key_heads("a/b", "default").unwrap(), keyed);
 }
