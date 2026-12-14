@@ -8,6 +8,18 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **`fact_key_heads` no longer walks the whole namespace.** Its
+  `ORDER BY created_at` led SQLite to use `idx_memories_source_turn`
+  (namespace, created_at, …) and scan every row of the namespace instead of
+  the v56 `idx_memories_fact_key` partial index, so a named-fact lookup
+  slowed as the store grew: 46-52 ms at 6,300 records against 0.03 ms
+  through the right index, measured on a synthetic store with engine 0.28.0.
+  The statement now pins the index (`INDEXED BY`), and the plan test plans
+  the exact statement the engine runs; the old test planned a shorter query
+  without the `ORDER BY` and could not see the problem.
+
 ## 0.29.0 — 2026-12-14
 
 ### Upgrade notes
