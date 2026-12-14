@@ -428,6 +428,13 @@ pub struct RecallExplain {
     pub lanes: std::collections::BTreeMap<String, ExplainLaneReport>,
     /// The candidate pool in comparator order at the snapshot boundary.
     pub pool: Vec<ExplainPoolRow>,
+    /// Wall time per pipeline stage of THIS call, in milliseconds, plus
+    /// `total` (engine/stage_timer.rs). The stages tile the call: their
+    /// sum is `total`. Keys are stable (`vector_search`,
+    /// `importance_fallback`, `fts`, ...). Since-boot sums of the same
+    /// timers are in `stats().recall_stage_ms_since_boot`.
+    #[serde(default)]
+    pub stage_ms: std::collections::BTreeMap<String, f64>,
 }
 
 /// Response from recall with confidence and hints for interactive retrieval.
@@ -725,6 +732,16 @@ pub struct Stats {
     /// `"<other>"`; the global total remains exact.
     #[serde(default)]
     pub recall_candidate_cap_namespace_stats_truncated_since_boot: bool,
+    /// Successful recalls timed since the engine opened (the denominator
+    /// for `recall_stage_ms_since_boot`).
+    #[serde(default)]
+    pub recall_stage_calls_since_boot: u64,
+    /// Cumulative wall time per recall pipeline stage since the engine
+    /// opened, in milliseconds (engine/stage_timer.rs). Divide by
+    /// `recall_stage_calls_since_boot` for a mean; diff two snapshots for
+    /// a window. Per-call values are in the recall explain report.
+    #[serde(default)]
+    pub recall_stage_ms_since_boot: std::collections::BTreeMap<String, f64>,
     /// Maximum verified synthesis generations one evidence record may back
     /// through local admission. Replication remains convergence-first and may
     /// surface a remote over-cap state in the counters below.
@@ -1598,32 +1615,6 @@ pub struct PatternConfig {
     /// instead of repeating its head.
     pub entity_bridge_max: usize,
     pub run_cross_domain: bool,
-}
-
-// ── Profiling types (feature-gated) ──
-
-/// Timing breakdown for a single recall() invocation.
-#[cfg(feature = "profiling")]
-#[derive(Debug, Clone)]
-pub struct RecallTimings {
-    pub vec_search_ms: f64,
-    pub cache_score_ms: f64,
-    pub fetch_ms: f64,
-    pub scoring_ms: f64,
-    pub graph_ms: f64,
-    pub reinforce_ms: f64,
-    pub sort_truncate_ms: f64,
-    pub total_ms: f64,
-    pub candidate_count: usize,
-    pub graph_expansion_count: usize,
-}
-
-/// Result of recall_profiled() — recall results plus timing breakdown.
-#[cfg(feature = "profiling")]
-#[derive(Debug, Clone)]
-pub struct RecallProfiledResult {
-    pub results: Vec<RecallResult>,
-    pub timings: RecallTimings,
 }
 
 /// Builder for composable recall queries.

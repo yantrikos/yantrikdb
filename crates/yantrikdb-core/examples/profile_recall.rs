@@ -1,6 +1,9 @@
 //! Profiling binary for recall() at 100K / 1M scale.
 //!
-//! Run: cargo run --example profile_recall --release --features profiling
+//! Run: cargo run --example profile_recall --release
+//!
+//! Stage times come from the one recall pipeline's own timers (the
+//! explain report's `stage_ms`), not from a profiled copy of it.
 //!
 //! Environment variables:
 //!   PROFILE_N=100000       Number of memories (default: 100000)
@@ -9,11 +12,11 @@
 //!   PROFILE_TOP_K=10       top_k for recall (default: 10)
 //!   PROFILE_GRAPH=1        Enable graph expansion (default: 0)
 
-#[cfg(feature = "profiling")]
 fn main() {
+    use std::collections::BTreeMap;
     use std::time::Instant;
     use yantrikdb::bench_utils::{query_embedding, seed_db_scaled};
-    use yantrikdb::{RecallTimings, YantrikDB};
+    use yantrikdb::YantrikDB;
 
     let n: usize = std::env::var("PROFILE_N")
         .ok()
@@ -61,7 +64,8 @@ fn main() {
     );
     println!();
 
-    // Run profiled recall iterations
+    // Run recall iterations with explain on: each report carries the
+    // per-stage wall time of that call.
     let query = query_embedding(dim);
     let query_text = if with_graph {
         Some("Memory about Entity_5 involving Entity_10")
@@ -69,99 +73,61 @@ fn main() {
         None
     };
 
-    let mut all_timings: Vec<RecallTimings> = Vec::with_capacity(iters);
-
+    let mut all_stages: Vec<BTreeMap<String, f64>> = Vec::with_capacity(iters);
     for i in 0..iters {
-        let result = db
-            .recall_profiled(
+        let (results, explain) = db
+            .recall_explained(
                 &query, top_k, None, None, false, with_graph, query_text, false, None, None, None,
+                None, None, false, None, None,
             )
             .unwrap();
+        let s = &explain.stage_ms;
         println!(
-            "  iter {:>2}: total={:>8.2}ms  vec={:>8.2}ms  cache_score={:>6.2}ms  fetch={:>6.2}ms  graph={:>6.2}ms  reinforce={:>6.2}ms  candidates={}  results={}",
+            "  iter {:>2}: total={:>8.2}ms  vec={:>7.2}ms  fallback={:>7.2}ms  fts={:>7.2}ms  graph={:>7.2}ms  hydrate={:>6.2}ms  results={}",
             i,
-            result.timings.total_ms,
-            result.timings.vec_search_ms,
-            result.timings.cache_score_ms,
-            result.timings.fetch_ms,
-            result.timings.graph_ms,
-            result.timings.reinforce_ms,
-            result.timings.candidate_count,
-            result.results.len(),
+            s["total"],
+            s["vector_search"],
+            s["importance_fallback"],
+            s["fts"],
+            s["graph"],
+            s["hydrate"],
+            results.len(),
         );
-        all_timings.push(result.timings);
+        all_stages.push(explain.stage_ms);
     }
 
-    // Aggregate statistics
     println!();
-    println!("=== Timing Summary (ms) ===");
+    println!("=== Stage Summary (ms) ===");
     println!(
-        "{:<20} {:>8} {:>8} {:>8} {:>8}",
-        "Phase", "Mean", "Median", "Min", "Max"
+        "{:<20} {:>8} {:>8} {:>8} {:>8} {:>7}",
+        "Stage", "Mean", "Median", "Min", "Max", "Share"
     );
-    println!("{}", "-".repeat(60));
-
-    let phases: Vec<(&str, Box<dyn Fn(&RecallTimings) -> f64>)> = vec![
-        ("vec_search", Box::new(|t: &RecallTimings| t.vec_search_ms)),
-        (
-            "cache_score",
-            Box::new(|t: &RecallTimings| t.cache_score_ms),
-        ),
-        ("fetch_topk", Box::new(|t: &RecallTimings| t.fetch_ms)),
-        ("graph", Box::new(|t: &RecallTimings| t.graph_ms)),
-        ("reinforce", Box::new(|t: &RecallTimings| t.reinforce_ms)),
-        (
-            "sort_truncate",
-            Box::new(|t: &RecallTimings| t.sort_truncate_ms),
-        ),
-        ("TOTAL", Box::new(|t: &RecallTimings| t.total_ms)),
-    ];
-
-    for (name, extractor) in &phases {
-        let mut vals: Vec<f64> = all_timings.iter().map(|t| extractor(t)).collect();
-        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("{}", "-".repeat(64));
+    let mean_total = all_stages.iter().map(|s| s["total"]).sum::<f64>() / iters as f64;
+    let keys: Vec<String> = all_stages
+        .first()
+        .map(|s| s.keys().cloned().collect())
+        .unwrap_or_default();
+    for key in keys {
+        let mut vals: Vec<f64> = all_stages.iter().map(|s| s[&key]).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
         let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-        let median = vals[vals.len() / 2];
-        let min = vals[0];
-        let max = vals[vals.len() - 1];
-        println!(
-            "{:<20} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
-            name, mean, median, min, max
-        );
-    }
-
-    // Percentage breakdown
-    println!();
-    println!("=== Phase Breakdown (% of total) ===");
-    let mean_total = all_timings.iter().map(|t| t.total_ms).sum::<f64>() / iters as f64;
-
-    let breakdown_phases: Vec<(&str, Box<dyn Fn(&RecallTimings) -> f64>)> = vec![
-        ("vec_search", Box::new(|t: &RecallTimings| t.vec_search_ms)),
-        (
-            "cache_score",
-            Box::new(|t: &RecallTimings| t.cache_score_ms),
-        ),
-        ("fetch_topk", Box::new(|t: &RecallTimings| t.fetch_ms)),
-        ("graph", Box::new(|t: &RecallTimings| t.graph_ms)),
-        ("reinforce", Box::new(|t: &RecallTimings| t.reinforce_ms)),
-        (
-            "sort_truncate",
-            Box::new(|t: &RecallTimings| t.sort_truncate_ms),
-        ),
-    ];
-
-    for (name, extractor) in &breakdown_phases {
-        let mean_phase = all_timings.iter().map(|t| extractor(t)).sum::<f64>() / iters as f64;
-        let pct = if mean_total > 0.0 {
-            mean_phase / mean_total * 100.0
+        let share = if mean_total > 0.0 {
+            mean / mean_total * 100.0
         } else {
             0.0
         };
-        let bar = "#".repeat((pct / 2.0) as usize);
-        println!("  {:<16} {:>5.1}%  {}", name, pct, bar);
+        println!(
+            "{:<20} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>6.1}%",
+            key,
+            mean,
+            vals[vals.len() / 2],
+            vals[0],
+            vals[vals.len() - 1],
+            share
+        );
     }
 
-    // Stats summary
     println!();
     let stats = db.stats(None).unwrap();
     println!("=== Database Stats ===");
@@ -171,11 +137,8 @@ fn main() {
     println!("  Operations: {}", stats.operations);
     println!("  Scoring cache entries: {}", stats.scoring_cache_entries);
     println!("  Vec index entries: {}", stats.vec_index_entries);
-}
-
-#[cfg(not(feature = "profiling"))]
-fn main() {
-    eprintln!("ERROR: This binary requires the 'profiling' feature.");
-    eprintln!("Run with: cargo run --example profile_recall --release --features profiling");
-    std::process::exit(1);
+    println!(
+        "  Recalls timed since boot: {}",
+        stats.recall_stage_calls_since_boot
+    );
 }

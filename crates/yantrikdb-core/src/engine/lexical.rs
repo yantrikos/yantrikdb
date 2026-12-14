@@ -30,10 +30,10 @@
 //! similarity; (c) let a top-tier lexical match bypass the FTS_MIN_SIM
 //! cosine floor, which is itself a dim-calibrated constant.
 //!
-//! Everything here is shared by `recall_inner` and
-//! `recall_profiled_inner` — the two keyword lanes are copies, and a
-//! formula patched in one and not the other is a silent divergence
-//! (the copy-a-pattern failure class). One definition, two callers.
+//! Everything here is called from `recall_inner`. It was split out while a
+//! profiled copy of the pipeline existed (a formula patched in one copy and
+//! not the other is a silent divergence); that copy is gone, replaced by
+//! stage timers in the one pipeline (engine/stage_timer.rs).
 
 use crate::base::types::RecallResult;
 use std::collections::HashMap;

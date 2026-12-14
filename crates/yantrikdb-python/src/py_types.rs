@@ -344,6 +344,11 @@ pub fn stats_to_dict(py: Python<'_>, s: &yantrikdb_core::Stats) -> PyResult<PyOb
         "recall_candidate_cap_namespace_stats_truncated_since_boot",
         s.recall_candidate_cap_namespace_stats_truncated_since_boot,
     )?;
+    dict.set_item(
+        "recall_stage_calls_since_boot",
+        s.recall_stage_calls_since_boot,
+    )?;
+    dict.set_item("recall_stage_ms_since_boot", &s.recall_stage_ms_since_boot)?;
     dict.set_item("synthesis_fanout_cap", s.synthesis_fanout_cap)?;
     dict.set_item(
         "synthesis_fanout_refused_since_boot",

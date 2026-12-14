@@ -8,6 +8,51 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **Per-stage timers in the one recall pipeline.** `recall_inner` marks
+  each stage boundary (vector search, cache scoring, importance fallback,
+  valid-time universe, FTS, claims, valence, lexical rescue, graph, packs,
+  superseded check, ranking, explain, selection, hydration, snippets, side
+  effects, stamps). The stages tile the call, so their sum is the call's
+  wall time. One `Instant::now()` per boundary; no allocation unless an
+  explain report is requested.
+  - The explain report (`recall_explained`, `recall_text_explained`,
+    Python `recall_text(..., explain=True)`) carries `stage_ms`: this
+    call's milliseconds per stage, plus `total`.
+  - `stats()` carries `recall_stage_ms_since_boot` (cumulative ms per
+    stage) and `recall_stage_calls_since_boot` (successful recalls; a
+    discarded seqlock attempt is not counted).
+- **SQLite page cache and memory-mapped I/O are sized** on the write
+  connection and on every read-pool connection. The engine set neither, so
+  SQLite's 2 MB default cache served stores of 75 MB to 1 GB.
+  - `YANTRIKDB_SQLITE_CACHE_MB`: page cache per connection, default 64
+    (five connections with the default pool, so 320 MB at most). 0 keeps
+    SQLite's default.
+  - `YANTRIKDB_SQLITE_MMAP_MB`: memory-mapped window per connection,
+    default 256, **0 on Windows**. On Windows a mapped file cannot be
+    truncated while another connection maps it, so the VACUUM that erases
+    freed pages after the oplog-seal migration left the plaintext in the
+    file's tail: `encryption_canary::migration_erases_freed_pages_not_merely_live_rows`
+    fails there with mapping on. It passes on Linux (checked under WSL2).
+  - In-memory databases are left alone. A pragma that fails is logged and
+    never fails the open. Neither setting changes a result.
+  - Measured on public LongMemEval-S stores (Windows, heavily loaded
+    machine, same binary, full recall p50): 20,000 records 1,799 ms with
+    neither, 644 ms with the 64 MB cache, 559 ms with a 256 MB map, 528 ms
+    with both; 5,500 records 257, 119, 163 and 175 ms. The cache alone
+    takes most of the gain, which is why mapping can stay off on Windows.
+
+### Removed
+
+- **`recall_profiled`, `RecallTimings`, `RecallProfiledResult` and the
+  `profiling` cargo feature.** The profiled recall was a second copy of
+  the pipeline. It received fixes only when someone remembered, shipped
+  uncompilable once, and reported the importance fallback and the FTS
+  lanes as one number. The stage timers above replace it; the
+  `profile_recall` example now reads them from the explain report and
+  builds without a feature flag.
+
 ## 0.28.0 — 2026-12-10
 
 ### Added

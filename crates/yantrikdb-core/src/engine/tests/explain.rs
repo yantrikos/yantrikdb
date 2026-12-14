@@ -180,3 +180,75 @@ fn explain_skip_reinforce_leaves_access_counts_alone() {
         "an explain probe observes the store; it must not mutate it"
     );
 }
+
+/// Item 9 (2026-12 perf plan): the one recall pipeline times its own
+/// stages. The explain report carries this call's times, the stages tile
+/// the call (their sum is `total`), and the same timers accumulate into
+/// `stats()` since boot. Replaces the deleted `recall_profiled` copy.
+#[test]
+fn explain_and_stats_carry_stage_timers() {
+    let db = seeded_db();
+    let before = db.stats(None).unwrap();
+    let (_, explain) = db
+        .recall_text_explained("Who does Taylor report to?", 5, None, false, true)
+        .unwrap();
+    let s = &explain.stage_ms;
+    for key in [
+        "setup",
+        "vector_search",
+        "cache_score",
+        "importance_fallback",
+        "event_universe",
+        "fts",
+        "claims",
+        "valence",
+        "lexical_rescue",
+        "graph",
+        "packs",
+        "superseded",
+        "rank",
+        "explain",
+        "select",
+        "hydrate",
+        "snippets",
+        "side_effects",
+        "stamp",
+        "total",
+    ] {
+        let v = *s
+            .get(key)
+            .unwrap_or_else(|| panic!("stage {key} missing: {s:?}"));
+        assert!(v >= 0.0 && v.is_finite(), "{key} = {v}");
+    }
+    let sum: f64 = s
+        .iter()
+        .filter(|(k, _)| *k != "total")
+        .map(|(_, v)| v)
+        .sum();
+    assert!(
+        (sum - s["total"]).abs() < 1e-6,
+        "stages must tile the call: {s:?}"
+    );
+    assert!(s["total"] > 0.0);
+
+    let after = db.stats(None).unwrap();
+    assert_eq!(
+        after.recall_stage_calls_since_boot,
+        before.recall_stage_calls_since_boot + 1
+    );
+    let grew = after.recall_stage_ms_since_boot["vector_search"]
+        - before
+            .recall_stage_ms_since_boot
+            .get("vector_search")
+            .copied()
+            .unwrap_or(0.0);
+    assert!(grew >= 0.0);
+    assert!(
+        (after.recall_stage_ms_since_boot["fts"]
+            - before.recall_stage_ms_since_boot["fts"]
+            - s["fts"])
+            .abs()
+            < 1e-6,
+        "stats totals add exactly this call's stage times"
+    );
+}
