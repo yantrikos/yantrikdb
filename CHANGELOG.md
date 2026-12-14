@@ -53,6 +53,38 @@ this file up to date; contributors are welcome to add an entry under
   `profile_recall` example now reads them from the explain report and
   builds without a feature flag.
 
+### Changed
+
+- **Entity names are indexed, so ingest no longer slows as the store
+  grows.** Every write matched the new record against every known entity
+  name, re-tokenizing each name each time (`record.rs`, and the
+  materializer in `stats.rs` for single writes). Entities grow about 2.4
+  per record, so batch ingest fell from 264 to 9.5 records/s between 500
+  and 30,000 records on public LongMemEval-S data. `GraphIndex` now
+  tokenizes each name once, when it is minted, and indexes it by its
+  first token; a text is matched with one probe per token.
+  - Write paths use `GraphIndex::known_entities_in(tokens)`. Recall's
+    `entity_matches_query` (up to three calls per query, plus the claims
+    lane) uses the same index.
+  - Same predicate as `graph::entity_matches_text`, same results, same
+    order (entity id order). Checked against the full scan on adversarial
+    names and 2,000 random texts in the unit tests, and end to end:
+    1,000 LongMemEval-S turns batch-written into copies of a 5,500-record
+    store got identical entity links on 1,000 of 1,000 records (38,653
+    links each).
+  - The same 1,000 records ingested at 33.4 records/s against 12.4 before
+    (batches of 200, Windows, loaded machine). Building a store from empty
+    in batches of 200, records/s per 5,000-record segment: 158, 99, 78, 66,
+    60, 60, 55, 55, 43 and 31 up to 50,000 (the shipped engine: 67, 41, 23,
+    26, 17, 9.5 and 9.9 up to 35,000, in the plan's profile). Not flat yet:
+    what remains is file I/O.
+  - Recall at 20,000 records, on top of the bounded fallback lane and the
+    SQLite cache, full recall p50 81 -> 48 ms (one run each).
+  - `record_batch` still matches a batch against one snapshot of the
+    known entities: the heuristic pass runs first, then the index is read
+    under a single read guard (no connection lock is taken while it is
+    held).
+
 ### Fixed
 
 - **`stats()` and `think()` could hang forever.** `stats()` read the graph

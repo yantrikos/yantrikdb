@@ -26,6 +26,16 @@ pub struct GraphIndex {
     // Cached entity metadata
     entity_types: Vec<String>,
     mention_counts: Vec<u32>,
+
+    // Entity-name index (2026-12 perf plan, item 5). Each name is tokenized
+    // ONCE, when it is minted, and indexed by its first token. Matching a
+    // text against every known entity then costs one hash probe per text
+    // token instead of a re-tokenization of every entity name: the write
+    // path did that per record (47,130 names at 20,000 records; batch
+    // ingest fell from 264 to 9.5 records/s as the store grew) and recall
+    // did it up to three times per query.
+    entity_tokens: Vec<Vec<String>>,
+    by_first_token: HashMap<String, Vec<u32>>,
 }
 
 impl GraphIndex {
@@ -39,6 +49,8 @@ impl GraphIndex {
             entity_to_memories: Vec::new(),
             entity_types: Vec::new(),
             mention_counts: Vec::new(),
+            entity_tokens: Vec::new(),
+            by_first_token: HashMap::new(),
         }
     }
 
@@ -194,7 +206,55 @@ impl GraphIndex {
         self.entity_to_memories.push(Vec::new());
         self.entity_types.push(entity_type.to_string());
         self.mention_counts.push(mention_count);
+        // Same tokenizer as `graph::entity_matches_text`, so the index
+        // matches exactly what the scan matched. A name with no tokens
+        // never matched and is not indexed.
+        let tokens = graph::tokenize(name);
+        if let Some(first) = tokens.first() {
+            self.by_first_token
+                .entry(first.clone())
+                .or_default()
+                .push(id);
+        }
+        self.entity_tokens.push(tokens);
         id
+    }
+
+    /// Ids of every entity whose name occurs as whole word(s) in
+    /// `text_tokens` (the output of `graph::tokenize`), ascending and
+    /// deduplicated. The same predicate as `graph::entity_matches_text`
+    /// applied to every entity, found through the first-token index: a
+    /// single-token name matches an equal token, a multi-token name a
+    /// contiguous run of equal tokens starting at a token equal to its
+    /// first.
+    fn matching_entity_ids(&self, text_tokens: &[String]) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        for (pos, tok) in text_tokens.iter().enumerate() {
+            let Some(candidates) = self.by_first_token.get(tok.as_str()) else {
+                continue;
+            };
+            for &id in candidates {
+                let name_tokens = &self.entity_tokens[id as usize];
+                let end = pos + name_tokens.len();
+                if end <= text_tokens.len() && text_tokens[pos..end] == name_tokens[..] {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Names of every known entity that occurs in `text_tokens`, in entity
+    /// id order. Replaces `all_entity_names()` + `entity_matches_text` on
+    /// the write paths (record batch, materializer), which re-tokenized
+    /// every known name for every record.
+    pub fn known_entities_in(&self, text_tokens: &[String]) -> Vec<String> {
+        self.matching_entity_ids(text_tokens)
+            .into_iter()
+            .map(|id| self.id_to_entity[id as usize].clone())
+            .collect()
     }
 
     /// Return all known entity names.
@@ -391,18 +451,20 @@ impl GraphIndex {
 
     /// Find entities matching query text tokens (replaces full entity table scan).
     /// Returns (name, entity_type, mention_count).
+    /// Results are in entity id order, as the full scan this replaced
+    /// returned them; lookups go through the first-token index.
     pub fn entity_matches_query(&self, tokens: &[String]) -> Vec<(String, String, u32)> {
-        let mut matches = Vec::new();
-        for (i, name) in self.id_to_entity.iter().enumerate() {
-            if graph::entity_matches_text(name, tokens) {
-                matches.push((
-                    name.clone(),
+        self.matching_entity_ids(tokens)
+            .into_iter()
+            .map(|id| {
+                let i = id as usize;
+                (
+                    self.id_to_entity[i].clone(),
                     self.entity_types[i].clone(),
                     self.mention_counts[i],
-                ));
-            }
-        }
-        matches
+                )
+            })
+            .collect()
     }
 
     /// Get the type of a single entity by name. O(1).
@@ -869,5 +931,117 @@ mod phantom_suppression_tests {
             !idx.entity_to_id.contains_key("AT"),
             "a heuristic claim must not protect a phantom"
         );
+    }
+}
+
+#[cfg(test)]
+mod entity_name_index_tests {
+    use super::*;
+
+    /// Item 5 (2026-12 perf plan): the entity-name index must match exactly
+    /// what the full scan matched — `graph::entity_matches_text` over every
+    /// known name, in entity id order — on names that stress the tokenizer:
+    /// multi-token, apostrophes, Unicode case, names that tokenize alike,
+    /// names that tokenize to nothing, a name that is a prefix of another,
+    /// and repeated tokens in the text.
+    #[test]
+    fn entity_name_index_matches_the_full_scan() {
+        use rand::{rngs::SmallRng, Rng, SeedableRng};
+        let names = [
+            "Alice",
+            "alice",
+            "Bob Smith",
+            "Bob",
+            "Smith Bob",
+            "O'Brien",
+            "o brien",
+            "New York City",
+            "New York",
+            "York",
+            "Ünïcode Straße",
+            "ÉCOLE",
+            "!!!",
+            "",
+            "C++",
+            "c",
+            "data set data",
+            "set",
+            "Pranab's",
+            "pranab",
+            "x1 y2",
+            "Taylor",
+        ];
+        let mut idx = GraphIndex::new();
+        for (i, n) in names.iter().enumerate() {
+            idx.add_entity(n, if i % 3 == 0 { "person" } else { "unknown" });
+        }
+        let scan = |tokens: &[String]| -> Vec<(String, String, u32)> {
+            let mut out = Vec::new();
+            for (i, name) in idx.id_to_entity.iter().enumerate() {
+                if graph::entity_matches_text(name, tokens) {
+                    out.push((
+                        name.clone(),
+                        idx.entity_types[i].clone(),
+                        idx.mention_counts[i],
+                    ));
+                }
+            }
+            out
+        };
+
+        let fixed = [
+            "Alice met Bob Smith in New York City",
+            "o'brien and O BRIEN",
+            "smith bob smith bob",
+            "Taylor's report about Pranab's data set data set",
+            "école ÜNÏCODE straße",
+            "c++ and c and C",
+            "york new york",
+            "",
+            "!!! ???",
+            "x1 y2 x1",
+        ];
+        for t in fixed {
+            let tokens = graph::tokenize(t);
+            assert_eq!(idx.entity_matches_query(&tokens), scan(&tokens), "{t:?}");
+            let names_only: Vec<String> = scan(&tokens).into_iter().map(|m| m.0).collect();
+            assert_eq!(idx.known_entities_in(&tokens), names_only, "{t:?}");
+        }
+
+        // Random texts drawn from the names' own tokens plus noise.
+        let mut vocab: Vec<String> = names.iter().flat_map(|n| graph::tokenize(n)).collect();
+        vocab.extend(["the", "and", "noise", "smithy", "yorks"].map(String::from));
+        let mut rng = SmallRng::seed_from_u64(5);
+        for _ in 0..2_000 {
+            let len = rng.gen_range(0..12);
+            let tokens: Vec<String> = (0..len)
+                .map(|_| vocab[rng.gen_range(0..vocab.len())].clone())
+                .collect();
+            assert_eq!(
+                idx.entity_matches_query(&tokens),
+                scan(&tokens),
+                "{tokens:?}"
+            );
+        }
+    }
+
+    /// The index is maintained wherever entities are minted: on load from
+    /// SQLite, by relate() edges, and by memory links.
+    #[test]
+    fn entity_name_index_covers_every_minting_path() {
+        let db = crate::YantrikDB::new(":memory:", 4).unwrap();
+        db.relate("Charlie", "Dave", "knows", 1.0).unwrap();
+        db.relate("Dave", "ProjectX", "works_on", 0.9).unwrap();
+        let mut idx = GraphIndex::build_from_db(&*db.conn()).unwrap();
+        let toks = graph::tokenize("Charlie and Dave work on ProjectX");
+        let got: Vec<String> = idx.known_entities_in(&toks);
+        for want in ["Charlie", "ProjectX", "Dave"] {
+            assert!(got.iter().any(|g| g == want), "{want} from load: {got:?}");
+        }
+        idx.add_edge("Zed Two", "Yara", 1.0);
+        idx.link_memory("rid-x", "Quinn Fox");
+        let toks = graph::tokenize("zed two met yara and quinn fox");
+        let got = idx.known_entities_in(&toks);
+        assert_eq!(got, vec!["Zed Two", "Yara", "Quinn Fox"]);
     }
 }
