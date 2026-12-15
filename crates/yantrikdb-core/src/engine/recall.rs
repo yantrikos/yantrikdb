@@ -119,6 +119,23 @@ fn rid_rank_row(row: &rusqlite::Row) -> rusqlite::Result<(String, f64)> {
     Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_PHASE25_DEDUP`: the tuning is read
+    /// once per process, so a test sets the switch for its own thread here.
+    pub(crate) static PHASE25_DEDUP_IN_THIS_THREAD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the phase 2.5 anchor scan deduplicates (`YANTRIKDB_PHASE25_DEDUP`).
+fn phase25_dedup_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PHASE25_DEDUP_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::base::tuning::tuning().phase25_dedup
+}
+
 /// Simple English suffix stripping for FTS5 query expansion.
 ///
 /// Returns a stem suitable for FTS5 prefix matching (e.g., "reading" → "read",
@@ -688,10 +705,10 @@ pub(crate) fn mmr_select(
 /// Which lane a candidate is ATTRIBUTED to for quota purposes.
 ///
 /// A record can be found by several lanes; quotas need one owner per slot, so
-/// attribution is by PROVENANCE PRIORITY: the vector lane owns anything it
-/// found, because that is the lane whose ordering the quota exists to protect.
-/// Everything else is attributed to the strongest non-vector signal that
-/// surfaced it.
+/// attribution is by priority: a row carrying a keyword marker belongs to the
+/// lexical lane (the additive boost is what placed it), then anything the
+/// vector lane found, then claims, graph, and exploration. See `lane_owner`
+/// for why the earlier vector-first rule was replaced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LaneOwner {
     Vector,
@@ -759,8 +776,9 @@ pub(crate) fn lane_owner(
 ///
 /// Runs on the already-ranked pool and preserves relative order within every
 /// lane, so it never promotes anything; it only withholds slots from a lane
-/// that has already taken its share. Anything displaced stays available to
-/// fill the tail, so `top_k` is still filled whenever the pool can fill it.
+/// that has already taken its share. Over-quota rows are REMOVED from the
+/// pool (see the note at the end of the function), so `top_k` is filled only
+/// as far as the other lanes can fill it.
 pub(crate) fn apply_lane_quotas(
     scored: &mut Vec<crate::types::RecallResult>,
     win_by_rid: &std::collections::HashMap<String, u32>,
@@ -2342,8 +2360,10 @@ impl YantrikDB {
                         // among thousands of noise matches. Scan each individual
                         // keyword for the most important matching memories.
                         //
-                        // Only targets anchor memories (importance > 0.5) and
-                        // applies NO keyword_boost — they compete on pure scoring.
+                        // Only targets anchor memories (importance > 0.5). Their
+                        // rids join `fts_rids` and their ranks join `lex_ranked`, so
+                        // they receive the keyword boost like every other FTS row
+                        // (an earlier comment here said they did not).
                         if keyword_groups.len() >= 2 {
                             let anchor_fts_sql = if memory_type.is_some() {
                                 format!(
@@ -2380,7 +2400,12 @@ impl YantrikDB {
                                 )
                             };
 
-                            let existing_fts: std::collections::HashSet<String> =
+                            // The seen-set. With YANTRIKDB_PHASE25_DEDUP=off it is
+                            // the old snapshot, taken once before the loop and
+                            // never updated, so a rid matching two anchor
+                            // groups is pushed twice (DESIGN 2026-12-15, 3.5.1).
+                            let phase25_dedup = phase25_dedup_enabled();
+                            let mut existing_fts: std::collections::HashSet<String> =
                                 fts_rids.iter().cloned().collect();
 
                             for group in &keyword_groups {
@@ -2422,7 +2447,11 @@ impl YantrikDB {
 
                                 for (rid, rank) in anchor_hits {
                                     lex_ranked.push((rid.clone(), rank));
-                                    if !existing_fts.contains(&rid) {
+                                    if phase25_dedup {
+                                        if existing_fts.insert(rid.clone()) {
+                                            fts_rids.push(rid);
+                                        }
+                                    } else if !existing_fts.contains(&rid) {
                                         fts_rids.push(rid);
                                     }
                                 }
@@ -2433,8 +2462,10 @@ impl YantrikDB {
                         // Scale boost inversely with similarity: memories where vector
                         // search failed but keywords matched get more boost.
                         // Per-query lexical strengths from every phase's bm25
-                        // rows — read by the keyword reserve, the only
-                        // consumer left (see engine/lexical.rs).
+                        // rows. Read by both keyword-boost sites (below), the
+                        // FTS_MIN_SIM floor bypass for FTS-sourced rows, the
+                        // keyword reserve and, when enabled, the selective-match
+                        // rule (see engine/lexical.rs).
                         lex_by_rid = crate::engine::lexical::lexical_strengths(&lex_ranked);
                         explain_fts_ran = true;
 
@@ -2462,10 +2493,17 @@ impl YantrikDB {
                         // Add new FTS candidates not already in the pool
                         let existing_rids: std::collections::HashSet<String> =
                             scored.iter().map(|r| r.rid.clone()).collect();
-                        let new_fts_rids: Vec<String> = fts_rids
+                        let mut new_fts_rids: Vec<String> = fts_rids
                             .into_iter()
                             .filter(|r| !existing_rids.contains(r))
                             .collect();
+                        if phase25_dedup_enabled() {
+                            // First occurrence wins, so the order of every
+                            // rid that was not a duplicate is unchanged.
+                            let mut seen: std::collections::HashSet<String> =
+                                std::collections::HashSet::with_capacity(new_fts_rids.len());
+                            new_fts_rids.retain(|r| seen.insert(r.clone()));
+                        }
 
                         if !new_fts_rids.is_empty() {
                             let rid_refs: Vec<&str> =
@@ -2776,8 +2814,11 @@ impl YantrikDB {
 
         // Step 2.9: Lexical rescue fallback
         //
-        // When the vector lane's best score is weak, sweep FTS for records it
-        // missed. Admission is a pure function of (query, corpus): the
+        // When the pool's best score is weak, sweep FTS for records the
+        // vector lane missed. "Best score" is read from the whole pool at this
+        // point, after the keyword boosts and FTS admission, not from the
+        // vector lane alone, so a change to the boost also changes when this
+        // lane activates. Admission is a pure function of (query, corpus): the
         // activation threshold, the `cold_min_sim` floor, the dedup against
         // already-scored RIDs and `passes_recall_filters` do all the work.
         //

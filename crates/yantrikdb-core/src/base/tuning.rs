@@ -123,16 +123,19 @@ pub struct Tuning {
     ///
     /// This is the one term deliberately left additive: an exact identifier or
     /// phrase can be genuinely relevant at low cosine, so lexical evidence
-    /// should not be forced to multiply cosine. The principle is right; the
-    /// MAGNITUDE was never checked. At the learned default of 0.31 the boost
-    /// reaches ~0.22 while the entire similarity contribution is
-    /// `W_SIM * sim = 0.5 * 0.53 ~ 0.27` — a side-signal the same size as
-    /// relevance itself.
+    /// should not be forced to multiply cosine. At the learned default of 0.31
+    /// the boost reaches ~0.22 while the whole similarity contribution is
+    /// `W_SIM * sim = 0.5 * 0.53 ~ 0.27`, and single probes show it reordering
+    /// (one target at cosine rank 4 came back at recall rank 39 behind twelve
+    /// `keyword_match` rows).
     ///
-    /// Measured consequence on a real store: a probe whose target sat at
-    /// cosine rank 4 came back at recall rank 39, with ALL TWELVE records
-    /// above it carrying `keyword_match`, some at cosine 0.305 against the
-    /// target's 0.534.
+    /// The magnitude has since been checked, and it holds (2026-12-15, real
+    /// engine, MiniLM-384, 200 labelled production questions; the full table
+    /// is in engine/lexical.rs). Weight 0 lost 23% of the golds in the top-50
+    /// pool, 16 of 108 top-5 passes, and took literal self-retrieval hit@1
+    /// from 0.940 to 0.610. Weight 0.60 raised self hit@1 to 0.973 and cost
+    /// 0.105 MRR@10 on the questions. 0.31 is the label optimum of that dose
+    /// curve.
     pub keyword_boost_override: f64,
 
     // ── Lane slot quotas ────────────────────────────────────────────
@@ -243,6 +246,20 @@ pub struct Tuning {
     /// back starved (`YANTRIKDB_NAMESPACE_LANE_MAX`, default 100,000; 0
     /// turns the lane off). See recall.rs Step 2.65 and #414.
     pub namespace_lane_max: usize,
+
+    /// Deduplicate the phase 2.5 per-keyword anchor scan
+    /// (`YANTRIKDB_PHASE25_DEDUP`, default on; `off`, `0`, `false`, `no`
+    /// restores the pre-0.31 behaviour).
+    ///
+    /// The scan's "already seen" set was a snapshot taken before its
+    /// per-group loop and never updated, and the FTS-sourced admission did
+    /// not deduplicate either, so a record matching two anchor groups that
+    /// the vector lane had not found was scored, and entered the pool,
+    /// twice. On turns the seen-set into a running set and deduplicates the
+    /// admission list. Results can change only on a query where such a
+    /// duplicate existed (DESIGN 2026-12-15, 3.5.1; gated as arm D1, which
+    /// changed no final result on any of the gate populations).
+    pub phase25_dedup: bool,
 }
 
 impl Default for Tuning {
@@ -276,6 +293,7 @@ impl Default for Tuning {
             fallback_cap: 256,
             fallback_strict: true,
             namespace_lane_max: 100_000,
+            phase25_dedup: true,
         }
     }
 }
@@ -346,6 +364,10 @@ impl Tuning {
             ),
             namespace_lane_max: env_f64("YANTRIKDB_NAMESPACE_LANE_MAX", d.namespace_lane_max as f64)
                 .clamp(0.0, 1e12) as usize,
+            phase25_dedup: parse_switch(
+                std::env::var("YANTRIKDB_PHASE25_DEDUP").ok().as_deref(),
+                d.phase25_dedup,
+            ),
         }
     }
 
@@ -382,7 +404,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={}",
             self.policy_budget,
             f,
             i,
@@ -403,6 +425,20 @@ impl Tuning {
             self.fallback_cap,
             if self.fallback_strict { "on" } else { "off" },
             self.namespace_lane_max,
+            // The keyword override, the lane quotas and the phase 2.5 dedup
+            // all change results, and none was stamped before: a sweep of
+            // any of them produced runs whose fingerprints were identical.
+            if self.keyword_boost_override >= 0.0 {
+                format!("{:.3}", self.keyword_boost_override)
+            } else {
+                "learned".to_string()
+            },
+            self.quota_vector,
+            self.quota_lexical,
+            self.quota_claims,
+            self.quota_graph,
+            self.quota_exploration,
+            if self.phase25_dedup { "on" } else { "off" },
         )
     }
 }
@@ -559,6 +595,35 @@ mod tests {
         assert!(s.contains("gate=(0.250,12.0)"));
         assert!(s.contains("rerank=(pool50,chars2000,timelineon)"));
         assert!(s.contains("fallback=(cap256,stricton) nslane=100000"));
+        assert!(s.contains("kb=learned"));
+        assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
+        assert!(s.contains("p25dedup=on"));
+    }
+
+    #[test]
+    fn every_result_changing_knob_moves_the_fingerprint() {
+        let base = Tuning::default().fingerprint();
+        let variants = [
+            Tuning {
+                keyword_boost_override: 0.6,
+                ..Tuning::default()
+            },
+            Tuning {
+                quota_lexical: 0.5,
+                ..Tuning::default()
+            },
+            Tuning {
+                phase25_dedup: false,
+                ..Tuning::default()
+            },
+        ];
+        for v in variants {
+            assert_ne!(
+                v.fingerprint(),
+                base,
+                "{v:?} left the fingerprint unchanged"
+            );
+        }
     }
 
     #[test]
