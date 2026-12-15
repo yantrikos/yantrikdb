@@ -149,6 +149,74 @@ fn sources_are_retired_and_membership_recorded() {
     assert_eq!(members, 2, "consolidation_members CRDT rows missing");
 }
 
+#[test]
+fn automatic_merge_preserves_member_provenance_and_links_live_sources() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let metadata = empty_meta();
+    let write = |text: &str, source: &str, axis: f32| {
+        db.record(
+            text,
+            "episodic",
+            0.8,
+            0.0,
+            604800.0,
+            &metadata,
+            &vec_seed(axis, 8),
+            "default",
+            0.9,
+            "work",
+            source,
+            None,
+        )
+        .unwrap()
+    };
+    let source_rids = vec![
+        write("source from a document", "document", 1.0),
+        write("source from inference", "inference", 1.0),
+    ];
+
+    let out = crate::consolidate::consolidate(&db, 0.99, 7.0, 2, 1, false, false).unwrap();
+    assert_eq!(out.len(), 1, "the high-similarity control should merge");
+    let merged_rid = out[0]["consolidated_rid"].as_str().unwrap();
+    let (stored_source, stored_metadata): (String, String) = db
+        .conn()
+        .query_row(
+            "SELECT source, metadata FROM memories WHERE rid = ?1",
+            params![merged_rid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_source, "inference");
+    let stored_metadata: serde_json::Value = serde_json::from_str(&stored_metadata).unwrap();
+    let provenance = stored_metadata["source_provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 2);
+    assert_eq!(
+        provenance
+            .iter()
+            .map(|p| p["source"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["document", "inference"],
+    );
+
+    let links: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM record_links WHERE source_rid = ?1 \
+             AND link_type = 'supersedes' AND status = 'active'",
+            params![merged_rid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(links, 2);
+    for rid in &source_rids {
+        let original = db
+            .get_memory(rid)
+            .unwrap()
+            .expect("source remains readable");
+        assert_eq!(original.consolidation_status, "consolidated");
+    }
+}
+
 /// Double-consolidating a member would orphan the first consolidation's
 /// membership rows, so it is refused rather than silently accepted.
 #[test]
@@ -1315,6 +1383,13 @@ fn a_keyed_summary_stored_as_user_still_replays() {
         "cluster_size": 2,
         "first_mention_at": first,
         "evidence_span_end_at": created_at,
+        // OPP-012: the engine now stamps per-member source provenance into
+        // the summary metadata, in canonical (sorted) rid order; the seeds
+        // above were written with source `user`.
+        "source_provenance": sorted
+            .iter()
+            .map(|rid| serde_json::json!({"rid": rid, "source": "user"}))
+            .collect::<Vec<_>>(),
     });
     // Same keys as a summary this engine writes for the cluster: the
     // reconstruction is the engine's own metadata, not a guess.

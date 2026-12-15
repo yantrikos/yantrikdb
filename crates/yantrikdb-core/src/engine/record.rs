@@ -772,10 +772,10 @@ impl YantrikDB {
             // 4a.6c: carried so replication's materialize_record writes the
             // same v37 columns the origin row has — a follower's keyed row must
             // mirror its leader's, or the memories partial unique index (the
-            // claims table's defense-in-depth) never covers followers. Null for
-            // keyless writes; peers on older payloads default to NULL.
+            // claims table's defense-in-depth) never covers followers. Stamp
+            // the writer actor on every record, including keyless writes.
             "idempotency_key": idem.as_ref().map(|(k, _)| *k),
-            "origin_actor": idem.as_ref().map(|_| self.actor_id.as_str()),
+            "origin_actor": self.actor_id.as_str(),
             "synthesis": synthesis,
             // v50: the leader-derived canonical source_turn scalar. Followers
             // use it directly (materialize_record); legacy payloads without
@@ -962,7 +962,7 @@ impl YantrikDB {
                     // is unchanged). origin_actor scopes the key per the
                     // claims-table PK.
                     idem.as_ref().map(|(k, _)| *k),
-                    idem.as_ref().map(|_| self.actor_id.as_str()),
+                    self.actor_id.as_str(),
                     synthesis.map(|s| s.axis.as_str()),
                     synthesis.map(|s| s.granularity.as_str()),
                     synthesis.map(|s| s.logical_key.as_str()),
@@ -1883,12 +1883,10 @@ impl YantrikDB {
                             calibrated, input.half_life, ts, input.valence, stored_meta,
                             namespaces[idx], input.certainty, input.domain, input.source,
                             input.emotional_state, embedding_generation,
-                            // v37 idempotency columns, exactly as record()
-                            // stamps them: set only for keyed items (the
-                            // partial unique index ignores NULLs, so unkeyed
-                            // behavior is unchanged).
+                            // v37 idempotency key remains optional; origin_actor is
+                            // always stamped from the writer engine.
                             input.idempotency_key.as_deref(),
-                            input.idempotency_key.as_ref().map(|_| self.actor_id.as_str()),
+                            self.actor_id.as_str(),
                             // v48 (#149) event time.
                             event_time_min, event_time_max,
                             // v50 source turn.
@@ -1932,11 +1930,10 @@ impl YantrikDB {
                     // columns the origin row has — a follower's keyed row must
                     // mirror its leader's, or the memories partial unique
                     // index (the claims table's defense-in-depth) never covers
-                    // followers for batch writes. Null for keyless items;
-                    // peers on older payloads default to NULL. Same two
-                    // fields record() and record_queued emit.
+                    // followers for batch writes. origin_actor is stamped on
+                    // every item; peers still accept older payloads without it.
                     "idempotency_key": input.idempotency_key.as_deref(),
-                    "origin_actor": input.idempotency_key.as_ref().map(|_| self.actor_id.as_str()),
+                    "origin_actor": self.actor_id.as_str(),
                     // v50: leader-derived canonical scalar (see record()).
                     "source_turn": source_turn,
                 });
@@ -2805,10 +2802,10 @@ impl YantrikDB {
             // the sync route writes — the memories partial unique index is the
             // claims table's defense-in-depth mirror, and a queued keyed write
             // must not materialize with a NULL key while its claim exists.
-            // null for keyless writes; pre-4a.6c ops lack the fields and the
-            // materializer defaults both to NULL, so old rows are unchanged.
+            // origin_actor is stamped for every new write. Pre-4a.6c ops lack
+            // the fields and still materialize as NULL for backward compatibility.
             "idempotency_key": idem.as_ref().map(|(k, _)| *k),
-            "origin_actor": idem.as_ref().map(|_| self.actor_id.as_str()),
+            "origin_actor": self.actor_id.as_str(),
             // v50: leader-derived canonical scalar (present-null means the
             // leader saw no valid turn — authoritative None, not a fallback
             // trigger). Same encoding as the sync route's payload.

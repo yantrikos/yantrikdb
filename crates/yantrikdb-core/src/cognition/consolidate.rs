@@ -66,6 +66,29 @@ pub(crate) fn compression_gist_cannot_seed(m: &MemoryWithEmbedding) -> bool {
         .unwrap_or(false)
 }
 
+/// Governance rulings and correction records are not similarity clusters.
+/// Their shared wording is often a template, while the operative decision is
+/// different. `metadata.record_class` is the explicit marker for new writes;
+/// `metadata.source == "correction"` is the legacy marker present on existing
+/// Max-seat ruling records. Exclude these rows as both seeds and members so a
+/// high cosine score alone can never retire one into an unrelated ruling.
+fn protected_from_similarity_consolidation(m: &MemoryWithEmbedding) -> bool {
+    let class = m
+        .metadata
+        .get("record_class")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        class.as_str(),
+        "ruling" | "governance_ruling" | "decision_ruling"
+    ) || m
+        .metadata
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|source| source.eq_ignore_ascii_case("correction"))
+}
+
 /// Find clusters of related memories using greedy agglomerative approach.
 ///
 /// Two memories can cluster together if:
@@ -117,7 +140,9 @@ pub fn find_clusters(
 
         // Seed selection only. A record rejected here is NOT marked used, so it
         // stays eligible as a member of a cluster some other record seeds.
-        if seed_excluded.is_some_and(|pred| pred(&memories[i])) {
+        if protected_from_similarity_consolidation(&memories[i])
+            || seed_excluded.is_some_and(|pred| pred(&memories[i]))
+        {
             continue;
         }
 
@@ -135,6 +160,9 @@ pub fn find_clusters(
         // correct and complete candidate set.
         for &j in &indices[seed_pos + 1..] {
             if used.contains(&j) {
+                continue;
+            }
+            if protected_from_similarity_consolidation(&memories[j]) {
                 continue;
             }
 
@@ -818,6 +846,19 @@ pub fn restore_from_consolidation(
             None,
         )?;
     }
+    // OPP-012 rebase adaptation (0.25.0): commit_consolidation now writes
+    // Supersedes lineage edges (summary -> source), and this engine's
+    // recall demotes any record carrying an inbound selected Supersedes
+    // edge. A restored source is no longer superseded by the summary, so
+    // retract exactly the edges this restore undid, through the engine's
+    // own replayable retraction (selection_state='retracted' + refold,
+    // replicated as an `unlink` op). Restores of pre-patch consolidations
+    // have no such edges; unlink is then a no-op. Only rows this call
+    // actually restored are in `plan` here, so concurrent restores each
+    // retract only their own.
+    for (rid, _, _) in &plan {
+        db.unlink(summary_rid, rid, &LinkType::Supersedes)?;
+    }
     Ok(serde_json::json!({
         "summary_rid": summary_rid,
         "restored": restored,
@@ -1429,6 +1470,21 @@ fn commit_consolidation(
         let meta_obj = meta
             .as_object_mut()
             .expect("record_synthesis normalized metadata to an object");
+        let source_provenance: Vec<serde_json::Value> = source_rids
+            .iter()
+            .map(|source_rid| {
+                let source: String = db.conn().query_row(
+                    "SELECT source FROM memories WHERE rid = ?1",
+                    rusqlite::params![source_rid],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::json!({"rid": source_rid, "source": source}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        meta_obj.insert(
+            "source_provenance".into(),
+            serde_json::json!(source_provenance),
+        );
         meta_obj.insert("consolidated_from".into(), serde_json::json!(source_rids));
         meta_obj.insert("evidence_ids".into(), serde_json::json!(evidence_ids));
         meta_obj.insert("cluster_size".into(), serde_json::json!(cluster.len()));
@@ -1592,7 +1648,22 @@ fn commit_consolidation(
             }));
         }
 
-        // 5. Transfer entity relationships
+        // 5. Destructive consolidation is an explicit lineage transition: the
+        // new synthesized record supersedes each source. The point-read path
+        // remains available for the originals; this link is not a deletion.
+        if !additive {
+            for source_rid in &source_rids {
+                db.link(
+                    &consolidated_rid,
+                    &RecordLink {
+                        target_rid: source_rid.clone(),
+                        link_type: LinkType::Supersedes,
+                    },
+                )?;
+            }
+        }
+
+        // 6. Transfer entity relationships
         let mut all_entities = std::collections::HashSet::new();
         for mem in cluster {
             let edges = db.get_edges(&mem.rid)?;
@@ -1802,6 +1873,34 @@ mod tests {
             metadata,
             ..make_mem(rid, text, embedding, created_at, importance)
         }
+    }
+
+    #[test]
+    fn ruling_class_records_do_not_cluster_on_cosine_similarity_alone() {
+        let vec = vec![1.0f32, 0.0, 0.0, 0.0];
+        let mems = vec![
+            make_mem_with_meta(
+                "ruling-a",
+                "A governance ruling with the standard house wording",
+                vec.clone(),
+                1.0,
+                0.8,
+                serde_json::json!({"record_class": "ruling"}),
+            ),
+            make_mem_with_meta(
+                "ruling-b",
+                "A different governance ruling with the same standard house wording",
+                vec,
+                2.0,
+                0.8,
+                serde_json::json!({"source": "correction"}),
+            ),
+        ];
+        assert_eq!(
+            cosine_similarity(&mems[0].embedding, &mems[1].embedding),
+            1.0
+        );
+        assert!(find_clusters(&mems, None, 0.9, 7.0, 2, 10, None).is_empty());
     }
 
     /// Issue #253. A compression gist (`pre_compression=true`) is written at

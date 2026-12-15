@@ -96,6 +96,81 @@ fn idempotent_retry_returns_original_rid_and_writes_nothing() {
     assert_eq!(rows(&db), r1 + 2, "keyless writes still append");
 }
 
+#[test]
+fn keyless_record_stamps_origin_actor_on_memory_row() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rid = db
+        .record(
+            "unkeyed record provenance probe",
+            "semantic",
+            0.7,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(3.0, 8),
+            "origin_ns",
+            0.9,
+            "work",
+            "inference",
+            None,
+        )
+        .unwrap();
+    let (origin_actor, source): (Option<String>, String) = db
+        .conn()
+        .query_row(
+            "SELECT origin_actor, source FROM memories WHERE rid = ?1",
+            [&rid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(origin_actor.as_deref(), Some(db.actor_id()));
+    assert_eq!(source, "inference");
+}
+
+#[test]
+fn keyless_record_text_stamps_origin_actor_and_source() {
+    struct Fake;
+    impl crate::types::Embedder for Fake {
+        fn embed(
+            &self,
+            _text: &str,
+        ) -> std::result::Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(vec![0.1; 8])
+        }
+        fn dim(&self) -> usize {
+            8
+        }
+    }
+
+    let mut db = YantrikDB::new(":memory:", 8).unwrap();
+    db.set_embedder(Box::new(Fake)).unwrap();
+    let rid = db
+        .record_text(
+            "tool-path provenance probe",
+            "semantic",
+            0.7,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            "origin_ns",
+            0.9,
+            "work",
+            "inference",
+            None,
+        )
+        .unwrap();
+    let (origin_actor, source): (Option<String>, String) = db
+        .conn()
+        .query_row(
+            "SELECT origin_actor, source FROM memories WHERE rid = ?1",
+            [&rid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(origin_actor.as_deref(), Some(db.actor_id()));
+    assert_eq!(source, "inference");
+}
+
 /// 4a.6c: the same key with a DIFFERENT payload is a typed conflict carrying
 /// the existing rid — never a silent merge, and it writes nothing.
 #[test]
