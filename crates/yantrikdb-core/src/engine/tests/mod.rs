@@ -65,6 +65,7 @@ mod migrations;
 mod mobility_contest;
 mod moves;
 mod null_embedding;
+mod person_filter;
 mod phase25_dedup;
 mod recall_confidence;
 mod recall_graph;

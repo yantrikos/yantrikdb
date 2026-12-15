@@ -316,6 +316,19 @@ pub struct Tuning {
     /// and 1.30 for `floor`). An experiment parameter, stamped in the
     /// fingerprint.
     pub selective_match_rho: f64,
+
+    /// The person-name keyword filter (`YANTRIKDB_PERSON_FILTER`, default
+    /// on; `off`, `0`, `false`, `no` turns it off).
+    ///
+    /// On is 0.30.0: when a query names a graph entity typed `person`, every
+    /// word of that entity's name is dropped from the FTS keyword list. Off
+    /// keeps the user's keyword list as typed. On the production store the
+    /// `person` type is wrong about 96% of the time (product and project
+    /// names typed by the two-word Title-Case rule and by heuristic relation
+    /// claims), so the filter mostly removes content words (DESIGN_v2
+    /// 2026-12-15, section 1; gated as stage A, arm X). Group injection and
+    /// the `has_person` graph factor are not affected.
+    pub person_filter: bool,
 }
 
 impl Default for Tuning {
@@ -352,6 +365,7 @@ impl Default for Tuning {
             phase25_dedup: true,
             selective_match: SelectiveMode::Off,
             selective_match_rho: SelectiveMode::Off.default_rho(),
+            person_filter: true,
         }
     }
 }
@@ -440,6 +454,10 @@ impl Tuning {
                     mode.default_rho()
                 }
             },
+            person_filter: parse_switch(
+                std::env::var("YANTRIKDB_PERSON_FILTER").ok().as_deref(),
+                d.person_filter,
+            ),
         }
     }
 
@@ -476,7 +494,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={} selective=({},{:.3})",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={} selective=({},{:.3}) pfilter={}",
             self.policy_budget,
             f,
             i,
@@ -513,6 +531,7 @@ impl Tuning {
             if self.phase25_dedup { "on" } else { "off" },
             self.selective_match.as_str(),
             self.selective_match_rho,
+            if self.person_filter { "on" } else { "off" },
         )
     }
 }
@@ -673,6 +692,7 @@ mod tests {
         assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
         assert!(s.contains("p25dedup=on"));
         assert!(s.contains("selective=(off,1.050)"));
+        assert!(s.contains("pfilter=on"));
     }
 
     #[test]
@@ -699,6 +719,10 @@ mod tests {
                 selective_match_rho: 1.30,
                 ..Tuning::default()
             },
+            Tuning {
+                person_filter: false,
+                ..Tuning::default()
+            },
         ];
         for v in variants {
             assert_ne!(
@@ -707,6 +731,22 @@ mod tests {
                 "{v:?} left the fingerprint unchanged"
             );
         }
+    }
+
+    #[test]
+    fn the_person_filter_defaults_on_and_parses_both_ways() {
+        assert!(Tuning::default().person_filter);
+        for off in ["off", "OFF", " 0 ", "false", "no"] {
+            assert!(!parse_switch(Some(off), true), "{off:?} turns it off");
+        }
+        // A typo or an unset variable keeps the shipped behaviour (on).
+        assert!(parse_switch(Some("of"), true));
+        assert!(parse_switch(None, true));
+        let off = Tuning {
+            person_filter: false,
+            ..Tuning::default()
+        };
+        assert!(off.fingerprint().contains("pfilter=off"));
     }
 
     #[test]

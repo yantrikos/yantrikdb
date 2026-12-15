@@ -161,6 +161,41 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_PERSON_FILTER`: the tuning is read
+    /// once per process, so a test sets the switch for its own thread here.
+    pub(crate) static PERSON_FILTER_IN_THIS_THREAD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The FTS keyword lists of one recall, recorded for tests only: what the
+/// user typed (after stop words), what survived the person-name filter, and
+/// the final list after group injection.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeywordProbe {
+    pub raw: Vec<String>,
+    pub after_filter: Vec<String>,
+    pub after_injection: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every recall on this thread that reaches the FTS step appends here.
+    pub(crate) static KEYWORD_PROBE: std::cell::RefCell<Vec<KeywordProbe>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the person-name keyword filter runs (`YANTRIKDB_PERSON_FILTER`).
+fn person_filter_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PERSON_FILTER_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::base::tuning::tuning().person_filter
+}
+
 /// Whether the phase 2.5 anchor scan deduplicates (`YANTRIKDB_PHASE25_DEDUP`).
 fn phase25_dedup_enabled() -> bool {
     #[cfg(test)]
@@ -2060,9 +2095,19 @@ impl YantrikDB {
                     // Selective-match abstains when the keyword list is not
                     // exactly what the user typed: a person name removed here,
                     // or a group member injected below.
+                    //
+                    // `YANTRIKDB_PERSON_FILTER=off` skips the filter and keeps
+                    // the user's list: the `person` type is mostly wrong on
+                    // real stores (product and project names), so the filter
+                    // mostly removed content words (DESIGN_v2 2026-12-15, 1).
                     let mut person_filtered = false;
                     let mut injected_terms = false;
-                    let mut keywords: Vec<String> = {
+                    let raw_keyword_count = raw_keywords.len();
+                    #[cfg(test)]
+                    let probe_raw = raw_keywords.clone();
+                    let mut keywords: Vec<String> = if !person_filter_enabled() {
+                        raw_keywords
+                    } else {
                         let gi = self.graph_index.read();
                         let query_tokens = crate::graph::tokenize(qt);
                         let matched = gi.entity_matches_query(&query_tokens);
@@ -2098,6 +2143,9 @@ impl YantrikDB {
                             }
                         }
                     };
+                    let kept_keyword_count = keywords.len();
+                    #[cfg(test)]
+                    let probe_after_filter = keywords.clone();
 
                     // Entity-seeded FTS for group/aggregation queries.
                     //
@@ -2149,6 +2197,15 @@ impl YantrikDB {
                             }
                         }
                     }
+
+                    #[cfg(test)]
+                    KEYWORD_PROBE.with(|p| {
+                        p.borrow_mut().push(KeywordProbe {
+                            raw: probe_raw,
+                            after_filter: probe_after_filter,
+                            after_injection: keywords.clone(),
+                        })
+                    });
 
                     if !keywords.is_empty() {
                         // Build FTS5 query with stemmed prefix expansion,
@@ -2303,7 +2360,29 @@ impl YantrikDB {
                                 .is_some()
                                 .then_some((fts_hits.as_slice(), primary_complete)),
                         );
-                        if fts_hits.len() < 5 && fts_query_and.is_some() {
+                        let or_fallback = fts_hits.len() < 5 && fts_query_and.is_some();
+                        if crate::engine::capture::enabled() {
+                            // Keyword-list counts only (no text): what the
+                            // person filter removed, whether injection added,
+                            // and whether phase 1 kept AND or fell back to OR.
+                            crate::engine::capture::emit(
+                                capture_inst,
+                                "keywords",
+                                serde_json::json!({
+                                    "pfilter": person_filter_enabled(),
+                                    "raw": raw_keyword_count,
+                                    "after_filter": kept_keyword_count,
+                                    "final": keywords.len(),
+                                    "injected": injected_terms,
+                                    "groups": keyword_groups.len(),
+                                    "distinct_groups": group_keys.len(),
+                                    "and_count": fts_query_and.is_some().then_some(fts_hits.len()),
+                                    "and_complete": primary_complete,
+                                    "or_fallback": or_fallback,
+                                }),
+                            );
+                        }
+                        if or_fallback {
                             fts_hits = run_fts_phase1(&fts_query_or).0;
                         }
                         // (rid, bm25 rank) rows feeding the per-query lexical
