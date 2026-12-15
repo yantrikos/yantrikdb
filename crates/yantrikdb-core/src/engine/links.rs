@@ -1166,6 +1166,7 @@ impl YantrikDB {
                     importance: mem.importance,
                     valence: mem.valence,
                     score: nscore,
+                    rank_score: nscore,
                     scores: ScoreBreakdown {
                         similarity: 0.0,
                         decay: 0.0,
@@ -1203,6 +1204,9 @@ impl YantrikDB {
         base.extend(added);
         base.sort_by(|a, b| b.score.total_cmp(&a.score));
         base.truncate(top_k);
+        for r in &mut base {
+            r.rank_score = r.score;
+        }
         Ok(base)
     }
 

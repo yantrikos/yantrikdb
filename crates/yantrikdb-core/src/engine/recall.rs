@@ -888,17 +888,24 @@ fn apply_lane_agreement(
 }
 
 /// Issue #46: the caller-requested presentation order of the final top_k,
-/// for the orders that need only pre-hydration fields. `Relevance` keeps
-/// score order; `FirstMention` needs hydrated metadata and runs later, in
-/// [`apply_first_mention_order`].
+/// for the orders that need only pre-hydration fields. `Relevance` keeps the
+/// engine order — which is MMR selection order after the diversity pass (not
+/// score-descending; compare [`RecallResult::rank_score`]). `FirstMention`
+/// needs hydrated metadata and runs later, in [`apply_first_mention_order`].
 pub(super) fn apply_presentation_order(scored: &mut [RecallResult], order: RecallOrder) {
     match order {
         RecallOrder::Relevance | RecallOrder::FirstMention => {}
         RecallOrder::Certainty => {
             scored.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
+            for r in scored.iter_mut() {
+                r.rank_score = r.score;
+            }
         }
         RecallOrder::Recency => {
             scored.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+            for r in scored.iter_mut() {
+                r.rank_score = r.score;
+            }
         }
     }
 }
@@ -920,6 +927,9 @@ pub(super) fn apply_first_mention_order(scored: &mut [RecallResult]) {
             .then_with(|| a.created_at.total_cmp(&b.created_at))
             .then_with(|| a.rid.cmp(&b.rid))
     });
+    for r in scored.iter_mut() {
+        r.rank_score = r.score;
+    }
 }
 
 /// One pool row for a candidate a direct-scoring lane admitted (the
@@ -959,6 +969,7 @@ pub(super) fn direct_scored_row(
         importance: row.importance,
         valence: row.valence,
         score: composite,
+        rank_score: composite,
         scores: ScoreBreakdown {
             similarity: sim_score,
             decay,
@@ -1608,6 +1619,7 @@ impl YantrikDB {
                     importance: row.importance,
                     valence: row.valence,
                     score: composite,
+                    rank_score: composite,
                     scores: ScoreBreakdown {
                         similarity: sim_score,
                         decay,
@@ -2593,6 +2605,7 @@ impl YantrikDB {
                                     importance: row.importance,
                                     valence: row.valence,
                                     score: composite + kw_boost,
+                                    rank_score: composite + kw_boost,
                                     scores: ScoreBreakdown {
                                         similarity: sim_score,
                                         decay,
@@ -2773,6 +2786,7 @@ impl YantrikDB {
                         importance: row.importance,
                         valence: row.valence,
                         score: composite * valence_lift,
+                        rank_score: composite * valence_lift,
                         scores: ScoreBreakdown {
                             similarity: sim_score,
                             decay,
@@ -3040,6 +3054,7 @@ impl YantrikDB {
                                     importance: row.importance,
                                     valence: row.valence,
                                     score: composite * cold_lift,
+                                    rank_score: composite * cold_lift,
                                     scores: ScoreBreakdown {
                                         similarity: sim_score,
                                         decay,
@@ -3382,6 +3397,7 @@ impl YantrikDB {
                             importance: row.importance,
                             valence: row.valence,
                             score: composite,
+                            rank_score: composite,
                             scores: ScoreBreakdown {
                                 similarity: sim_score,
                                 decay,
@@ -3773,7 +3789,7 @@ impl YantrikDB {
 
             explain_report = Some(crate::types::RecallExplain {
                 retrieval_limits: retrieval_limits.clone(),
-                comparator: "rank_cmp: score quantized at 1e-6 desc, rid asc (every recall-path \
+                comparator: "rank_cmp: score quantized at 1e-6 desc, rid asc (candidate ordering; MMR then selects by lambda*score-(1-lambda)*max_sim in Relevance order) \
                              selection)"
                     .to_string(),
                 score_algebra: "score = w_sim*similarity*freshness_mult(decay,recency) * \
@@ -3860,6 +3876,12 @@ impl YantrikDB {
             scored.truncate(top_k);
         }
 
+        // Default: rank_score equals the relevance score. The MMR path below
+        // overwrites it with the selection objective for each picked hit.
+        for r in &mut scored {
+            r.rank_score = r.score;
+        }
+
         if novelty_w <= 0.0 && scored.len() > top_k && scored.len() >= min_pool_for_mmr {
             // Fetch embeddings for top candidates to compute pairwise similarity
             let pool_size = scored.len().min(top_k.saturating_mul(10));
@@ -3915,12 +3937,20 @@ impl YantrikDB {
                     );
                 }
             }
-            let selected: Vec<usize> = picks.into_iter().map(|(idx, _)| idx).collect();
-
-            // Rebuild scored from selected indices, preserving order
-            let mut diverse_results = Vec::with_capacity(selected.len());
-            for i in selected {
-                diverse_results.push(scored[i].clone());
+            // Normalise by lambda so rank_score == score when nothing was
+            // penalised: best_mmr / lambda = relevance - ((1-lambda)/lambda)*max_sim.
+            // The first pick has max_sim = 0, hence rank_score = score.
+            let mut diverse_results = Vec::with_capacity(picks.len());
+            for (step, (idx, best_mmr)) in picks.into_iter().enumerate() {
+                let mut row = scored[idx].clone();
+                row.rank_score = if step == 0 {
+                    row.score
+                } else if lambda > 0.0 {
+                    best_mmr / lambda
+                } else {
+                    best_mmr
+                };
+                diverse_results.push(row);
             }
             scored = diverse_results;
         } else {
@@ -3931,8 +3961,9 @@ impl YantrikDB {
         // retrieval + MMR still operate on relevance — we re-sort the
         // selected diverse set here so the caller-requested presentation
         // order (most-confident-first, most-recent-first) does not
-        // sacrifice diversity. Default (`Relevance`) leaves the existing
-        // score-desc order untouched.
+        // sacrifice diversity. Default (`Relevance`) keeps the MMR selection
+        // order (not score-descending; `score` is pre-diversity relevance);
+        // non-Relevance orders reset `rank_score = score` after their sort.
         apply_presentation_order(&mut scored, recall_order);
 
         timer.mark(RecallStage::Select);
@@ -5110,6 +5141,7 @@ mod novelty_selection_tests {
             importance: 0.5,
             valence: 0.0,
             score,
+            rank_score: score,
             // Built explicitly rather than via a derived Default: a default
             // `valence_multiplier` of 0.0 would silently annihilate scores,
             // so ScoreBreakdown deliberately has no Default to reach for.

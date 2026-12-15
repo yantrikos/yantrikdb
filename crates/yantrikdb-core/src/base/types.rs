@@ -260,6 +260,15 @@ pub struct RecallResult {
     pub importance: f64,
     pub valence: f64,
     pub score: f64,
+    /// Diversity-adjusted selection score for `recall` / `recall_text` in
+    /// `Relevance` order: `score - ((1-lambda)/lambda) * max_sim` when MMR ran,
+    /// and equal to `score` when it did not (or when nothing was penalised).
+    /// Non-increasing down an MMR-ordered list. `score` is relevance before the
+    /// diversity pass. Presentation orders (Certainty/Recency/FirstMention),
+    /// `recall_with_links`, rerank and novelty selection reorder afterwards and
+    /// set `rank_score = score`; this field is only comparable within one list.
+    #[serde(default)]
+    pub rank_score: f64,
     pub scores: ScoreBreakdown,
     pub why_retrieved: Vec<String>,
     pub metadata: serde_json::Value,

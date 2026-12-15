@@ -720,6 +720,7 @@ impl super::YantrikDB {
                 importance: row.importance,
                 valence: row.valence,
                 score: composite,
+                rank_score: composite,
                 scores: crate::types::ScoreBreakdown {
                     similarity: sim_score,
                     decay,

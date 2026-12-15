@@ -8,6 +8,26 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Breaking (Rust API)
+
+- **`RecallResult` is not `#[non_exhaustive]` and gains `rank_score: f64`**
+  (serde default 0.0); struct-literal constructions must set it.
+
+### Added
+
+- **Rank transparency (#307): `RecallResult.rank_score`.** In `recall` /
+  `recall_text` with `Relevance` order it is the normalised MMR value
+  `score - ((1-lambda)/lambda)*max_sim` (first pick and no-penalty rows equal
+  `score`), non-increasing down the list; `score` remains pre-diversity
+  relevance. Order pipeline: keyword reserve, lifecycle filter and synthesis
+  multipliers apply before the `rank_cmp` sort and lane quotas; then MMR
+  (`lambda = 0.9`) runs over the top `min(pool, 10*top_k)` only when the pool
+  exceeds `top_k` and is at least `max(20, 3*top_k)`, skipping near-duplicates
+  above cosine 0.98. Presentation orders, rerank, links and novelty reorder
+  afterwards and set `rank_score = score`; `min_score_ratio` filters on
+  `score` (can drop a middle row), so `rank_score` is only comparable within
+  one list. Python result dicts include `rank_score`.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5

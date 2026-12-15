@@ -1844,6 +1844,7 @@ impl YantrikDB {
                             // we defer to this source", which is a property
                             // of the whole ranking, not of the geometry.
                             score: composite * tier,
+                            rank_score: composite * tier,
                             scores: crate::types::ScoreBreakdown {
                                 similarity: sim_score,
                                 decay,

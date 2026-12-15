@@ -39,6 +39,7 @@ pub fn recall_result_to_dict(
     dict.set_item("importance", r.importance)?;
     dict.set_item("valence", r.valence)?;
     dict.set_item("score", r.score)?;
+    dict.set_item("rank_score", r.rank_score)?;
 
     let scores = PyDict::new(py);
     scores.set_item("similarity", r.scores.similarity)?;
