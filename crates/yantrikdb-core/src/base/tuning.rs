@@ -123,16 +123,19 @@ pub struct Tuning {
     ///
     /// This is the one term deliberately left additive: an exact identifier or
     /// phrase can be genuinely relevant at low cosine, so lexical evidence
-    /// should not be forced to multiply cosine. The principle is right; the
-    /// MAGNITUDE was never checked. At the learned default of 0.31 the boost
-    /// reaches ~0.22 while the entire similarity contribution is
-    /// `W_SIM * sim = 0.5 * 0.53 ~ 0.27` — a side-signal the same size as
-    /// relevance itself.
+    /// should not be forced to multiply cosine. At the learned default of 0.31
+    /// the boost reaches ~0.22 while the whole similarity contribution is
+    /// `W_SIM * sim = 0.5 * 0.53 ~ 0.27`, and single probes show it reordering
+    /// (one target at cosine rank 4 came back at recall rank 39 behind twelve
+    /// `keyword_match` rows).
     ///
-    /// Measured consequence on a real store: a probe whose target sat at
-    /// cosine rank 4 came back at recall rank 39, with ALL TWELVE records
-    /// above it carrying `keyword_match`, some at cosine 0.305 against the
-    /// target's 0.534.
+    /// The magnitude has since been checked, and it holds (2026-12-15, real
+    /// engine, MiniLM-384, 200 labelled production questions; the full table
+    /// is in engine/lexical.rs). Weight 0 lost 23% of the golds in the top-50
+    /// pool, 16 of 108 top-5 passes, and took literal self-retrieval hit@1
+    /// from 0.940 to 0.610. Weight 0.60 raised self hit@1 to 0.973 and cost
+    /// 0.105 MRR@10 on the questions. 0.31 is the label optimum of that dose
+    /// curve.
     pub keyword_boost_override: f64,
 
     // ── Lane slot quotas ────────────────────────────────────────────

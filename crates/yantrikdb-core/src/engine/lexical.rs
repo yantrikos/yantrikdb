@@ -30,6 +30,28 @@
 //! similarity; (c) let a top-tier lexical match bypass the FTS_MIN_SIM
 //! cosine floor, which is itself a dim-calibrated constant.
 //!
+//! # Why the boost is additive, and why 0.31 (measured 2026-12-15)
+//!
+//! Real engine 0.30.0, MiniLM-384, the 9,545-record production snapshot of
+//! 2026-12-09, plain recall with the MCP's arguments, 200 labelled
+//! questions and 300 literal self-retrieval probes, by
+//! `YANTRIKDB_KEYWORD_BOOST`:
+//!
+//! | weight | golds in top-50 pool | top-5 passes | MRR@10 | self hit@1 |
+//! |---|---|---|---|---|
+//! | 0    | 215 | 92  | 0.333 | 0.610 |
+//! | 0.15 | 276 | 104 | 0.441 | 0.823 |
+//! | 0.31 | 280 | 108 | 0.472 | 0.940 |
+//! | 0.60 | 268 | 93  | 0.367 | 0.973 |
+//!
+//! The 2026-08-17 collapse (removing the boost) is not a weak-embedder
+//! effect: it reproduces at 384 dimensions. The shipped 0.31 sits at the
+//! label optimum of this curve. Above it, literal retrieval keeps improving
+//! while natural questions fall, which is why the extra lexical weight for
+//! literal queries belongs in a narrowly triggered rule (the selective-match
+//! rule of DESIGN 2026-12-15) and
+//! not a larger global weight.
+//!
 //! Everything here is called from `recall_inner`. It was split out while a
 //! profiled copy of the pipeline existed (a formula patched in one copy and
 //! not the other is a silent divergence); that copy is gone, replaced by
@@ -129,7 +151,7 @@ pub(crate) fn rank_cmp(a: &RecallResult, b: &RecallResult) -> std::cmp::Ordering
 /// genuine matches is preserved; weaker matches pay `lex` as a direct
 /// discount.
 ///
-/// The weight is resolved here, once, so the four call sites stay unchanged:
+/// The weight is resolved here, once, so the two call sites stay unchanged:
 /// a non-negative `YANTRIKDB_KEYWORD_BOOST` override replaces the learned
 /// weight for a sweep. The formula itself lives in
 /// [`keyword_lane_boost_with`] and takes the weight as an argument — a

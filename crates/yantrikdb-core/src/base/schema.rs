@@ -3105,9 +3105,12 @@ DROP INDEX IF EXISTS idx_oplog_pending;
 ///     (production had ~12, they are expensive to collect), stamp the
 ///     boundary and let the learner read only what lies after it.
 ///
-/// `keyword_boost` is reset here for a second reason: the additive keyword
-/// boost was removed the same day, so that weight is now inert (see
-/// engine/lexical.rs). Its column stays for schema compatibility.
+/// `keyword_boost` was reset here for a second reason: the additive keyword
+/// boost had been removed the same day. That removal was reverted (it cost
+/// most of the lexical lane's value, see the 2026-12-15 dose curve in
+/// engine/lexical.rs): the boost is live at both of its call sites in
+/// engine/recall.rs, and the learner still fits this weight
+/// (engine/learning.rs). The reset only returned it to its default.
 ///
 /// Fresh installs seed the epoch to 0 in SCHEMA_SQL — every impression they
 /// will ever record already uses the new meaning, so nothing is filtered.
