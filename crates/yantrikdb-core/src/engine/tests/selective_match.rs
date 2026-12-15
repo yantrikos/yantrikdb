@@ -171,8 +171,18 @@ fn check_g1(off: &Run, on: &Run) {
     );
     // With the rule off the DESIGN_v2 2.3 extra query never runs, so a
     // person-term query reports the filter's abstention there; on, it reports
-    // the full AND's outcome. Every other status is decided identically.
-    if a.status != SelectiveStatus::PersonFiltered {
+    // the full AND's outcome, which can be any status except that abstention.
+    // Every other status is decided identically. Only the status equality is
+    // relaxed: every check below (candidate set, no lowered score, changed
+    // and tagged rows inside the AND result the rule used, untriggered means
+    // identical final results) still runs on every query.
+    if a.status == SelectiveStatus::PersonFiltered {
+        assert_ne!(
+            b.status,
+            SelectiveStatus::PersonFiltered,
+            "with the rule on, a person term never abstains"
+        );
+    } else {
         assert_eq!(a.status, b.status);
     }
     // Candidate set (and order) unchanged by the rule.
@@ -274,7 +284,37 @@ fn and_counts_0_1_4_and_5() {
             let on = run(&db, mode, &q, "zephyr quokka", 10);
             assert_eq!(on.probe.status, want, "AND count {n}, {mode:?}");
             check_g1(&off, &on);
+            // Explain (DESIGN 3.5.4): the AND count and the trigger or
+            // abstention reason on every query the rule is on for.
+            let lane = &on.explain.lanes["selective_match"];
+            let reason = lane.reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.contains(&format!("mode={}", mode.as_str())),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("status={}", want.as_str())),
+                "{reason}"
+            );
+            assert!(reason.contains(&format!("and_count={n}")), "{reason}");
+            if want != SelectiveStatus::Triggered {
+                assert_eq!(lane.status, "never_ran");
+                assert_eq!(lane.candidates, 0);
+            }
             if want == SelectiveStatus::Triggered {
+                // The rows matched, and each tagged row's score delta.
+                assert!(reason.contains(&format!("in_pool={n}")), "{reason}");
+                assert!(reason.contains("reference="), "{reason}");
+                for rid in &and_rids {
+                    assert!(reason.contains(&format!(" {rid}:+")), "{reason}");
+                }
+                let tagged_in_pool = on
+                    .explain
+                    .pool
+                    .iter()
+                    .filter(|p| p.lanes_admitted.iter().any(|l| l == "selective_match"))
+                    .count();
+                assert_eq!(tagged_in_pool, n, "explain marks every tagged row");
                 let mut got = on.probe.and_rids.clone();
                 got.sort();
                 let mut exp = and_rids.clone();
@@ -373,6 +413,11 @@ fn the_full_and_row_of_a_person_term_query_is_lifted() {
             assert!(!(shortened.contains(rid) && *tagged));
         }
         assert_eq!(&on.results[0].0, &full, "{mode:?}: the full-AND row leads");
+        let reason = on.explain.lanes["selective_match"]
+            .reason
+            .clone()
+            .unwrap_or_default();
+        assert!(reason.contains("extra_query=true"), "{mode:?}: {reason}");
         assert!(on.results[0].2);
         check_g1(&off, &on);
     }
@@ -568,9 +613,15 @@ fn a_selective_match_outranks_a_higher_cosine_row_at_384_dims() {
 
 #[test]
 fn a_lifted_row_writes_no_impression() {
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        lifted_row_writes_no_impression(mode);
+    }
+}
+
+fn lifted_row_writes_no_impression(mode: SelectiveMode) {
     let (db, and_rids) = and_store(16, 1, 37);
     let q = e0(16);
-    let _m = Mode::set(SelectiveMode::Lift);
+    let _m = Mode::set(mode);
     let results = db
         .recall(
             &q,
@@ -591,7 +642,11 @@ fn a_lifted_row_writes_no_impression() {
             None,
         )
         .unwrap();
-    assert!(results.iter().any(|r| r.rid == and_rids[0]));
+    let lifted = results.iter().find(|r| r.rid == and_rids[0]).unwrap();
+    assert!(
+        lifted.why_retrieved.iter().any(|w| w == SELECTIVE_TAG),
+        "{mode:?}: the AND row carries the tag"
+    );
     let count = |rid: &str| -> i64 {
         db.conn()
             .query_row(
@@ -601,9 +656,17 @@ fn a_lifted_row_writes_no_impression() {
             )
             .unwrap()
     };
-    assert_eq!(count(&and_rids[0]), 0, "the lifted row has no impression");
+    assert_eq!(
+        count(&and_rids[0]),
+        0,
+        "{mode:?}: the lifted row has no impression"
+    );
     let other = results.iter().find(|r| r.rid != and_rids[0]).unwrap();
-    assert_eq!(count(&other.rid), 1, "untagged rows still write theirs");
+    assert_eq!(
+        count(&other.rid),
+        1,
+        "{mode:?}: untagged rows still write theirs"
+    );
 }
 
 // ── a mounted pack ───────────────────────────────────────────────────

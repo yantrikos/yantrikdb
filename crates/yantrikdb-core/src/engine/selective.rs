@@ -183,6 +183,9 @@ pub(crate) fn group_key(keyword: &str, stem: Option<String>) -> String {
 pub(crate) struct SelectiveReport {
     pub status: SelectiveStatus,
     pub and_count: Option<usize>,
+    /// The AND rows came from the extra query over the user's own groups
+    /// (DESIGN_v2 2.3).
+    pub extra_query: bool,
     /// AND rows present in the pool at the insertion point.
     pub in_pool: usize,
     /// Of those, rows that are eligible (host row, lifecycle-eligible).
@@ -211,6 +214,9 @@ impl SelectiveReport {
             self.lex_available,
             self.raised,
         );
+        if self.extra_query {
+            s.push_str(" extra_query=true");
+        }
         if let Some(r) = self.reference {
             s.push_str(&format!(" reference={r:.6}"));
         }
@@ -242,6 +248,7 @@ pub(crate) fn apply_selective_match(
     let mut report = SelectiveReport {
         status: cap.status,
         and_count: cap.and_count,
+        extra_query: cap.extra_query,
         ..Default::default()
     };
     if mode == SelectiveMode::Off || cap.status != SelectiveStatus::Triggered {
