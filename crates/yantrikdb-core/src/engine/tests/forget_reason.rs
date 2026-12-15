@@ -44,6 +44,16 @@ fn forget_with_reason_records_the_reason() {
 }
 
 #[test]
+fn forget_with_reason_stores_the_reason_trimmed() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rid = record_one(&db, "padded reason");
+    assert!(db
+        .forget_with_reason(&rid, Some("  user_request  "))
+        .unwrap());
+    assert_eq!(tombstone_reason(&db, &rid).as_deref(), Some("user_request"));
+}
+
+#[test]
 fn plain_forget_leaves_reason_null() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
     let rid = record_one(&db, "delete me silently");

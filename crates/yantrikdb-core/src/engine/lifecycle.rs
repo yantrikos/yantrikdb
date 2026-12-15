@@ -825,21 +825,21 @@ impl YantrikDB {
 
     /// Forget a memory, recording WHY on the tombstone.
     ///
-    /// Same tombstone as [`Self::forget`], but the caller-supplied
-    /// `reason` lands in `memories.tombstone_reason` via
-    /// `tombstone_inner`. The plugin's `forget(rid, reason)` path
-    /// (yantrikdb-hermes-plugin #139) needs the reason to survive the
-    /// trip: production stores showed every tombstone with a NULL
-    /// reason because no Python-reachable API could carry one.
+    /// # Contract
     ///
-    /// `reason` is an `Option` so [`Self::forget`] can delegate here
-    /// with `None` (no reason recorded; `tombstone_reason` stays NULL).
-    /// A `Some` reason must be non-empty: like `correct`, this is a
-    /// load-bearing audit field, and a blank reason is rejected rather
-    /// than silently stored as no reason at all. A second forget of an
-    /// already-tombstoned rid is a no-op and never rewrites the first
-    /// recorded reason (`tombstone_inner` only applies to rows that are
-    /// not already tombstoned).
+    /// - Returns `Ok(true)` when the memory was live and is now
+    ///   tombstoned; `Ok(false)` when the rid is missing or already
+    ///   tombstoned (a no-op, not an error).
+    /// - A `Some` reason is stored, trimmed of surrounding whitespace,
+    ///   in `memories.tombstone_reason`. The first recorded reason
+    ///   wins: a later forget of the same rid never rewrites it.
+    /// - A blank (empty or whitespace-only) reason is an error, and
+    ///   the memory is left untouched: like `correct`, this is a
+    ///   load-bearing audit field, and a blank reason is not silently
+    ///   stored as no reason at all.
+    /// - `None` records no reason (`tombstone_reason` stays NULL).
+    ///   Callers with no reason to record use [`Self::forget`], which
+    ///   is exactly this method with `None`.
     #[tracing::instrument(skip(self))]
     pub fn forget_with_reason(&self, rid: &str, reason: Option<&str>) -> Result<bool> {
         if let Some(reason) = reason {
@@ -851,6 +851,9 @@ impl YantrikDB {
                 ));
             }
         }
+        // Store the reason trimmed, as `correct` does: the stored value
+        // is matched exactly downstream, so padding must not survive.
+        let reason = reason.map(str::trim);
         self.foreign_commit_precheck()?;
         let ts_micros = (now() * 1_000_000.0) as i64;
         self.tombstone_inner(rid, None, reason, ts_micros, None)
