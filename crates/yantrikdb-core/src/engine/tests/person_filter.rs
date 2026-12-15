@@ -187,8 +187,9 @@ fn a_matched_person_entity_is_removed_only_when_on() {
         "off: the keyword list is the user's"
     );
     assert_eq!(off.keywords.after_injection, off.keywords.raw);
-    // The trigger's abstention cannot occur with the filter off.
-    assert_eq!(on.status, Some(SelectiveStatus::PersonFiltered));
+    // The person-name abstention never occurs: with the filter off the list
+    // is the user's; with it on, the rule uses the full AND (DESIGN_v2 2.3).
+    assert_ne!(on.status, Some(SelectiveStatus::PersonFiltered));
     assert_ne!(off.status, Some(SelectiveStatus::PersonFiltered));
 }
 

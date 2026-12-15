@@ -76,7 +76,10 @@ pub(crate) enum SelectiveStatus {
     /// Two or more groups, but they normalise to fewer than two distinct
     /// keys (a repeated token, or two forms of one stem).
     DuplicateTerms,
-    /// The person-name filter removed a query term.
+    /// The person-name filter removed a query term. With the rule on this is
+    /// no longer an abstention: the selective set is the AND over the user's
+    /// own groups, from one extra query (DESIGN_v2 2.3), so this status is
+    /// only reported when the rule is off.
     PersonFiltered,
     /// Group injection added a term the user did not type.
     Injected,
@@ -115,6 +118,10 @@ pub(crate) struct SelectiveCapture {
     /// (most negative) rank over every FTS phase's rows. Never a normaliser
     /// over the AND rows alone.
     pub best_rank: Option<f64>,
+    /// True when the AND rows came from the one extra query over the user's
+    /// own groups because the person filter shortened the list (DESIGN_v2
+    /// 2.3).
+    pub extra_query: bool,
 }
 
 impl SelectiveCapture {
@@ -156,6 +163,7 @@ impl SelectiveCapture {
             and_count,
             rows,
             best_rank: None,
+            extra_query: false,
         }
     }
 }

@@ -169,7 +169,12 @@ fn check_g1(off: &Run, on: &Run) {
         q1(&b.before),
         "the pool entering the rule is unchanged"
     );
-    assert_eq!(a.status, b.status);
+    // With the rule off the DESIGN_v2 2.3 extra query never runs, so a
+    // person-term query reports the filter's abstention there; on, it reports
+    // the full AND's outcome. Every other status is decided identically.
+    if a.status != SelectiveStatus::PersonFiltered {
+        assert_eq!(a.status, b.status);
+    }
     // Candidate set (and order) unchanged by the rule.
     let rids = |v: &Vec<(String, u64, bool)>| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
     assert_eq!(
@@ -306,16 +311,91 @@ fn duplicated_query_terms_abstain() {
     check_g1(&off, &on);
 }
 
+fn extra_queries() -> usize {
+    crate::engine::recall::SELECTIVE_EXTRA_QUERIES.with(std::cell::Cell::get)
+}
+
+/// Filter on (the shipped default): a person term no longer makes the rule
+/// abstain. The selective set is the AND over the user's own groups, from
+/// one extra query (DESIGN_v2 2.3). Here no record holds all three terms, so
+/// nothing triggers, and the shortened AND's row is never tagged.
 #[test]
-fn a_person_term_abstains() {
+fn a_person_term_uses_the_full_and() {
     let (db, _) = and_store(16, 1, 13);
     db.relate("Zelda", "Mike", "knows", 1.0).unwrap();
     let q = e0(16);
     let text = "zelda zephyr quokka";
     let off = run(&db, SelectiveMode::Off, &q, text, 10);
+    let before = extra_queries();
     let on = run(&db, SelectiveMode::Lift, &q, text, 10);
-    assert_eq!(on.probe.status, SelectiveStatus::PersonFiltered);
+    assert_eq!(extra_queries() - before, 1, "one extra AND query");
+    assert_eq!(on.probe.status, SelectiveStatus::NotSelective);
+    assert!(on.probe.after.iter().all(|x| !x.2), "nothing tagged");
     check_g1(&off, &on);
+}
+
+/// The full-AND record (it holds the person term too) is the only selective
+/// row; the two records matching only the shortened AND are not. The lifted
+/// row leads the final result although its cosine is the lowest of the
+/// matches. Deleting the 2.3 branch at the call site makes this fail (the
+/// rule would abstain).
+#[test]
+fn the_full_and_row_of_a_person_term_query_is_lifted() {
+    let (db, shortened) = and_store(16, 2, 19);
+    let mut rng = SmallRng::seed_from_u64(1919);
+    let full = db
+        .record_batch(&[input(
+            "zelda zephyr quokka shared note",
+            0.5,
+            unit_with_cos(&mut rng, 0.15, 16),
+        )])
+        .unwrap()
+        .remove(0);
+    db.search_state.load().vec_index.compact().unwrap();
+    db.relate("Zelda", "Mike", "knows", 1.0).unwrap();
+    let q = e0(16);
+    let text = "zelda zephyr quokka";
+    let off = run(&db, SelectiveMode::Off, &q, text, 5);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let before = extra_queries();
+        let on = run(&db, mode, &q, text, 5);
+        assert_eq!(extra_queries() - before, 1, "{mode:?}: one extra AND query");
+        assert_eq!(on.probe.status, SelectiveStatus::Triggered, "{mode:?}");
+        assert_eq!(
+            on.probe.and_rids,
+            vec![full.clone()],
+            "{mode:?}: the full AND"
+        );
+        for (rid, _, tagged) in &on.probe.after {
+            if *tagged {
+                assert_eq!(rid, &full, "{mode:?}: every tagged row is in the full AND");
+            }
+            assert!(!(shortened.contains(rid) && *tagged));
+        }
+        assert_eq!(&on.results[0].0, &full, "{mode:?}: the full-AND row leads");
+        assert!(on.results[0].2);
+        check_g1(&off, &on);
+    }
+}
+
+/// When the shortened AND is empty, the full AND is empty by containment:
+/// no extra query runs.
+#[test]
+fn no_extra_query_when_the_shortened_and_is_empty() {
+    let (db, _) = and_store(16, 1, 23);
+    db.relate("Zelda", "Mike", "knows", 1.0).unwrap();
+    let q = e0(16);
+    let text = "zelda walrus quokka";
+    let off = run(&db, SelectiveMode::Off, &q, text, 10);
+    let before = extra_queries();
+    let on = run(&db, SelectiveMode::Lift, &q, text, 10);
+    assert_eq!(extra_queries(), before, "no extra query");
+    assert_eq!(on.probe.status, SelectiveStatus::NotSelective);
+    check_g1(&off, &on);
+    // With the rule off, no extra query ever runs.
+    let before = extra_queries();
+    run(&db, SelectiveMode::Off, &q, "zelda zephyr quokka", 10);
+    assert_eq!(extra_queries(), before);
 }
 
 #[test]

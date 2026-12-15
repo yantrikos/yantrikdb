@@ -187,6 +187,37 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// One FTS keyword group and its normalised key (the selective trigger's
+/// unit): `"reading"` becomes `("reading" OR read*)` with key `read`.
+fn fts_keyword_group(kw: &str) -> (String, String) {
+    let kw_lower = kw.to_lowercase();
+    let key = crate::engine::selective::group_key(&kw_lower, simple_stem(&kw_lower));
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format!("\"{}\"", kw.replace('"', "")));
+    if let Some(stem) = simple_stem(&kw_lower) {
+        parts.push(format!("{}*", stem));
+    }
+    if let Some(alts) = irregular_verb_forms(&kw_lower) {
+        for alt in alts {
+            parts.push(format!("\"{}\"", alt));
+        }
+    }
+    let group = if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        format!("({})", parts.join(" OR "))
+    };
+    (key, group)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Extra AND queries the selective rule ran on this thread (DESIGN_v2
+    /// 2.3: at most one per recall).
+    pub(crate) static SELECTIVE_EXTRA_QUERIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Whether the person-name keyword filter runs (`YANTRIKDB_PERSON_FILTER`).
 fn person_filter_enabled() -> bool {
     #[cfg(test)]
@@ -2103,8 +2134,7 @@ impl YantrikDB {
                     let mut person_filtered = false;
                     let mut injected_terms = false;
                     let raw_keyword_count = raw_keywords.len();
-                    #[cfg(test)]
-                    let probe_raw = raw_keywords.clone();
+                    let raw_keyword_list = raw_keywords.clone();
                     let mut keywords: Vec<String> = if !person_filter_enabled() {
                         raw_keywords
                     } else {
@@ -2146,6 +2176,11 @@ impl YantrikDB {
                     let kept_keyword_count = keywords.len();
                     #[cfg(test)]
                     let probe_after_filter = keywords.clone();
+                    // The user's own list, kept only when the filter shortened
+                    // it: the selective rule's AND must be over every group the
+                    // user typed (DESIGN_v2 2.3).
+                    let raw_for_selective: Option<Vec<String>> =
+                        person_filtered.then(|| raw_keyword_list.clone());
 
                     // Entity-seeded FTS for group/aggregation queries.
                     //
@@ -2201,7 +2236,7 @@ impl YantrikDB {
                     #[cfg(test)]
                     KEYWORD_PROBE.with(|p| {
                         p.borrow_mut().push(KeywordProbe {
-                            raw: probe_raw,
+                            raw: raw_keyword_list.clone(),
                             after_filter: probe_after_filter,
                             after_injection: keywords.clone(),
                         })
@@ -2223,26 +2258,9 @@ impl YantrikDB {
                         let mut keyword_groups: Vec<String> = Vec::new();
                         let mut group_keys: std::collections::HashSet<String> = Default::default();
                         for kw in &keywords {
-                            let kw_lower = kw.to_lowercase();
-                            group_keys.insert(crate::engine::selective::group_key(
-                                &kw_lower,
-                                simple_stem(&kw_lower),
-                            ));
-                            let mut parts: Vec<String> = Vec::new();
-                            parts.push(format!("\"{}\"", kw.replace('"', "")));
-                            if let Some(stem) = simple_stem(&kw_lower) {
-                                parts.push(format!("{}*", stem));
-                            }
-                            if let Some(alts) = irregular_verb_forms(&kw_lower) {
-                                for alt in alts {
-                                    parts.push(format!("\"{}\"", alt));
-                                }
-                            }
-                            keyword_groups.push(if parts.len() == 1 {
-                                parts[0].clone()
-                            } else {
-                                format!("({})", parts.join(" OR "))
-                            });
+                            let (key, group) = fts_keyword_group(kw);
+                            group_keys.insert(key);
+                            keyword_groups.push(group);
                         }
 
                         // Use AND for selectivity when 2+ keyword groups,
@@ -2351,15 +2369,60 @@ impl YantrikDB {
                         // Selective-match capture, immediately before the OR
                         // replacement: the AND rows the engine is about to drop
                         // are the rule's input. Nothing else in this step changes.
-                        selective_cap = crate::engine::selective::SelectiveCapture::decide(
-                            group_keys.len(),
-                            keyword_groups.len(),
-                            person_filtered,
-                            injected_terms,
-                            fts_query_and
-                                .is_some()
-                                .then_some((fts_hits.as_slice(), primary_complete)),
-                        );
+                        // When the person filter shortened the list (and the rule is
+                        // on), the selective set is the AND over the user's own
+                        // groups (DESIGN_v2 2.3): one extra AND query, same group
+                        // construction, SQL and completeness flag; skipped when the
+                        // shortened AND is already empty (the full AND is a subset).
+                        let selective_on = crate::engine::selective::config().0
+                            != crate::base::tuning::SelectiveMode::Off;
+                        selective_cap = match raw_for_selective.as_ref().filter(|_| selective_on) {
+                            None => crate::engine::selective::SelectiveCapture::decide(
+                                group_keys.len(),
+                                keyword_groups.len(),
+                                person_filtered,
+                                injected_terms,
+                                fts_query_and
+                                    .is_some()
+                                    .then_some((fts_hits.as_slice(), primary_complete)),
+                            ),
+                            Some(raw) => {
+                                let mut raw_keys: std::collections::HashSet<String> =
+                                    Default::default();
+                                let mut raw_groups: Vec<String> = Vec::new();
+                                for kw in raw {
+                                    let (key, group) = fts_keyword_group(kw);
+                                    raw_keys.insert(key);
+                                    raw_groups.push(group);
+                                }
+                                let decide = |a: Option<(&[(String, f64)], bool)>| {
+                                    crate::engine::selective::SelectiveCapture::decide(
+                                        raw_keys.len(),
+                                        raw_groups.len(),
+                                        false,
+                                        injected_terms,
+                                        a,
+                                    )
+                                };
+                                let pre = decide(None);
+                                let can_trigger = raw_keys.len() >= 2 && !injected_terms;
+                                if !can_trigger {
+                                    pre
+                                } else if fts_query_and.is_some() && fts_hits.is_empty() {
+                                    // Empty by containment, or the shortened AND
+                                    // failed: no extra query either way.
+                                    decide(Some((&[], primary_complete)))
+                                } else {
+                                    #[cfg(test)]
+                                    SELECTIVE_EXTRA_QUERIES.with(|c| c.set(c.get() + 1));
+                                    let (rows, complete) =
+                                        run_fts_phase1(&raw_groups.join(" AND "));
+                                    let mut cap = decide(Some((rows.as_slice(), complete)));
+                                    cap.extra_query = true;
+                                    cap
+                                }
+                            }
+                        };
                         let or_fallback = fts_hits.len() < 5 && fts_query_and.is_some();
                         if crate::engine::capture::enabled() {
                             // Keyword-list counts only (no text): what the
@@ -3712,6 +3775,7 @@ impl YantrikDB {
                     "mode": selective_mode.as_str(),
                     "status": selective_report.status.as_str(),
                     "and_count": selective_report.and_count,
+                    "extra_query": selective_cap.extra_query,
                     "and_rids": selective_cap.rows.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
                     "in_pool": selective_report.in_pool,
                     "eligible": selective_report.eligible,
