@@ -997,7 +997,7 @@ impl PyYantrikDB {
     /// (yantrikdb-hermes-plugin #139): a binding that only exposes
     /// `forget(rid)` leaves `memories.tombstone_reason` permanently NULL.
     fn forget_with_reason(slf: &Bound<'_, Self>, rid: &str, reason: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.forget_with_reason(rid, reason))
+        Self::detached(slf, |db| db.forget_with_reason(rid, Some(reason)))
     }
 
     /// Fetch one memory by rid, or None.

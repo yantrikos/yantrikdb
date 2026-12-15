@@ -37,11 +37,8 @@ fn tombstone_reason(db: &YantrikDB, rid: &str) -> Option<String> {
 fn forget_with_reason_records_the_reason() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
     let rid = record_one(&db, "delete me for a reason");
-    assert!(db.forget_with_reason(&rid, "user_request").unwrap());
-    assert_eq!(
-        tombstone_reason(&db, &rid).as_deref(),
-        Some("user_request")
-    );
+    assert!(db.forget_with_reason(&rid, Some("user_request")).unwrap());
+    assert_eq!(tombstone_reason(&db, &rid).as_deref(), Some("user_request"));
     let mem = db.get(&rid).unwrap().unwrap();
     assert_eq!(mem.consolidation_status, "tombstoned");
 }
@@ -57,14 +54,16 @@ fn plain_forget_leaves_reason_null() {
 #[test]
 fn forget_with_reason_missing_rid_is_false_not_error() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
-    assert!(!db.forget_with_reason("nonexistent", "user_request").unwrap());
+    assert!(!db
+        .forget_with_reason("nonexistent", Some("user_request"))
+        .unwrap());
 }
 
 #[test]
 fn forget_with_reason_rejects_blank_reason() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
     let rid = record_one(&db, "keep my audit trail honest");
-    let err = db.forget_with_reason(&rid, "   ").unwrap_err();
+    let err = db.forget_with_reason(&rid, Some("   ")).unwrap_err();
     assert!(matches!(err, YantrikDbError::InvalidInput(_)));
     // The rejected call must not have tombstoned the memory.
     let mem = db.get(&rid).unwrap().unwrap();
@@ -75,8 +74,8 @@ fn forget_with_reason_rejects_blank_reason() {
 fn second_forget_does_not_rewrite_the_first_reason() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
     let rid = record_one(&db, "first reason wins");
-    assert!(db.forget_with_reason(&rid, "consolidation").unwrap());
-    assert!(!db.forget_with_reason(&rid, "user_request").unwrap());
+    assert!(db.forget_with_reason(&rid, Some("consolidation")).unwrap());
+    assert!(!db.forget_with_reason(&rid, Some("user_request")).unwrap());
     assert_eq!(
         tombstone_reason(&db, &rid).as_deref(),
         Some("consolidation")

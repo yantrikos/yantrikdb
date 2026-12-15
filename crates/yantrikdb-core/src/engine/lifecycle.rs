@@ -816,14 +816,11 @@ impl YantrikDB {
     ///
     /// Stamped with engine-supplied `now()` — for byte-deterministic
     /// cluster-replicated tombstones use [`tombstone_with_rid`] instead.
-    /// `forget()` delegates to `tombstone_inner` with namespace lookup
-    /// (the namespace is read from the row); the bool return is the only
-    /// behavioral difference vs the cluster primitive.
+    /// `forget()` is [`Self::forget_with_reason`] with no reason: one
+    /// implementation, so the two entry points cannot drift apart.
     #[tracing::instrument(skip(self))]
     pub fn forget(&self, rid: &str) -> Result<bool> {
-        self.foreign_commit_precheck()?;
-        let ts_micros = (now() * 1_000_000.0) as i64;
-        self.tombstone_inner(rid, None, None, ts_micros, None)
+        self.forget_with_reason(rid, None)
     }
 
     /// Forget a memory, recording WHY on the tombstone.
@@ -835,24 +832,28 @@ impl YantrikDB {
     /// trip: production stores showed every tombstone with a NULL
     /// reason because no Python-reachable API could carry one.
     ///
-    /// `reason` must be non-empty: like `correct`, this is a
+    /// `reason` is an `Option` so [`Self::forget`] can delegate here
+    /// with `None` (no reason recorded; `tombstone_reason` stays NULL).
+    /// A `Some` reason must be non-empty: like `correct`, this is a
     /// load-bearing audit field, and a blank reason is rejected rather
     /// than silently stored as no reason at all. A second forget of an
     /// already-tombstoned rid is a no-op and never rewrites the first
     /// recorded reason (`tombstone_inner` only applies to rows that are
     /// not already tombstoned).
     #[tracing::instrument(skip(self))]
-    pub fn forget_with_reason(&self, rid: &str, reason: &str) -> Result<bool> {
-        if reason.trim().is_empty() {
-            return Err(YantrikDbError::InvalidInput(
-                "forget_with_reason: `reason` must be non-empty; \
-                 the audit trail is load-bearing"
-                    .to_string(),
-            ));
+    pub fn forget_with_reason(&self, rid: &str, reason: Option<&str>) -> Result<bool> {
+        if let Some(reason) = reason {
+            if reason.trim().is_empty() {
+                return Err(YantrikDbError::InvalidInput(
+                    "forget_with_reason: `reason` must be non-empty; \
+                     the audit trail is load-bearing"
+                        .to_string(),
+                ));
+            }
         }
         self.foreign_commit_precheck()?;
         let ts_micros = (now() * 1_000_000.0) as i64;
-        self.tombstone_inner(rid, None, Some(reason), ts_micros, None)
+        self.tombstone_inner(rid, None, reason, ts_micros, None)
     }
 
     /// Current search-state generation. The generation bumps monotonically on
