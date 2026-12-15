@@ -638,6 +638,10 @@ impl PyYantrikDB {
     /// enabled hygiene passes once and returns a JSON summary string. The
     /// heavier corpus-rewriting passes (split, repair) are opt-in. A host
     /// schedules this on a timer; the engine does not own one.
+    ///
+    /// `run_personality` is keyword-only in practice and placed last so
+    /// existing positional callers keep their argument positions; it defaults
+    /// to false (#358).
     #[pyo3(signature = (
         run_think = true,
         burn_down_conflicts = true,
@@ -650,7 +654,8 @@ impl PyYantrikDB {
         split_oversized = false,
         split_min_chars = 1500,
         repair_artifacts = false,
-        dry_run = false
+        dry_run = false,
+        run_personality = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_maintenance_cycle(
@@ -667,9 +672,11 @@ impl PyYantrikDB {
         split_min_chars: usize,
         repair_artifacts: bool,
         dry_run: bool,
+        run_personality: bool,
     ) -> PyResult<String> {
         let cfg = yantrikdb_core::MaintenanceCycleConfig {
             run_think,
+            run_personality,
             burn_down_conflicts,
             prune_triggers,
             max_pending_triggers,

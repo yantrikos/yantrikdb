@@ -1829,9 +1829,22 @@ impl LearnedWeights {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalityTrait {
     pub trait_name: String,
+    /// Stored EMA score (0.5 default before the first derivation).
     pub score: f64,
+    /// Live confidence from the trait's evidence: min(evidence_count/20, 1),
+    /// or 0.0 when `saturated` is true. Computed on read, not stored.
     pub confidence: f64,
+    /// Number of derivation RUNS (unchanged meaning; decision #358 a).
     pub sample_count: i64,
+    /// Number of evidence observations the trait's own aggregate read
+    /// (per trait; additive beside sample_count, no stored migration).
+    #[serde(default)]
+    pub evidence_count: i64,
+    /// True only for a derived score (sample_count > 0) whose raw trait value
+    /// is pinned at its formula ceiling (depth 1.0, energy 0.9, ...) rather
+    /// than carrying information. A never-derived default is not saturated.
+    #[serde(default)]
+    pub saturated: bool,
     pub updated_at: f64,
 }
 

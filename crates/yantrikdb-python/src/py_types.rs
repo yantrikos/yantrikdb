@@ -556,6 +556,8 @@ pub fn personality_trait_to_dict(
     dict.set_item("score", t.score)?;
     dict.set_item("confidence", t.confidence)?;
     dict.set_item("sample_count", t.sample_count)?;
+    dict.set_item("evidence_count", t.evidence_count)?;
+    dict.set_item("saturated", t.saturated)?;
     dict.set_item("updated_at", t.updated_at)?;
     Ok(dict.into())
 }
