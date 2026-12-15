@@ -680,6 +680,7 @@ RELEASES = {
     "maintain_source_turn_backfill": lambda db, c: db.maintain_source_turn_backfill(),
     "maintain_confidence_basis_backfill": lambda db, c: db.maintain_confidence_basis_backfill(),
     "integrity_check": lambda db, c: db.integrity_check(),
+    "backup": lambda db, c: db.backup(_fresh_pack_path(c)),
     "oplog_plaintext_rows": lambda db, c: db.oplog_plaintext_rows(),
     # witnessed by its own test below, on an encrypted store: on the
     # plaintext store every other witness uses it returns 0 without

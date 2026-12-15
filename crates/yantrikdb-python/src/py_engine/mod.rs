@@ -1317,6 +1317,29 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.integrity_check())
     }
 
+    /// Take an online, WAL-safe single-file backup at a destination that
+    /// must not exist (#439). Returns a dict with path/bytes/sqlite_version/
+    /// schema_version/embedder_dim/embedder_name/embedder_digest/integrity.
+    /// Holds the engine writer lock for the whole VACUUM INTO (writes block
+    /// for a duration proportional to store size); needs ~2x free space on
+    /// the destination filesystem; installed by atomic no-overwrite hard link
+    /// with 0600 permissions on Unix; no rename fallback; restore is a
+    /// separate offline API and is not part of this call.
+    fn backup(slf: &Bound<'_, Self>, dest_path: &str) -> PyResult<PyObject> {
+        let r = Self::detached(slf, |db| db.backup(dest_path))?;
+        let py = slf.py();
+        let d = PyDict::new(py);
+        d.set_item("path", r.path)?;
+        d.set_item("bytes", r.bytes)?;
+        d.set_item("sqlite_version", r.sqlite_version)?;
+        d.set_item("schema_version", r.schema_version)?;
+        d.set_item("embedder_dim", r.embedder_dim)?;
+        d.set_item("embedder_name", r.embedder_name)?;
+        d.set_item("embedder_digest", r.embedder_digest)?;
+        d.set_item("integrity", r.integrity)?;
+        Ok(d.into())
+    }
+
     /// Exposed for Python consolidate.py compatibility.
     #[pyo3(signature = (op_type, target_rid, payload))]
     fn _log_op(

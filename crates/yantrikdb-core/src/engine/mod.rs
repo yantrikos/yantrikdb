@@ -2,6 +2,7 @@ mod action;
 mod agenda;
 mod analogy_engine;
 mod audit;
+pub mod backup;
 mod belief;
 mod belief_network_engine;
 mod bitemporal;

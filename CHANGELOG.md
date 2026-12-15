@@ -8,6 +8,23 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **Native online backup (#439): `db.backup(dest)`.** Takes a WAL-safe
+  `VACUUM INTO` snapshot while the engine is open, validates it
+  (`quick_check`, required meta), switches it to single-file rollback journal
+  mode (no `-wal`/`-shm` sidecars), and installs it atomically at a destination
+  that must not already exist. Returns a report (path, bytes,
+  sqlite_version, schema_version, embedder_dim, embedder_name,
+  embedder_digest, integrity). Installs via atomic no-overwrite hard link
+  from a private 0700 temp directory; file mode is 0600 on Unix; the snapshot
+  is flushed with `sync_all` and the destination directory is fsynced on
+  Unix. Operational bounds: the engine writer mutex is held for the whole
+  `VACUUM INTO` (writes block proportionally to store size; no timeout /
+  cancellation), ~2x free space is required on the destination filesystem,
+  hard links are required, and Windows has no dir-fsync guarantee. Restore
+  remains a separate offline API and is not part of this call.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
