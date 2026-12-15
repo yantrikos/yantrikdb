@@ -333,9 +333,9 @@ pub struct Tuning {
     /// keeps the user's keyword list as typed. On the production store the
     /// `person` type is wrong about 96% of the time (product and project
     /// names typed by the two-word Title-Case rule and by heuristic relation
-    /// claims), so the filter mostly removes content words. Turning
-    /// it off cost literal lookups on bundled-64 stores, so it stays on. Group injection and
-    /// the `has_person` graph factor are not affected.
+    /// claims), so the filter mostly removes content words. Turning it off
+    /// cost literal lookups on bundled-64 stores, so it stays on. Group
+    /// injection and the `has_person` graph factor are not affected.
     pub person_filter: bool,
 }
 

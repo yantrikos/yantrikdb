@@ -13,8 +13,14 @@ this file up to date; contributors are welcome to add an entry under
 - Recall scores and order change only on queries where the selective-match
   rule fires (see Changed); on every other query the rule changes nothing.
   `YANTRIKDB_SELECTIVE_MATCH=off` restores 0.30.0 scoring at the next
-  process start. No schema change, no stored state, no new API parameter,
-  no change to `RecallResult`.
+  process start. No schema change, no new API parameter, no change to
+  `RecallResult`.
+- New stored state: when the rule raises a row, that row's impression is
+  written with `weight_generation = -1`, a marker the ranking learner skips.
+  0.30.0's learner does not know the marker, so before downgrading to
+  0.30.0 or earlier, delete those rows:
+  `DELETE FROM recall_impressions WHERE weight_generation = -1;`
+  (run it with no engine open on the store).
 - On queries where the rule fires, also:
   - rows whose score the rule raised carry the `why_retrieved` tag
     `selective_and_match`. An AND row it left unchanged is not tagged and

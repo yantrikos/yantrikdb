@@ -1215,7 +1215,7 @@ mod tests {
         for (ep, rid) in [("pair-0001", "rid-a"), ("pair-0002", "rid-b")] {
             db.conn()
                 .execute(
-                    "UPDATE recall_impressions SET weight_generation = ?1                      WHERE episode_id = ?2 AND rid = ?3",
+                    "UPDATE recall_impressions SET weight_generation = ?1 WHERE episode_id = ?2 AND rid = ?3",
                     params![marker, ep, rid],
                 )
                 .unwrap();
