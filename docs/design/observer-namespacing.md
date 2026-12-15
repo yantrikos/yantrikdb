@@ -156,9 +156,13 @@ The rule for the scoped version:
 3. **No last-writer-wins across scopes.** Because the keys are per scope, a
    concurrent write in `alpha` cannot overwrite `beta`'s state at all; within
    one scope the transaction is the serialisation point.
-4. **Idempotence is not assumed.** Re-sending the same batch double-counts;
-   the reader documents that, and deduplication — if wanted — is a separate,
-   explicit input field, not a side effect.
+4. **Idempotence is caller-supplied via `event_id`.** Each event carries a
+   caller-supplied opaque `event_id`; the claim is scoped by
+   `(origin_actor, namespace)` and written in the same savepoint as the
+   buffer/state update. Replaying the same id with the same payload is
+   accepted once (accepted=0); the same id with a changed payload raises
+   `IdempotencyConflict`; filtered/rate-limited events are not claimed, so a
+   retry can succeed. A late outcome is a new observation with its own id.
 
 ## 5. Python surface (frozen names and shapes for slice 1)
 
@@ -168,12 +172,18 @@ observer_summary(namespace: str = "default") -> dict
 autonomous_beliefs(namespace: str = "default") -> list[dict]   # experimental
 ```
 
-- `events` is a list of **plain dicts**: `{"kind": "app_opened", "timestamp": 1.7e9, ...fields}`.
+- `events` is a list of **plain dicts**:
+  `{"event_id": "evt-1", "kind": "app_opened", "timestamp": 1.7e9, ...fields}`.
   Kind and field names use the `as_str` wire names, never the serde variant
-  names (`AppOpened`, `Established`).
+  names (`AppOpened`, `Established`). `event_id` is a required non-empty
+  caller-supplied string of at most 512 bytes; it is opaque and scoped by
+  `(origin_actor, namespace)`.
 - Validation, all-or-nothing: unknown `kind`, unknown key, missing `data`
-  payload, non-finite timestamp, or a bad element mid-list raises `ValueError`
-  naming the **index**. Blank `namespace` means `default`.
+  payload, non-finite timestamp, missing/blank/oversized `event_id`, or a bad
+  element mid-list raises `ValueError` naming the **index**. A replayed id
+  with the same payload contributes 0; the same id with a changed payload
+  raises `IdempotencyConflict` and rejects the whole batch. Blank `namespace`
+  means `default`.
 - `observer_summary` returns a fixed key set: `namespace`, `total_events`,
   `buffer_size`, `total_dropped`, `current_rate`, `most_active_kind` (`as_str`
   or `None`), `session_duration_secs`, `pending_batch_count`, `kind_totals`

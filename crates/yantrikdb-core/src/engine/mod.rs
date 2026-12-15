@@ -3477,6 +3477,12 @@ impl YantrikDB {
         let idem: Option<(&str, [u8; 32])> = match idempotency_key {
             None => None,
             Some(key) => {
+                if key.starts_with("observer:") {
+                    return Err(YantrikDbError::InvalidIdempotencyKey {
+                        reason: "the 'observer:' prefix is reserved for observer event claims"
+                            .to_string(),
+                    });
+                }
                 if key.trim().is_empty() || key.len() > 512 {
                     return Err(YantrikDbError::InvalidIdempotencyKey {
                         reason: if key.len() > 512 {

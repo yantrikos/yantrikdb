@@ -448,10 +448,12 @@ mod tests {
         for i in 0..10 {
             let base = 1000.0 + i as f64 * 30.0;
             buffer.push(SystemEvent {
+                event_id: None,
                 timestamp: base,
                 data: SystemEventData::AppOpened { app_id: 1 },
             });
             buffer.push(SystemEvent {
+                event_id: None,
                 timestamp: base + 3.0,
                 data: SystemEventData::UserTyping {
                     app_id: 1,

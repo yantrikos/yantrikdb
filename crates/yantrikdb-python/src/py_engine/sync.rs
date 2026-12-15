@@ -183,7 +183,7 @@ fn events_from_py(events: &Bound<'_, PyAny>) -> PyResult<Vec<yantrikdb_core::Sys
             let key: String = key
                 .extract()
                 .map_err(|_| PyValueError::new_err(format!("events[{i}]: key must be a string")))?;
-            if key == "kind" || key == "timestamp" {
+            if key == "kind" || key == "timestamp" || key == "event_id" {
                 continue;
             }
             if !allowed.contains(&key.as_str()) {
@@ -199,7 +199,20 @@ fn events_from_py(events: &Bound<'_, PyAny>) -> PyResult<Vec<yantrikdb_core::Sys
             );
         }
 
+        let id_obj = dict
+            .get_item("event_id")?
+            .ok_or_else(|| PyValueError::new_err(format!("events[{i}]: missing 'event_id'")))?;
+        let event_id: String = id_obj.extract().map_err(|_| {
+            PyValueError::new_err(format!("events[{i}]: 'event_id' must be a string"))
+        })?;
+        if event_id.trim().is_empty() || event_id.len() > 512 {
+            return Err(PyValueError::new_err(format!(
+                "events[{i}]: 'event_id' must be non-empty and at most 512 bytes"
+            )));
+        }
+
         let doc = serde_json::json!({
+            "event_id": event_id,
             "timestamp": timestamp,
             "data": { variant: serde_json::Value::Object(payload) },
         });
@@ -718,13 +731,23 @@ impl PyYantrikDB {
     /// Feed observed system events into the passive observer of one namespace.
     ///
     /// `events` is a list of plain dicts:
-    /// `{"kind": "app_opened", "timestamp": 1.7e9, "app_id": 7}`. The kind and
-    /// field names are the `as_str` wire names, never the serde variant names,
-    /// so a Rust rename cannot silently break a host.
+    /// `{"event_id": "evt-1", "kind": "app_opened", "timestamp": 1.7e9, "app_id": 7}`.
+    /// The kind and field names are the `as_str` wire names, never the serde
+    /// variant names, so a Rust rename cannot silently break a host.
+    ///
+    /// `event_id` is a caller-supplied opaque identity (1..512 bytes), scoped by
+    /// `(origin_actor, namespace)`, and is required: replaying the same id with
+    /// the same payload is accepted once and contributes 0; the same id with a
+    /// different payload raises `IdempotencyConflict` and rejects the whole
+    /// batch (all-or-nothing), with every prior write in the transaction rolled
+    /// back. Rate-limited or disabled events are not claimed, so a later retry
+    /// can be accepted. A late outcome is a new observation with its own
+    /// `event_id`; there is no in-place update.
     ///
     /// Validation is all-or-nothing: an unknown kind, an unknown field, a
-    /// missing or non-finite timestamp, or a non-dict element raises
-    /// `ValueError` naming the index, and nothing is written.
+    /// missing or non-finite timestamp, a missing/blank `event_id`, or a
+    /// non-dict element raises `ValueError` naming the index, and nothing is
+    /// written.
     ///
     /// A namespace this call would have to *create* beyond the store's
     /// `max_namespaces` raises `ObserverNamespaceLimit` and writes nothing —

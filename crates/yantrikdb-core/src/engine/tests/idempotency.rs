@@ -279,7 +279,7 @@ fn idempotency_digest_uses_raw_importance_not_calibrated() {
 #[test]
 fn invalid_idempotency_keys_are_rejected() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
-    for bad in ["", "   ", &"k".repeat(513)] {
+    for bad in ["", "   ", &"k".repeat(513), "observer:event:x"] {
         let err = db
             .record_with_idempotency(
                 "probe",
@@ -1619,5 +1619,53 @@ fn record_with_rid_enqueue_counts_exactly_one_pending_op() {
         db.pending_op_count.load(Ordering::SeqCst),
         before + 1,
         "a replay enqueues nothing and must not count"
+    );
+}
+
+#[test]
+fn observer_prefix_is_reserved_in_text_and_batch_validators_too() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let err = db
+        .record_text_with_idempotency(
+            "probe text",
+            "semantic",
+            0.7,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            "default",
+            0.8,
+            "work",
+            "user",
+            None,
+            Some("observer:event:y"),
+            None,
+        )
+        .expect_err("record_text must refuse the reserved prefix");
+    assert!(matches!(
+        err,
+        crate::error::YantrikDbError::InvalidIdempotencyKey { .. }
+    ));
+    let batch_err = db
+        .record_batch(&[keyed_input(
+            "batch text",
+            "default",
+            1.0,
+            Some("observer:event:z"),
+        )])
+        .expect_err("record_batch must refuse the reserved prefix");
+    assert!(matches!(
+        batch_err,
+        crate::error::YantrikDbError::InvalidIdempotencyKey { .. }
+    ));
+    let ev = crate::observer::SystemEvent::new(
+        1_700_000_000.0,
+        crate::observer::SystemEventData::AppOpened { app_id: 1 },
+    )
+    .with_event_id("y");
+    assert_eq!(
+        db.observe_batch(vec![ev]).unwrap(),
+        1,
+        "observer id y is accepted"
     );
 }

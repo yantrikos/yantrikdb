@@ -135,6 +135,12 @@ pub struct SystemEvent {
     pub timestamp: f64,
     /// The event payload.
     pub data: SystemEventData,
+    /// Caller-supplied opaque identity for at-most-once observation intake.
+    /// Scoped by `(origin_actor, namespace)` in the engine's idempotency claim.
+    /// Omitted by old persisted buffers / legacy Rust callers (serde default
+    /// `None`); such events are accepted without a claim (not deduplicated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
 }
 
 /// Event payload — typed variants for each observable event.
@@ -227,7 +233,17 @@ impl SystemEvent {
     /// Create a new event with the current timestamp placeholder.
     /// Callers should set `timestamp` to `now()` from the engine layer.
     pub fn new(timestamp: f64, data: SystemEventData) -> Self {
-        Self { timestamp, data }
+        Self {
+            timestamp,
+            data,
+            event_id: None,
+        }
+    }
+
+    /// Attach a caller-supplied opaque event identity (idempotent intake).
+    pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.event_id = Some(event_id.into());
+        self
     }
 
     /// Get the event kind discriminator.

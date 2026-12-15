@@ -518,10 +518,12 @@ mod namespace_reader_tests {
         let db = YantrikDB::new(":memory:", 8).unwrap();
         let events = vec![
             SystemEvent {
+                event_id: None,
                 timestamp: 10.0,
                 data: SystemEventData::AppOpened { app_id: 1 },
             },
             SystemEvent {
+                event_id: None,
                 timestamp: 11.0,
                 data: SystemEventData::AppClosed {
                     app_id: 1,

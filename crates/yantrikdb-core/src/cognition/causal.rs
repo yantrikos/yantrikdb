@@ -1507,7 +1507,11 @@ mod tests {
     use crate::observer::{EventBuffer, EventKind, SystemEvent, SystemEventData};
 
     fn make_event(timestamp: f64, data: SystemEventData) -> SystemEvent {
-        SystemEvent { timestamp, data }
+        SystemEvent {
+            timestamp,
+            data,
+            event_id: None,
+        }
     }
 
     fn app_opened(ts: f64, app_id: u16) -> SystemEvent {
