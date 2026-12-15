@@ -8,6 +8,29 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Maintenance cycle: `run_personality` now defaults to `false` (#358).**
+  Callers that relied on `run_maintenance_cycle` deriving personality traits
+  implicitly must opt in with `run_personality = true` (Rust and the Python
+  keyword of the same name). The Python parameter was appended last so
+  existing positional arguments keep their positions. The `think()` loop's
+  own `ThinkConfig` default is unchanged; direct callers can still set
+  `run_personality` explicitly. The server/MCP cycles keep the default off.
+- **Rust API (struct literals):**
+  - `MaintenanceCycleConfig.run_personality: bool` (new field);
+  - `MaintenanceCycleReport.personality_updated: Option<bool>` (new field);
+  - `PersonalityTrait.evidence_count: i64` and `saturated: bool` (new
+    fields).
+- **Personality semantics:** `confidence` now means
+  `min(evidence_count / 20, 1)` (or 0.0 when `saturated`) rather than
+  `min(runs / 20, 1)`; `sample_count` remains the derivation-run counter.
+  `get_personality()` computes `confidence`, `evidence_count` and `saturated`
+  live from one reading; `saturated` is only reported for a derived score
+  (`sample_count > 0`), never for the 0.5 default. Stored confidence/score
+  values change on the next derivation; existing rows keep their stored
+  `score` and `sample_count` until then.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
