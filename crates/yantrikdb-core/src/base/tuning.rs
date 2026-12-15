@@ -403,7 +403,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={}",
             self.policy_budget,
             f,
             i,
@@ -424,6 +424,20 @@ impl Tuning {
             self.fallback_cap,
             if self.fallback_strict { "on" } else { "off" },
             self.namespace_lane_max,
+            // The keyword override, the lane quotas and the phase 2.5 dedup
+            // all change results, and none was stamped before: a sweep of
+            // any of them produced runs whose fingerprints were identical.
+            if self.keyword_boost_override >= 0.0 {
+                format!("{:.3}", self.keyword_boost_override)
+            } else {
+                "learned".to_string()
+            },
+            self.quota_vector,
+            self.quota_lexical,
+            self.quota_claims,
+            self.quota_graph,
+            self.quota_exploration,
+            if self.phase25_dedup { "on" } else { "off" },
         )
     }
 }
@@ -580,6 +594,35 @@ mod tests {
         assert!(s.contains("gate=(0.250,12.0)"));
         assert!(s.contains("rerank=(pool50,chars2000,timelineon)"));
         assert!(s.contains("fallback=(cap256,stricton) nslane=100000"));
+        assert!(s.contains("kb=learned"));
+        assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
+        assert!(s.contains("p25dedup=off"));
+    }
+
+    #[test]
+    fn every_result_changing_knob_moves_the_fingerprint() {
+        let base = Tuning::default().fingerprint();
+        let variants = [
+            Tuning {
+                keyword_boost_override: 0.6,
+                ..Tuning::default()
+            },
+            Tuning {
+                quota_lexical: 0.5,
+                ..Tuning::default()
+            },
+            Tuning {
+                phase25_dedup: true,
+                ..Tuning::default()
+            },
+        ];
+        for v in variants {
+            assert_ne!(
+                v.fingerprint(),
+                base,
+                "{v:?} left the fingerprint unchanged"
+            );
+        }
     }
 
     #[test]
