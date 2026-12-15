@@ -16,14 +16,21 @@ this file up to date; contributors are welcome to add an entry under
   process start. No schema change, no stored state, no new API parameter,
   no change to `RecallResult`.
 - On queries where the rule fires, also:
-  - the touched rows carry the `why_retrieved` tag `selective_and_match`
-    and write no recall impression;
+  - rows whose score the rule raised carry the `why_retrieved` tag
+    `selective_and_match`. An AND row it left unchanged is not tagged and
+    behaves like any other row;
+  - a raised row's recall impression is written with `weight_generation`
+    -1. Feedback and caller-used labels on that row bind to the recall that
+    served it, and the ranking learner never trains or validates on it
+    (its score is not a function of the stored features). Real generations
+    start at 0;
   - the confidence in `recall_with_response` and the demand ledger read
     differently: confidence uses the first row's similarity, which is lower
     when a low-cosine exact match leads, and demand records the best score,
     which can be higher;
-  - the Python binding's `min_score_ratio` sets its cut from untagged rows
-    only, and does not trim a result made only of tagged rows.
+  - the Python binding's `min_score_ratio` sets its cut from untagged
+    (not raised) rows only, and does not trim a result made only of tagged
+    rows.
 - `recall_explained` reports a `selective_match` lane on every call while
   the rule is on, and the tuning fingerprint gains `selective=(...)` and
   `pfilter=...`.
@@ -36,11 +43,13 @@ this file up to date; contributors are welcome to add an entry under
   on bundled-64 stores.
 - `YANTRIKDB_SELECTIVE_MATCH` (`floor` | `off` | `lift`) and
   `YANTRIKDB_SELECTIVE_MATCH_RHO` (defaults 1.30 for `floor`, 1.05 for
-  `lift`), both in the tuning fingerprint.
-- The `why_retrieved` tag `selective_and_match` on every row the rule
-  touched, and a `selective_match` lane in `recall_explained`: mode, AND
-  count, trigger or abstention reason, rows matched, the reference score
-  and each tagged row's score delta.
+  `lift`; values above 3.0 are clamped to 3.0), both in the tuning
+  fingerprint.
+- The `why_retrieved` tag `selective_and_match` on every row whose score
+  the rule raised, and a `selective_match` lane in `recall_explained`:
+  mode, AND count, trigger or abstention reason, rows matched, the
+  reference score, each raised row's score delta, and AND rows it left
+  unchanged (listed as `unchanged`).
 
 ### Changed
 
@@ -65,6 +74,14 @@ this file up to date; contributors are welcome to add an entry under
   neutral within their gates (the largest change was labelled MRR@10
   -0.0010 on bundled-64). Recall latency stayed within 1% (p50 +0.89%,
   p95 +0.12%).
+
+  A local-model judge read the rows the floor promoted into the top 10 of
+  triggered labelled and paraphrase questions, and the rows they displaced.
+  Share judged to answer the question, promoted vs displaced: 0.42 vs 0.60
+  (MiniLM-384), 0.43 vs 0.60 (potion-8M-256), 0.36 vs 0.21 (bundled-64),
+  with 5, 5 and 14 displaced rows. So on natural questions at 384 and 256
+  the floor displaced answering rows more often than it promoted them; the
+  samples are small. The gain is on literal and identifier lookups.
 
 - `tuning_fingerprint()` now also records the keyword-boost override, the
   lane quotas and the phase 2.5 switch, so runs with different settings no
