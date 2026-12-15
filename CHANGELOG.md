@@ -8,6 +8,21 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- **`derived_support(rid)` read-only traversal (#88).** Returns typed rows of
+  `(class, derived_id, support_total, support_surviving)` for derived objects
+  resting on a support memory: `consolidation` (`consolidation_members`),
+  `claim` (`claims.source_memory_rid`), `pattern` (bounded `pattern_evidence`
+  sample, <= 64), `synthesis` (direct sources + flattened leaves),
+  `derived_link` (`record_links` `derived_from`; derived = `source_rid`,
+  support = `target_rid`). Support survives when the memory exists and is not
+  tombstoned; mounted-pack targets count as lost. Rows for derived objects
+  that are themselves tombstoned or invalidated are dropped. Not covered:
+  move DAG, `rules.source_evidence_rids`, `claims.source_lineage` (#323),
+  triggers. Strictly read-only: no delete cascade, no status transition, no
+  min_support policy.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
