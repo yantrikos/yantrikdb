@@ -3710,8 +3710,8 @@ impl YantrikDB {
         // through agreement, the reserve, the lifecycle retain, the sort and
         // selection like any other row. One scoring-cache read guard serves
         // both the rule's eligibility test and the lifecycle `retain` below,
-        // so both read the same snapshot. With the rule off (the default)
-        // this changes nothing.
+        // so both read the same snapshot. With the rule off
+        // (`YANTRIKDB_SELECTIVE_MATCH=off`) this changes nothing.
         let lifecycle_cache = self.scoring_cache.read();
         let (selective_mode, selective_rho) = crate::engine::selective::config();
         if crate::engine::capture::enabled()
@@ -3979,8 +3979,9 @@ impl YantrikDB {
             );
             // The selective-match rule (DESIGN 2026-12-15, 3.5.4): AND count,
             // trigger or abstention reason, rows matched, reference score and
-            // each tagged row's delta, in `reason`. Reported only when the
-            // rule is on, so explain output is unchanged by default.
+            // each tagged row's delta, in `reason`. Reported whenever the
+            // rule is on (the default); with it off the lane is absent and
+            // explain output is 0.30.0's.
             if selective_mode != crate::base::tuning::SelectiveMode::Off {
                 let rep = &selective_report;
                 let status = if rep.status != crate::engine::selective::SelectiveStatus::Triggered {

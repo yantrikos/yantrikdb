@@ -64,12 +64,13 @@ use std::sync::OnceLock;
 /// See `engine/selective.rs` and DESIGN 2026-12-15, 3.2-3.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectiveMode {
-    /// 0.30.0 scoring: the rule never runs. The default until gated, and the
-    /// rollback.
+    /// 0.30.0 scoring: the rule never runs. The rollback.
     Off,
-    /// Score-unit lift toward `RHO x` the query's best score (primary).
+    /// Score-unit lift toward `RHO x` the query's best score. Kept for
+    /// experiments: it failed a label gate on bundled-64 stores.
     Lift,
-    /// Cosine-unit floor through the composite (fallback).
+    /// Cosine-unit floor through the composite, `RHO_F` 1.30. The default:
+    /// it passed every gate on all three embedders (DESIGN_v2 2026-12-15).
     Floor,
 }
 
@@ -82,16 +83,22 @@ impl SelectiveMode {
         }
     }
 
-    /// `lift` or `floor` (any case) selects that form; anything else,
-    /// including unset or a typo, is `off`. A typo must never turn a scoring
-    /// change on.
+    /// `off` (or `0`, `false`, `no`) turns the rule off; `lift` and `floor`
+    /// select that form; `on` (or `1`, `true`, `yes`) is the default form.
+    /// Anything else, including unset or a typo, keeps the default, the same
+    /// way every other switch here treats a typo: an unrecognised value never
+    /// changes the shipped behaviour.
     fn parse(value: Option<&str>) -> Self {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("off" | "0" | "false" | "no") => Self::Off,
             Some("lift") => Self::Lift,
             Some("floor") => Self::Floor,
-            _ => Self::Off,
+            _ => Self::DEFAULT,
         }
     }
+
+    /// The shipped form: the floor.
+    pub const DEFAULT: Self = Self::Floor;
 
     /// The pre-registered multiplier for each form: 1.05 for the lift, 1.30
     /// for the floor. Frozen on 2026-12-15 before any engine gate ran.
@@ -305,7 +312,7 @@ pub struct Tuning {
     pub phase25_dedup: bool,
 
     /// The selective-match rule (`YANTRIKDB_SELECTIVE_MATCH` = `off` | `lift`
-    /// | `floor`, default `off`). When the query's AND search over two or
+    /// | `floor`, default `floor`). When the query's AND search over two or
     /// more user-typed keyword groups returns 1 to 4 records, those records
     /// (already candidates) move toward the front in proportion to their
     /// lexical strength. Score-only; at most four rows per query change.
@@ -363,8 +370,8 @@ impl Default for Tuning {
             fallback_strict: true,
             namespace_lane_max: 100_000,
             phase25_dedup: true,
-            selective_match: SelectiveMode::Off,
-            selective_match_rho: SelectiveMode::Off.default_rho(),
+            selective_match: SelectiveMode::DEFAULT,
+            selective_match_rho: SelectiveMode::DEFAULT.default_rho(),
             person_filter: true,
         }
     }
@@ -691,7 +698,7 @@ mod tests {
         assert!(s.contains("kb=learned"));
         assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
         assert!(s.contains("p25dedup=on"));
-        assert!(s.contains("selective=(off,1.050)"));
+        assert!(s.contains("selective=(floor,1.300)"));
         assert!(s.contains("pfilter=on"));
     }
 
@@ -712,11 +719,15 @@ mod tests {
                 ..Tuning::default()
             },
             Tuning {
+                selective_match: SelectiveMode::Off,
+                ..Tuning::default()
+            },
+            Tuning {
                 selective_match: SelectiveMode::Lift,
                 ..Tuning::default()
             },
             Tuning {
-                selective_match_rho: 1.30,
+                selective_match_rho: 1.05,
                 ..Tuning::default()
             },
             Tuning {
@@ -750,22 +761,38 @@ mod tests {
     }
 
     #[test]
-    fn the_selective_mode_parses_only_its_two_forms() {
+    fn the_selective_mode_defaults_to_the_floor_and_parses_off() {
         assert_eq!(SelectiveMode::parse(Some("lift")), SelectiveMode::Lift);
         assert_eq!(SelectiveMode::parse(Some(" FLOOR ")), SelectiveMode::Floor);
-        for off in [
+        for off in ["off", " OFF ", "0", "false", "No"] {
+            assert_eq!(
+                SelectiveMode::parse(Some(off)),
+                SelectiveMode::Off,
+                "{off:?} is the rollback"
+            );
+        }
+        // Unset, `on` and a typo keep the shipped form.
+        for keep in [
             None,
-            Some("off"),
             Some("on"),
             Some("1"),
             Some("lfit"),
+            Some("of"),
             Some(""),
         ] {
-            assert_eq!(SelectiveMode::parse(off), SelectiveMode::Off, "{off:?}");
+            assert_eq!(SelectiveMode::parse(keep), SelectiveMode::Floor, "{keep:?}");
         }
         assert_eq!(SelectiveMode::Lift.default_rho(), 1.05);
         assert_eq!(SelectiveMode::Floor.default_rho(), 1.30);
-        assert_eq!(Tuning::default().selective_match, SelectiveMode::Off);
+        let d = Tuning::default();
+        assert_eq!(d.selective_match, SelectiveMode::Floor);
+        assert_eq!(d.selective_match_rho, 1.30);
+        let off = Tuning {
+            selective_match: SelectiveMode::Off,
+            selective_match_rho: SelectiveMode::Off.default_rho(),
+            ..Tuning::default()
+        };
+        assert!(off.fingerprint().contains("selective=(off,1.050)"));
     }
 
     #[test]

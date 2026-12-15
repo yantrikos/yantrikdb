@@ -19,16 +19,19 @@
 //! and none moves down. Two pre-registered forms, chosen by
 //! `YANTRIKDB_SELECTIVE_MATCH`:
 //!
-//! - `lift` (primary): `score += lex * max(RHO * S_top - score, 0)`, with
-//!   `S_top` the query's best final score among eligible host rows before
-//!   any lift and `RHO = 1.05`. Written in units of the query's own score,
-//!   so it means the same thing at 64, 256 and 384 dimensions.
-//! - `floor` (fallback): `rel = sim + lex * max(RHO_F * s_top - sim, 0)`
+//! - `floor` (the default): `rel = sim + lex * max(RHO_F * s_top - sim, 0)`
 //!   with `s_top` the best eligible similarity and `RHO_F = 1.30`; the row's
-//!   score becomes `max(score, composite(rel))`.
+//!   score becomes `max(score, composite(rel))`. It passed every gate on
+//!   MiniLM-384, potion-8M-256 and bundled potion-2M-64 (DESIGN_v2
+//!   2026-12-15).
+//! - `lift` (experiments only): `score += lex * max(RHO * S_top - score, 0)`,
+//!   with `S_top` the query's best final score among eligible host rows
+//!   before any lift and `RHO = 1.05`. Written in units of the query's own
+//!   score. It failed the labelled-question gate on bundled-64 stores, so it
+//!   is not the default.
 //!
-//! `off` (the default until the gates pass) is the rollback: it restores
-//! 0.30.0 scoring at the next process start, with no stored state.
+//! `off` is the rollback: it restores 0.30.0 scoring at the next process
+//! start, with no stored state.
 //!
 //! Every lifted or floored row is tagged `selective_and_match`. Tagged rows
 //! write no impression (the learner cannot replay a score it cannot
