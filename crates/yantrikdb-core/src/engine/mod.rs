@@ -70,6 +70,7 @@ mod reservation;
 mod sanitize;
 mod savepoint;
 mod schema_induction_engine;
+mod selective;
 mod session;
 mod skills;
 mod snippet;

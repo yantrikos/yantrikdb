@@ -1256,6 +1256,64 @@ class TestTokenDiet:
         keeps_best = db.recall(query_embedding=e0, top_k=10, min_score_ratio=1.0)
         assert keeps_best[0]["text"] == "the exact thing asked about"
 
+    def test_min_score_ratio_ignores_selective_match_rows(self, db):
+        # The selective-match floor (on by default) raises the only record
+        # holding every query word above the best cosine match. The cut is
+        # set by untagged rows, so the tagged row cannot trim rows the rule
+        # never touched.
+        e0 = [1.0] + [0.0] * (DIM - 1)
+        low = [0.3, math.sqrt(1 - 0.09)] + [0.0] * (DIM - 2)
+        e2 = [0.0, 0.0, 1.0] + [0.0] * (DIM - 3)
+        best = db.record("the exact thing asked about", embedding=e0)
+        match = db.record("zephyr quokka shared note", embedding=low)
+        db.record("unrelated two", embedding=e2)
+
+        full = db.recall(query="zephyr quokka", query_embedding=e0, top_k=10)
+        by_rid = {h["rid"]: h for h in full}
+        assert "selective_and_match" in by_rid[match]["why_retrieved"]
+        assert "selective_and_match" not in by_rid[best]["why_retrieved"]
+        ratio = 0.95
+        # Discriminating: a cut taken from the tagged row would trim `best`.
+        assert by_rid[best]["score"] < ratio * by_rid[match]["score"]
+
+        trimmed = db.recall(
+            query="zephyr quokka",
+            query_embedding=e0,
+            top_k=10,
+            min_score_ratio=ratio,
+        )
+        kept = {h["rid"] for h in trimmed}
+        assert kept == {best, match}, kept
+
+    def test_min_score_ratio_keeps_a_result_made_only_of_raised_rows(self, db):
+        # Two records hold every query word at a low cosine; the floor raises
+        # both above the best cosine match, so top_k=2 returns only tagged
+        # rows. With no untagged row to set the cut, nothing is trimmed, even
+        # at ratio 1.0 (a cut from the tagged rows would keep only the max).
+        e0 = [1.0] + [0.0] * (DIM - 1)
+
+        def at(c):
+            return [c, math.sqrt(1 - c * c)] + [0.0] * (DIM - 2)
+
+        db.record("the exact thing asked about", embedding=e0)
+        a = db.record("zephyr quokka note", embedding=at(0.3))
+        b = db.record("zephyr quokka note with a few more words", embedding=at(0.2))
+
+        full = db.recall(query="zephyr quokka", query_embedding=e0, top_k=2)
+        assert {h["rid"] for h in full} == {a, b}, full
+        assert all("selective_and_match" in h["why_retrieved"] for h in full)
+        # Discriminating: the two raised scores differ, so a cut taken from
+        # them at ratio 1.0 would drop one.
+        assert full[0]["score"] != full[1]["score"]
+
+        kept = db.recall(
+            query="zephyr quokka",
+            query_embedding=e0,
+            top_k=2,
+            min_score_ratio=1.0,
+        )
+        assert {h["rid"] for h in kept} == {a, b}
+
     def test_min_score_ratio_validates_range(self, db):
         db.record("anything", embedding=_vec(1.0))
         with pytest.raises(ValueError):

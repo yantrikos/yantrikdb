@@ -65,6 +65,7 @@ mod migrations;
 mod mobility_contest;
 mod moves;
 mod null_embedding;
+mod person_filter;
 mod phase25_dedup;
 mod recall_confidence;
 mod recall_graph;
@@ -76,6 +77,7 @@ mod reextract_entities;
 mod replication_api;
 mod rerank;
 mod ryw_visibility;
+mod selective_match;
 mod source_turn_columns;
 mod sqlite_cache;
 #[cfg(feature = "bundled-embedder")]

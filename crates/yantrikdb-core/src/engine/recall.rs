@@ -119,12 +119,112 @@ fn rid_rank_row(row: &rusqlite::Row) -> rusqlite::Result<(String, f64)> {
     Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
 }
 
+/// Collect `(rid, rank)` rows exactly as the legacy `filter_map(ok)` did, and
+/// also report whether the query ran and every row decoded. The selective-
+/// match rule abstains on an incomplete AND result;
+/// legacy admission still uses whatever rows did arrive.
+fn collect_rank_rows<I>(rows: rusqlite::Result<I>) -> (Vec<(String, f64)>, bool)
+where
+    I: Iterator<Item = rusqlite::Result<(String, f64)>>,
+{
+    match rows {
+        Ok(it) => {
+            let mut out = Vec::new();
+            let mut complete = true;
+            for r in it {
+                match r {
+                    Ok(x) => out.push(x),
+                    Err(_) => complete = false,
+                }
+            }
+            (out, complete)
+        }
+        Err(_) => (Vec::new(), false),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The test stand-in for `YANTRIKDB_PHASE25_DEDUP`: the tuning is read
     /// once per process, so a test sets the switch for its own thread here.
     pub(crate) static PHASE25_DEDUP_IN_THIS_THREAD: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_QUOTA_*`: lane quotas read the
+    /// process-wide tuning, so a test that needs a finite quota sets a whole
+    /// [`Tuning`](crate::base::tuning::Tuning) for its own thread here.
+    pub(crate) static QUOTA_TUNING_IN_THIS_THREAD:
+        std::cell::RefCell<Option<crate::base::tuning::Tuning>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_PERSON_FILTER`: the tuning is read
+    /// once per process, so a test sets the switch for its own thread here.
+    pub(crate) static PERSON_FILTER_IN_THIS_THREAD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The FTS keyword lists of one recall, recorded for tests only: what the
+/// user typed (after stop words), what survived the person-name filter, and
+/// the final list after group injection.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeywordProbe {
+    pub raw: Vec<String>,
+    pub after_filter: Vec<String>,
+    pub after_injection: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every recall on this thread that reaches the FTS step appends here.
+    pub(crate) static KEYWORD_PROBE: std::cell::RefCell<Vec<KeywordProbe>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One FTS keyword group and its normalised key (the selective trigger's
+/// unit): `"reading"` becomes `("reading" OR read*)` with key `read`.
+fn fts_keyword_group(kw: &str) -> (String, String) {
+    let kw_lower = kw.to_lowercase();
+    let key = crate::engine::selective::group_key(&kw_lower, simple_stem(&kw_lower));
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format!("\"{}\"", kw.replace('"', "")));
+    if let Some(stem) = simple_stem(&kw_lower) {
+        parts.push(format!("{}*", stem));
+    }
+    if let Some(alts) = irregular_verb_forms(&kw_lower) {
+        for alt in alts {
+            parts.push(format!("\"{}\"", alt));
+        }
+    }
+    let group = if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        format!("({})", parts.join(" OR "))
+    };
+    (key, group)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Extra AND queries over the user's full keyword list that the
+    /// selective rule ran on this thread (at most one per recall).
+    pub(crate) static SELECTIVE_EXTRA_QUERIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether the person-name keyword filter runs (`YANTRIKDB_PERSON_FILTER`).
+fn person_filter_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PERSON_FILTER_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::base::tuning::tuning().person_filter
 }
 
 /// Whether the phase 2.5 anchor scan deduplicates (`YANTRIKDB_PHASE25_DEDUP`).
@@ -784,6 +884,13 @@ pub(crate) fn apply_lane_quotas(
     win_by_rid: &std::collections::HashMap<String, u32>,
     top_k: usize,
 ) {
+    #[cfg(test)]
+    let test_tuning = QUOTA_TUNING_IN_THIS_THREAD.with(|c| c.borrow().clone());
+    #[cfg(test)]
+    let t = test_tuning
+        .as_ref()
+        .unwrap_or_else(|| crate::base::tuning::tuning());
+    #[cfg(not(test))]
     let t = crate::base::tuning::tuning();
     // Fast path: quotas are unlimited by default, so an untuned engine pays
     // one comparison and nothing else.
@@ -1964,6 +2071,9 @@ impl YantrikDB {
         // by the boost sites and the keyword reserve (step 3.5).
         let mut lex_by_rid: std::collections::HashMap<String, f64> =
             std::collections::HashMap::new();
+        // The selective-match rule's input, decided in the FTS step and read
+        // at step 3.45 (engine/selective.rs). Default: FTS did not run.
+        let mut selective_cap = crate::engine::selective::SelectiveCapture::default();
 
         // Step 1.5: FTS5 keyword fallback
         //
@@ -2013,7 +2123,23 @@ impl YantrikDB {
                     // of memories, flooding FTS results with entity-matching noise.
                     // Topic entities (e.g., "yoga", "reading") are kept — they're
                     // valuable FTS keywords that graph expansion may not cover.
-                    let mut keywords: Vec<String> = {
+                    // Selective match needs the AND over the user's own
+                    // groups: when a person name is removed here (and the
+                    // rule is on) it runs one extra AND query over the full
+                    // list; when a group member is injected below, it
+                    // abstains.
+                    //
+                    // `YANTRIKDB_PERSON_FILTER=off` skips the filter and keeps
+                    // the user's list: the `person` type is mostly wrong on
+                    // real stores (product and project names), so the filter
+                    // mostly removed content words.
+                    let mut person_filtered = false;
+                    let mut injected_terms = false;
+                    let raw_keyword_count = raw_keywords.len();
+                    let raw_keyword_list = raw_keywords.clone();
+                    let mut keywords: Vec<String> = if !person_filter_enabled() {
+                        raw_keywords
+                    } else {
                         let gi = self.graph_index.read();
                         let query_tokens = crate::graph::tokenize(qt);
                         let matched = gi.entity_matches_query(&query_tokens);
@@ -2044,10 +2170,19 @@ impl YantrikDB {
                             if filtered.is_empty() {
                                 raw_keywords
                             } else {
+                                person_filtered = filtered.len() < raw_keywords.len();
                                 filtered
                             }
                         }
                     };
+                    let kept_keyword_count = keywords.len();
+                    #[cfg(test)]
+                    let probe_after_filter = keywords.clone();
+                    // The user's own list, kept only when the filter shortened
+                    // it: the selective rule's AND must be over every group the
+                    // user typed.
+                    let raw_for_selective: Option<Vec<String>> =
+                        person_filtered.then(|| raw_keyword_list.clone());
 
                     // Entity-seeded FTS for group/aggregation queries.
                     //
@@ -2090,6 +2225,7 @@ impl YantrikDB {
                                                     .any(|k| k.eq_ignore_ascii_case(part))
                                             {
                                                 keywords.push(part.to_string());
+                                                injected_terms = true;
                                             }
                                         }
                                         injected += 1;
@@ -2098,6 +2234,15 @@ impl YantrikDB {
                             }
                         }
                     }
+
+                    #[cfg(test)]
+                    KEYWORD_PROBE.with(|p| {
+                        p.borrow_mut().push(KeywordProbe {
+                            raw: raw_keyword_list.clone(),
+                            after_filter: probe_after_filter,
+                            after_injection: keywords.clone(),
+                        })
+                    });
 
                     if !keywords.is_empty() {
                         // Build FTS5 query with stemmed prefix expansion,
@@ -2113,23 +2258,11 @@ impl YantrikDB {
                         //
                         // Falls back to OR if AND returns too few results.
                         let mut keyword_groups: Vec<String> = Vec::new();
+                        let mut group_keys: std::collections::HashSet<String> = Default::default();
                         for kw in &keywords {
-                            let kw_lower = kw.to_lowercase();
-                            let mut parts: Vec<String> = Vec::new();
-                            parts.push(format!("\"{}\"", kw.replace('"', "")));
-                            if let Some(stem) = simple_stem(&kw_lower) {
-                                parts.push(format!("{}*", stem));
-                            }
-                            if let Some(alts) = irregular_verb_forms(&kw_lower) {
-                                for alt in alts {
-                                    parts.push(format!("\"{}\"", alt));
-                                }
-                            }
-                            keyword_groups.push(if parts.len() == 1 {
-                                parts[0].clone()
-                            } else {
-                                format!("({})", parts.join(" OR "))
-                            });
+                            let (key, group) = fts_keyword_group(kw);
+                            group_keys.insert(key);
+                            keyword_groups.push(group);
                         }
 
                         // Use AND for selectivity when 2+ keyword groups,
@@ -2204,38 +2337,123 @@ impl YantrikDB {
                             )
                         };
 
-                        // Helper closure to run an FTS query and collect RIDs.
-                        let run_fts_phase1 = |q: &str| -> Vec<(String, f64)> {
+                        // Helper closure to run an FTS query and collect RIDs, with
+                        // a flag that is true only if the statement prepared, the
+                        // query ran and every row decoded. The rows are exactly
+                        // what the legacy `filter_map(ok)` collected.
+                        let run_fts_phase1 = |q: &str| -> (Vec<(String, f64)>, bool) {
                             let conn = self.read_conn();
                             let mut stmt = conn.prepare_cached(&fts_sql).ok();
                             if let Some(ref mut stmt) = stmt {
-                                let result: std::result::Result<Vec<(String, f64)>, _> =
-                                    if let Some(mt) = memory_type {
-                                        if let Some(ns) = namespace {
-                                            stmt.query_map(params![q, mt, ns], rid_rank_row)
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        } else {
-                                            stmt.query_map(params![q, mt], rid_rank_row)
-                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                        }
-                                    } else if let Some(ns) = namespace {
-                                        stmt.query_map(params![q, ns], rid_rank_row)
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                                if let Some(mt) = memory_type {
+                                    if let Some(ns) = namespace {
+                                        collect_rank_rows(
+                                            stmt.query_map(params![q, mt, ns], rid_rank_row),
+                                        )
                                     } else {
-                                        stmt.query_map(params![q], rid_rank_row)
-                                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                                    };
-                                result.unwrap_or_default()
+                                        collect_rank_rows(
+                                            stmt.query_map(params![q, mt], rid_rank_row),
+                                        )
+                                    }
+                                } else if let Some(ns) = namespace {
+                                    collect_rank_rows(stmt.query_map(params![q, ns], rid_rank_row))
+                                } else {
+                                    collect_rank_rows(stmt.query_map(params![q], rid_rank_row))
+                                }
                             } else {
-                                vec![]
+                                (vec![], false)
                             }
                         };
 
                         // Run AND query first (more selective), fall back to OR
                         // if AND returns too few results.
-                        let mut fts_hits = run_fts_phase1(fts_query);
-                        if fts_hits.len() < 5 && fts_query_and.is_some() {
-                            fts_hits = run_fts_phase1(&fts_query_or);
+                        let (mut fts_hits, primary_complete) = run_fts_phase1(fts_query);
+                        // Selective-match capture, immediately before the OR
+                        // replacement: the AND rows the engine is about to drop
+                        // are the rule's input. Nothing else in this step changes.
+                        // When the person filter shortened the list (and the rule is
+                        // on), the selective set is the AND over the user's own
+                        // groups: one extra AND query, same group
+                        // construction, SQL and completeness flag; skipped when the
+                        // shortened AND is already empty (the full AND is a subset).
+                        let selective_on = crate::engine::selective::config().0
+                            != crate::base::tuning::SelectiveMode::Off;
+                        selective_cap = match raw_for_selective.as_ref().filter(|_| selective_on) {
+                            None => crate::engine::selective::SelectiveCapture::decide(
+                                group_keys.len(),
+                                keyword_groups.len(),
+                                person_filtered,
+                                injected_terms,
+                                fts_query_and
+                                    .is_some()
+                                    .then_some((fts_hits.as_slice(), primary_complete)),
+                            ),
+                            Some(raw) => {
+                                let mut raw_keys: std::collections::HashSet<String> =
+                                    Default::default();
+                                let mut raw_groups: Vec<String> = Vec::new();
+                                for kw in raw {
+                                    let (key, group) = fts_keyword_group(kw);
+                                    raw_keys.insert(key);
+                                    raw_groups.push(group);
+                                }
+                                let decide = |a: Option<(&[(String, f64)], bool)>| {
+                                    crate::engine::selective::SelectiveCapture::decide(
+                                        raw_keys.len(),
+                                        raw_groups.len(),
+                                        false,
+                                        injected_terms,
+                                        a,
+                                    )
+                                };
+                                let pre = decide(None);
+                                let can_trigger = raw_keys.len() >= 2 && !injected_terms;
+                                if !can_trigger {
+                                    pre
+                                } else if fts_hits.is_empty()
+                                    && (fts_query_and.is_some() || primary_complete)
+                                {
+                                    // The shortened query (an AND, or the one
+                                    // remaining group) matched nothing, so the
+                                    // full AND is empty by containment; or the
+                                    // shortened AND failed. No extra query
+                                    // either way.
+                                    decide(Some((&[], primary_complete)))
+                                } else {
+                                    #[cfg(test)]
+                                    SELECTIVE_EXTRA_QUERIES.with(|c| c.set(c.get() + 1));
+                                    let (rows, complete) =
+                                        run_fts_phase1(&raw_groups.join(" AND "));
+                                    let mut cap = decide(Some((rows.as_slice(), complete)));
+                                    cap.extra_query = true;
+                                    cap
+                                }
+                            }
+                        };
+                        let or_fallback = fts_hits.len() < 5 && fts_query_and.is_some();
+                        if crate::engine::capture::enabled() {
+                            // Keyword-list counts only (no text): what the
+                            // person filter removed, whether injection added,
+                            // and whether phase 1 kept AND or fell back to OR.
+                            crate::engine::capture::emit(
+                                capture_inst,
+                                "keywords",
+                                serde_json::json!({
+                                    "pfilter": person_filter_enabled(),
+                                    "raw": raw_keyword_count,
+                                    "after_filter": kept_keyword_count,
+                                    "final": keywords.len(),
+                                    "injected": injected_terms,
+                                    "groups": keyword_groups.len(),
+                                    "distinct_groups": group_keys.len(),
+                                    "and_count": fts_query_and.is_some().then_some(fts_hits.len()),
+                                    "and_complete": primary_complete,
+                                    "or_fallback": or_fallback,
+                                }),
+                            );
+                        }
+                        if or_fallback {
+                            fts_hits = run_fts_phase1(&fts_query_or).0;
                         }
                         // (rid, bm25 rank) rows feeding the per-query lexical
                         // strengths; every later FTS phase appends its rows.
@@ -2467,6 +2685,12 @@ impl YantrikDB {
                         // keyword reserve and, when enabled, the selective-match
                         // rule (see engine/lexical.rs).
                         lex_by_rid = crate::engine::lexical::lexical_strengths(&lex_ranked);
+                        // The same normaliser lexical_strengths used: the best
+                        // (most negative) rank over every phase's rows.
+                        selective_cap.best_rank = lex_ranked
+                            .iter()
+                            .map(|(_, r)| *r)
+                            .fold(None, |a: Option<f64>, r| Some(a.map_or(r, |b| b.min(r))));
                         explain_fts_ran = true;
 
                         {
@@ -3486,6 +3710,104 @@ impl YantrikDB {
 
         timer.mark(RecallStage::Superseded);
 
+        // Step 3.45: the selective-match rule (engine/selective.rs).
+        // Here, and nowhere else: after every admission
+        // lane, the supersession filter and the lexical-rescue activation
+        // test; immediately before lane agreement, so lifted rows then go
+        // through agreement, the reserve, the lifecycle retain, the sort and
+        // selection like any other row. One scoring-cache read guard serves
+        // both the rule's eligibility test and the lifecycle `retain` below,
+        // so both read the same snapshot. With the rule off
+        // (`YANTRIKDB_SELECTIVE_MATCH=off`) this changes nothing.
+        let lifecycle_cache = self.scoring_cache.read();
+        let (selective_mode, selective_rho) = crate::engine::selective::config();
+        if crate::engine::capture::enabled()
+            && selective_mode != crate::base::tuning::SelectiveMode::Off
+        {
+            // The pool entering the rule, so a gate can check the insertion-
+            // point invariants exactly within one process (scores of two
+            // processes differ in the last bits: decay reads the clock).
+            crate::engine::capture::emit(
+                capture_inst,
+                "scored_pre_selective",
+                serde_json::json!(scored
+                    .iter()
+                    .map(|r| (r.rid.as_str(), crate::engine::capture::bits(r.score)))
+                    .collect::<Vec<_>>()),
+            );
+        }
+        #[cfg(test)]
+        let probe_before: Vec<(String, u64)> = scored
+            .iter()
+            .map(|r| (r.rid.clone(), r.score.to_bits()))
+            .collect();
+        let selective_report = crate::engine::selective::apply_selective_match(
+            &mut scored,
+            &selective_cap,
+            &lex_by_rid,
+            selective_mode,
+            selective_rho,
+            |r| {
+                !pack_rids.contains(&r.rid)
+                    && lifecycle_cache
+                        .get(&r.rid)
+                        .is_some_and(synthesis_lifecycle_allows)
+            },
+            |rel, r| {
+                scoring::adaptive_composite_score(
+                    rel,
+                    r.scores.decay,
+                    r.scores.recency,
+                    r.importance,
+                    r.valence,
+                    query_sentiment,
+                    &learned_weights,
+                )
+            },
+        );
+        #[cfg(test)]
+        crate::engine::selective::record_probe(
+            probe_before,
+            &scored,
+            &selective_cap,
+            &selective_report,
+            |r| {
+                !pack_rids.contains(&r.rid)
+                    && lifecycle_cache
+                        .get(&r.rid)
+                        .is_some_and(synthesis_lifecycle_allows)
+            },
+        );
+        if crate::engine::capture::enabled()
+            && selective_mode != crate::base::tuning::SelectiveMode::Off
+        {
+            crate::engine::capture::emit(
+                capture_inst,
+                "selective",
+                serde_json::json!({
+                    "mode": selective_mode.as_str(),
+                    "status": selective_report.status.as_str(),
+                    "and_count": selective_report.and_count,
+                    "extra_query": selective_cap.extra_query,
+                    "and_rids": selective_cap.rows.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+                    "in_pool": selective_report.in_pool,
+                    "eligible": selective_report.eligible,
+                    "lex_available": selective_report.lex_available,
+                    "raised": selective_report.raised,
+                    "reference": selective_report.reference.map(crate::engine::capture::bits),
+                    "deltas": selective_report
+                        .deltas
+                        .iter()
+                        .map(|(rid, b, a)| (
+                            rid.as_str(),
+                            crate::engine::capture::bits(*b),
+                            crate::engine::capture::bits(*a),
+                        ))
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
+
         // Step 3.5: Keyword slot reservation
         //
         // Topic-relevant keyword matches (e.g., "yoga", "reading") often have
@@ -3527,8 +3849,9 @@ impl YantrikDB {
         // Lifecycle eligibility is a result invariant, not a lane concern.
         // Recheck the merged pool so a candidate cannot leak through an older
         // lane that performed its own partial copy of the request filters.
+        // The guard is the one taken at step 3.45 (same snapshot).
         {
-            let cache = self.scoring_cache.read();
+            let cache = lifecycle_cache;
             scored.retain(|result| {
                 pack_rids.contains(&result.rid)
                     || cache
@@ -3624,6 +3947,9 @@ impl YantrikDB {
                     if pack_rids.contains(&r.rid) {
                         lanes.push("pack".into());
                     }
+                    if crate::engine::selective::is_tagged(r) {
+                        lanes.push("selective_match".into());
+                    }
                     crate::types::ExplainPoolRow {
                         rid: r.rid.clone(),
                         score_q: crate::engine::lexical::quantize_score(r.score) / 1e6,
@@ -3664,6 +3990,29 @@ impl YantrikDB {
                     lane("ran", lex_by_rid.len(), None)
                 },
             );
+            // The selective-match rule: AND count,
+            // trigger or abstention reason, rows matched, reference score and
+            // each tagged row's delta, in `reason`. Reported whenever the
+            // rule is on (the default); with it off the lane is absent and
+            // explain output is 0.30.0's.
+            if selective_mode != crate::base::tuning::SelectiveMode::Off {
+                let rep = &selective_report;
+                let status = if rep.status != crate::engine::selective::SelectiveStatus::Triggered {
+                    "never_ran"
+                } else if rep.raised == 0 {
+                    "ran_empty"
+                } else {
+                    "ran"
+                };
+                lanes.insert(
+                    "selective_match".to_string(),
+                    lane(
+                        status,
+                        rep.raised,
+                        Some(rep.summary(selective_mode, selective_rho)),
+                    ),
+                );
+            }
             let claims_count = pool
                 .iter()
                 .filter(|p| p.lanes_admitted.iter().any(|l| l == "claims"))

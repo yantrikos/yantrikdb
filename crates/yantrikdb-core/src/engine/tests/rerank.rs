@@ -290,8 +290,96 @@ fn impressions(db: &YantrikDB) -> i64 {
         .unwrap()
 }
 
+/// Turns the selective-match rule off for this thread; restores on drop.
+/// The seeded TARGET record is the only one holding every query word, so
+/// under the shipped default (floor) the rule moves it to the top of plain
+/// recall, and a test that needs the engine to rank TARGET lower must run
+/// without it.
+struct SelectiveOff;
+impl SelectiveOff {
+    fn set() -> Self {
+        crate::engine::selective::SELECTIVE_IN_THIS_THREAD.with(|c| {
+            c.set(Some((
+                crate::base::tuning::SelectiveMode::Off,
+                crate::base::tuning::SelectiveMode::Off.default_rho(),
+            )))
+        });
+        SelectiveOff
+    }
+}
+impl Drop for SelectiveOff {
+    fn drop(&mut self) {
+        crate::engine::selective::SELECTIVE_IN_THIS_THREAD.with(|c| c.set(None));
+    }
+}
+
+/// Under the shipped default the seeded TARGET (`ids[5]`) is the only row
+/// the selective-match rule raises. Pins that it is the one tagged row of
+/// `results`, that every returned row wrote one impression, and that only
+/// TARGET's carries the marker generation the learner excludes.
+fn assert_one_marked_impression(db: &YantrikDB, ids: &[String], results: &[RecallResult]) {
+    let tagged: Vec<&str> = results
+        .iter()
+        .filter(|r| crate::engine::selective::is_tagged(r))
+        .map(|r| r.rid.as_str())
+        .collect();
+    assert_eq!(tagged, vec![ids[5].as_str()], "only TARGET is raised");
+    assert_eq!(
+        impressions(db),
+        results.len() as i64,
+        "one impression per returned record"
+    );
+    let marked: Vec<String> = {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT rid FROM recall_impressions WHERE weight_generation = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map(
+                [crate::engine::impressions::SELECTIVE_MATCH_GENERATION],
+                |r| r.get(0),
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(marked, vec![ids[5].clone()], "only TARGET's is marked");
+}
+
+#[test]
+fn the_selective_rule_leads_plain_recall_with_the_seeded_target() {
+    // The shipped default: TARGET holds every query word, so the rule
+    // floors it and it leads plain recall, tagged.
+    let (db, ids) = seeded();
+    let engine = plain(&db, 8);
+    assert_eq!(engine[0].rid, ids[5]);
+    assert!(crate::engine::selective::is_tagged(&engine[0]));
+    assert!(engine[1..]
+        .iter()
+        .all(|r| !crate::engine::selective::is_tagged(r)));
+}
+
+/// The shipped default through the reranked path: the reranker still
+/// decides the order, the engine rank it reports is the floored one, and the
+/// raised row keeps its tag.
+#[test]
+fn reranked_recall_under_the_default_keeps_the_tag() {
+    let (db, ids) = seeded();
+    let fake = Fake::default();
+    let (results, report) = reranked(&db, 3, true, None, None, Some(&fake)).unwrap();
+    assert!(report.applied);
+    assert_eq!(results[0].rid, ids[5], "the reranker's order");
+    assert_eq!(report.hits[0].pre_rerank_rank, 0, "the floor put it first");
+    assert!(crate::engine::selective::is_tagged(&results[0]));
+    assert!(results[1..]
+        .iter()
+        .all(|r| !crate::engine::selective::is_tagged(r)));
+}
+
 #[test]
 fn reranker_order_decides_and_is_reported() {
+    let _off = SelectiveOff::set();
     let (db, ids) = seeded();
     let fake = Fake::default();
     let (results, report) = reranked(&db, 3, true, None, None, Some(&fake)).unwrap();
@@ -487,7 +575,8 @@ fn side_effects_land_on_returned_records_only() {
             assert_eq!(now, *was, "pool-only record {rid} is untouched");
         }
     }
-    assert_eq!(impressions(&db), 2, "one impression per returned record");
+    assert_eq!(results.len(), 2);
+    assert_one_marked_impression(&db, &ids, &results);
 }
 
 #[test]
@@ -528,7 +617,8 @@ fn a_broken_reranker_falls_back_to_plain_recall() {
     for (rid, (was, now)) in ids.iter().zip(before.iter().zip(access_counts(&db, &ids))) {
         assert_eq!(now, was + u32::from(returned.contains(rid)), "{rid}");
     }
-    assert_eq!(impressions(&db), 2);
+    assert_eq!(results.len(), 2);
+    assert_one_marked_impression(&db, &ids, &results);
 }
 
 #[test]
