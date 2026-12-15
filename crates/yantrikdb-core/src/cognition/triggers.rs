@@ -691,8 +691,7 @@ pub fn check_relationship_insight(db: &YantrikDB) -> Result<Vec<Trigger>> {
         "SELECT src, COUNT(*) as degree \
          FROM edges WHERE tombstoned = 0 \
          GROUP BY src HAVING degree >= 5 \
-         ORDER BY degree DESC \
-         LIMIT 10",
+         ORDER BY degree DESC",
     )?;
 
     let mut triggers = Vec::new();
@@ -701,9 +700,14 @@ pub fn check_relationship_insight(db: &YantrikDB) -> Result<Vec<Trigger>> {
     })?;
 
     for row in rows {
+        if triggers.len() >= 10 {
+            break;
+        }
         let (entity, degree) = row?;
-        // A node the entity table would refuse today (a year, a heading)
-        // is not an insight, however many links an older extractor gave it.
+        // A node the entity table would refuse today (a year, a heading,
+        // a record id) is not an insight, however many links an older
+        // extractor gave it. Filter BEFORE the limit: ten rejected sources
+        // must not hide a real hub below them.
         if !crate::graph::admit_entity(&entity) {
             continue;
         }
@@ -1849,6 +1853,41 @@ mod tests {
         let triggers = check_relationship_insight(&db).unwrap();
         assert!(!triggers.is_empty());
         assert_eq!(triggers[0].trigger_type, "relationship_insight");
+    }
+
+    #[test]
+    fn test_relationship_insight_admits_real_hub_below_ten_id_hubs() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        // Ten UUID-shaped sources with degree 20 outrank a real hub (degree 6).
+        // The admission filter must run before the LIMIT 10, not after it.
+        for n in 0..10 {
+            let id_hub = format!("00000000-0000-0000-0000-{:012}", n);
+            for j in 0..20 {
+                db.relate(&id_hub, &format!("node_{n}_{j}"), "relates", 1.0)
+                    .unwrap();
+            }
+        }
+        for i in 0..6 {
+            db.relate("Alice", &format!("entity_{i}"), &format!("knows_{i}"), 1.0)
+                .unwrap();
+        }
+
+        let triggers = check_relationship_insight(&db).unwrap();
+        assert!(
+            triggers
+                .iter()
+                .any(|t| t.context.get("entity") == Some(&serde_json::json!("Alice"))),
+            "a real hub at rank 11 was hidden behind ten rejected record-id hubs: {triggers:?}"
+        );
+        assert!(
+            triggers.iter().all(|t| !crate::graph::is_uuid_shaped(
+                t.context
+                    .get("entity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            )),
+            "no record id may be a trigger subject"
+        );
     }
 
     #[test]
