@@ -1,4 +1,4 @@
-//! The selective-match rule (DESIGN 2026-12-15, sections 3.2 and 3.3).
+//! The selective-match rule.
 //!
 //! # What it is for
 //!
@@ -21,9 +21,8 @@
 //!
 //! - `floor` (the default): `rel = sim + lex * max(RHO_F * s_top - sim, 0)`
 //!   with `s_top` the best eligible similarity and `RHO_F = 1.30`; the row's
-//!   score becomes `max(score, composite(rel))`. It passed every gate on
-//!   MiniLM-384, potion-8M-256 and bundled potion-2M-64 (DESIGN_v2
-//!   2026-12-15).
+//!   score becomes `max(score, composite(rel))`. It passed every recall
+//!   gate on MiniLM-384, potion-8M-256 and bundled potion-2M-64.
 //! - `lift` (experiments only): `score += lex * max(RHO * S_top - score, 0)`,
 //!   with `S_top` the query's best final score among eligible host rows
 //!   before any lift and `RHO = 1.05`. Written in units of the query's own
@@ -33,9 +32,15 @@
 //! `off` is the rollback: it restores 0.30.0 scoring at the next process
 //! start, with no stored state.
 //!
-//! Every lifted or floored row is tagged `selective_and_match`. Tagged rows
-//! write no impression (the learner cannot replay a score it cannot
-//! reproduce) and do not set the Python binding's `min_score_ratio` floor.
+//! A row is tagged `selective_and_match` only when the rule raised its
+//! score. An AND row the rule left unchanged (its score was already at or
+//! above the target) is not tagged and behaves like any other row; explain
+//! still lists it, as `unchanged`. A tagged row's impression is written
+//! with the `SELECTIVE_MATCH_GENERATION` marker (see `engine/impressions.rs`)
+//! so explicit and caller-used labels bind to the recall that served it,
+//! while the learner never fits on it: its score is not a function of the
+//! features the ledger stores. Tagged rows do not set the Python binding's
+//! `min_score_ratio` cut.
 
 use crate::base::tuning::SelectiveMode;
 use crate::base::types::RecallResult;
@@ -81,7 +86,7 @@ pub(crate) enum SelectiveStatus {
     DuplicateTerms,
     /// The person-name filter removed a query term. With the rule on this is
     /// no longer an abstention: the selective set is the AND over the user's
-    /// own groups, from one extra query (DESIGN_v2 2.3), so this status is
+    /// own groups, from one extra query, so this status is
     /// only reported when the rule is off.
     PersonFiltered,
     /// Group injection added a term the user did not type.
@@ -122,8 +127,7 @@ pub(crate) struct SelectiveCapture {
     /// over the AND rows alone.
     pub best_rank: Option<f64>,
     /// True when the AND rows came from the one extra query over the user's
-    /// own groups because the person filter shortened the list (DESIGN_v2
-    /// 2.3).
+    /// own groups because the person filter shortened the list.
     pub extra_query: bool,
 }
 
@@ -183,8 +187,7 @@ pub(crate) fn group_key(keyword: &str, stem: Option<String>) -> String {
 pub(crate) struct SelectiveReport {
     pub status: SelectiveStatus,
     pub and_count: Option<usize>,
-    /// The AND rows came from the extra query over the user's own groups
-    /// (DESIGN_v2 2.3).
+    /// The AND rows came from the extra query over the user's own groups.
     pub extra_query: bool,
     /// AND rows present in the pool at the insertion point.
     pub in_pool: usize,
@@ -196,7 +199,8 @@ pub(crate) struct SelectiveReport {
     pub raised: usize,
     /// The reference: best eligible score (lift) or similarity (floor).
     pub reference: Option<f64>,
-    /// `(rid, score before, score after)` for every tagged row.
+    /// `(rid, score before, score after)` for every eligible AND row in
+    /// the pool; only rows with `after > before` are tagged.
     pub deltas: Vec<(String, f64, f64)>,
 }
 
@@ -221,7 +225,11 @@ impl SelectiveReport {
             s.push_str(&format!(" reference={r:.6}"));
         }
         for (rid, before, after) in &self.deltas {
-            s.push_str(&format!(" {rid}:{:+.6}", after - before));
+            if after > before {
+                s.push_str(&format!(" {rid}:{:+.6}", after - before));
+            } else {
+                s.push_str(&format!(" {rid}:unchanged"));
+            }
         }
         s
     }
@@ -235,7 +243,8 @@ impl SelectiveReport {
 ///
 /// Invariants at the insertion point, pinned by the tests: the candidate set
 /// is unchanged; no score decreases; only rows in `cap.rows` change, each at
-/// most once; every tagged row is eligible.
+/// most once; the tagged rows are exactly the rows whose score rose, and
+/// every one is eligible; the reference is taken over eligible rows only.
 pub(crate) fn apply_selective_match(
     scored: &mut [RecallResult],
     cap: &SelectiveCapture,
@@ -299,6 +308,12 @@ pub(crate) fn apply_selective_match(
                 report.lex_available += 1;
                 *l
             }
+            // Not in `lex_by_rid`: the AND rank over the query's normaliser.
+            // For a row from the extra query over the user's full list (the
+            // person filter shortened the engine's list), that rank comes
+            // from a query with more terms than the normaliser's, so the
+            // ratio usually clamps to 1.0: such a row gets the full floor.
+            // That is what the gates measured; changing it needs a new run.
             None => match normaliser {
                 Some(best) => (selective[rid.as_str()] / best).clamp(0.0, 1.0),
                 // Mirrors lexical_strengths' degenerate branch.
@@ -331,10 +346,10 @@ pub(crate) fn apply_selective_match(
             };
             if after > before {
                 report.raised += 1;
+                scored[i].score = after;
+                scored[i].why_retrieved.push(SELECTIVE_TAG.to_string());
             }
-            scored[i].score = after;
         }
-        scored[i].why_retrieved.push(SELECTIVE_TAG.to_string());
         report.deltas.push((rid, before, scored[i].score));
     }
     report
@@ -349,6 +364,11 @@ pub(crate) struct InsertionSnapshot {
     pub and_rids: Vec<String>,
     /// `(rid, score bits)` before the rule.
     pub before: Vec<(String, u64)>,
+    /// `(rid, similarity bits)` of the same rows.
+    pub sims: Vec<(String, u64)>,
+    /// The reference the rule used (best eligible score for the lift, best
+    /// eligible similarity for the floor), when it fired.
+    pub reference: Option<f64>,
     /// `(rid, score bits, tagged)` after the rule.
     pub after: Vec<(String, u64, bool)>,
     /// Rids the eligibility predicate accepted, after the rule.
@@ -367,12 +387,18 @@ pub(crate) fn record_probe(
     before: Vec<(String, u64)>,
     scored: &[RecallResult],
     cap: &SelectiveCapture,
+    report: &SelectiveReport,
     eligible: impl Fn(&RecallResult) -> bool,
 ) {
     let snap = InsertionSnapshot {
         status: cap.status,
         and_rids: cap.rows.iter().map(|(r, _)| r.clone()).collect(),
         before,
+        sims: scored
+            .iter()
+            .map(|r| (r.rid.clone(), r.scores.similarity.to_bits()))
+            .collect(),
+        reference: report.reference,
         after: scored
             .iter()
             .map(|r| (r.rid.clone(), r.score.to_bits(), is_tagged(r)))
@@ -543,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_already_above_the_target_keeps_its_score_and_gets_the_tag() {
+    fn a_row_already_above_the_target_keeps_its_score_and_no_tag() {
         let mut scored = vec![row("a", 0.60, 0.8), row("b", 0.10, 0.2)];
         let cap = triggered(&[("a", -10.0)]);
         let lex: HashMap<String, f64> = [("a".to_string(), 1.0)].into();
@@ -556,10 +582,30 @@ mod tests {
             |_| true,
             |_, _| 0.0,
         );
-        // The best row is lifted to 1.05 x itself: it may rise, never fall.
-        assert!(scored[0].score >= 0.60);
+        // The best row is lifted to 1.05 x itself: it rises, so it is
+        // tagged.
+        assert!(scored[0].score > 0.60);
         assert!(is_tagged(&scored[0]));
         assert_eq!(rep.deltas.len(), 1);
+
+        // A row the floor cannot raise keeps its score and gets no tag; the
+        // report still lists it, unchanged.
+        let mut scored = vec![row("a", 0.60, 0.8), row("b", 0.10, 0.2)];
+        let rep = apply_selective_match(
+            &mut scored,
+            &cap,
+            &lex,
+            SelectiveMode::Floor,
+            1.30,
+            |_| true,
+            |_, _| 0.30,
+        );
+        assert_eq!(scored[0].score, 0.60);
+        assert!(!is_tagged(&scored[0]));
+        assert_eq!((rep.raised, rep.deltas.len()), (0, 1));
+        assert!(rep
+            .summary(SelectiveMode::Floor, 1.30)
+            .contains(" a:unchanged"));
     }
 
     #[test]
@@ -589,6 +635,46 @@ mod tests {
         );
         assert!((scored[2].score - 0.42).abs() < 1e-12);
         assert_eq!((rep.in_pool, rep.eligible), (2, 1));
+    }
+
+    #[test]
+    fn ineligible_rows_neither_set_the_floor_reference_nor_move() {
+        // The pack row and a lifecycle-ineligible row both have a higher
+        // similarity than any eligible row. Neither may set s_top.
+        let mut scored = vec![
+            row("pack", 0.90, 0.95),
+            row("unverified", 0.85, 0.90),
+            row("a", 0.40, 0.60),
+            row("b", 0.20, 0.20),
+        ];
+        let cap = triggered(&[("pack", -10.0), ("unverified", -10.0), ("b", -10.0)]);
+        let lex: HashMap<String, f64> = [
+            ("b".to_string(), 1.0),
+            ("pack".to_string(), 1.0),
+            ("unverified".to_string(), 1.0),
+        ]
+        .into();
+        let rep = apply_selective_match(
+            &mut scored,
+            &cap,
+            &lex,
+            SelectiveMode::Floor,
+            1.30,
+            |r| r.rid != "pack" && r.rid != "unverified",
+            |rel, _| 0.5 * rel,
+        );
+        assert_eq!(
+            rep.reference,
+            Some(0.60),
+            "only eligible rows set the reference"
+        );
+        assert_eq!(scored[0].score, 0.90);
+        assert_eq!(scored[1].score, 0.85);
+        assert!(!is_tagged(&scored[0]) && !is_tagged(&scored[1]));
+        // rel = 0.2 + 1.0 * (1.30 * 0.60 - 0.2) = 0.78; composite 0.39.
+        assert!((scored[3].score - 0.39).abs() < 1e-12);
+        assert!(is_tagged(&scored[3]));
+        assert_eq!((rep.in_pool, rep.eligible, rep.raised), (3, 1, 1));
     }
 
     #[test]
@@ -666,6 +752,6 @@ mod tests {
             |_, _| 0.01,
         );
         assert_eq!(scored[1].score, 0.35);
-        assert!(is_tagged(&scored[1]));
+        assert!(!is_tagged(&scored[1]), "an unraised row is not tagged");
     }
 }

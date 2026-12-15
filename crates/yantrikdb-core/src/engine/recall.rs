@@ -121,7 +121,7 @@ fn rid_rank_row(row: &rusqlite::Row) -> rusqlite::Result<(String, f64)> {
 
 /// Collect `(rid, rank)` rows exactly as the legacy `filter_map(ok)` did, and
 /// also report whether the query ran and every row decoded. The selective-
-/// match rule abstains on an incomplete AND result (DESIGN 2026-12-15, 3.2);
+/// match rule abstains on an incomplete AND result;
 /// legacy admission still uses whatever rows did arrive.
 fn collect_rank_rows<I>(rows: rusqlite::Result<I>) -> (Vec<(String, f64)>, bool)
 where
@@ -212,8 +212,8 @@ fn fts_keyword_group(kw: &str) -> (String, String) {
 
 #[cfg(test)]
 thread_local! {
-    /// Extra AND queries the selective rule ran on this thread (DESIGN_v2
-    /// 2.3: at most one per recall).
+    /// Extra AND queries over the user's full keyword list that the
+    /// selective rule ran on this thread (at most one per recall).
     pub(crate) static SELECTIVE_EXTRA_QUERIES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -2123,14 +2123,16 @@ impl YantrikDB {
                     // of memories, flooding FTS results with entity-matching noise.
                     // Topic entities (e.g., "yoga", "reading") are kept — they're
                     // valuable FTS keywords that graph expansion may not cover.
-                    // Selective-match abstains when the keyword list is not
-                    // exactly what the user typed: a person name removed here,
-                    // or a group member injected below.
+                    // Selective match needs the AND over the user's own
+                    // groups: when a person name is removed here (and the
+                    // rule is on) it runs one extra AND query over the full
+                    // list; when a group member is injected below, it
+                    // abstains.
                     //
                     // `YANTRIKDB_PERSON_FILTER=off` skips the filter and keeps
                     // the user's list: the `person` type is mostly wrong on
                     // real stores (product and project names), so the filter
-                    // mostly removed content words (DESIGN_v2 2026-12-15, 1).
+                    // mostly removed content words.
                     let mut person_filtered = false;
                     let mut injected_terms = false;
                     let raw_keyword_count = raw_keywords.len();
@@ -2178,7 +2180,7 @@ impl YantrikDB {
                     let probe_after_filter = keywords.clone();
                     // The user's own list, kept only when the filter shortened
                     // it: the selective rule's AND must be over every group the
-                    // user typed (DESIGN_v2 2.3).
+                    // user typed.
                     let raw_for_selective: Option<Vec<String>> =
                         person_filtered.then(|| raw_keyword_list.clone());
 
@@ -2371,7 +2373,7 @@ impl YantrikDB {
                         // are the rule's input. Nothing else in this step changes.
                         // When the person filter shortened the list (and the rule is
                         // on), the selective set is the AND over the user's own
-                        // groups (DESIGN_v2 2.3): one extra AND query, same group
+                        // groups: one extra AND query, same group
                         // construction, SQL and completeness flag; skipped when the
                         // shortened AND is already empty (the full AND is a subset).
                         let selective_on = crate::engine::selective::config().0
@@ -2408,9 +2410,14 @@ impl YantrikDB {
                                 let can_trigger = raw_keys.len() >= 2 && !injected_terms;
                                 if !can_trigger {
                                     pre
-                                } else if fts_query_and.is_some() && fts_hits.is_empty() {
-                                    // Empty by containment, or the shortened AND
-                                    // failed: no extra query either way.
+                                } else if fts_hits.is_empty()
+                                    && (fts_query_and.is_some() || primary_complete)
+                                {
+                                    // The shortened query (an AND, or the one
+                                    // remaining group) matched nothing, so the
+                                    // full AND is empty by containment; or the
+                                    // shortened AND failed. No extra query
+                                    // either way.
                                     decide(Some((&[], primary_complete)))
                                 } else {
                                     #[cfg(test)]
@@ -3703,8 +3710,8 @@ impl YantrikDB {
 
         timer.mark(RecallStage::Superseded);
 
-        // Step 3.45: the selective-match rule (engine/selective.rs; DESIGN
-        // 2026-12-15, 3.2). Here, and nowhere else: after every admission
+        // Step 3.45: the selective-match rule (engine/selective.rs).
+        // Here, and nowhere else: after every admission
         // lane, the supersession filter and the lexical-rescue activation
         // test; immediately before lane agreement, so lifted rows then go
         // through agreement, the reserve, the lifecycle retain, the sort and
@@ -3759,12 +3766,18 @@ impl YantrikDB {
             },
         );
         #[cfg(test)]
-        crate::engine::selective::record_probe(probe_before, &scored, &selective_cap, |r| {
-            !pack_rids.contains(&r.rid)
-                && lifecycle_cache
-                    .get(&r.rid)
-                    .is_some_and(synthesis_lifecycle_allows)
-        });
+        crate::engine::selective::record_probe(
+            probe_before,
+            &scored,
+            &selective_cap,
+            &selective_report,
+            |r| {
+                !pack_rids.contains(&r.rid)
+                    && lifecycle_cache
+                        .get(&r.rid)
+                        .is_some_and(synthesis_lifecycle_allows)
+            },
+        );
         if crate::engine::capture::enabled()
             && selective_mode != crate::base::tuning::SelectiveMode::Off
         {
@@ -3977,7 +3990,7 @@ impl YantrikDB {
                     lane("ran", lex_by_rid.len(), None)
                 },
             );
-            // The selective-match rule (DESIGN 2026-12-15, 3.5.4): AND count,
+            // The selective-match rule: AND count,
             // trigger or abstention reason, rows matched, reference score and
             // each tagged row's delta, in `reason`. Reported whenever the
             // rule is on (the default); with it off the lane is absent and
@@ -3986,7 +3999,7 @@ impl YantrikDB {
                 let rep = &selective_report;
                 let status = if rep.status != crate::engine::selective::SelectiveStatus::Triggered {
                     "never_ran"
-                } else if rep.deltas.is_empty() {
+                } else if rep.raised == 0 {
                     "ran_empty"
                 } else {
                     "ran"
@@ -3995,7 +4008,7 @@ impl YantrikDB {
                     "selective_match".to_string(),
                     lane(
                         status,
-                        rep.deltas.len(),
+                        rep.raised,
                         Some(rep.summary(selective_mode, selective_rho)),
                     ),
                 );

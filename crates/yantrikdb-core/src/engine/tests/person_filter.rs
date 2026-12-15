@@ -1,5 +1,5 @@
-//! The person-name keyword filter switch (`YANTRIKDB_PERSON_FILTER`,
-//! DESIGN_v2 2026-12-15, section 1.3; stage A gates A-G1 and A-G8).
+//! The person-name keyword filter switch (`YANTRIKDB_PERSON_FILTER`;
+//! the gate run's stage A, gates A-G1 and A-G8).
 //!
 //! A-G1, checked here on fixtures:
 //! - with the filter off, the FTS keyword list before group injection equals
@@ -188,7 +188,7 @@ fn a_matched_person_entity_is_removed_only_when_on() {
     );
     assert_eq!(off.keywords.after_injection, off.keywords.raw);
     // The person-name abstention never occurs: with the filter off the list
-    // is the user's; with it on, the rule uses the full AND (DESIGN_v2 2.3).
+    // is the user's; with it on, the rule uses the full AND.
     assert_ne!(on.status, Some(SelectiveStatus::PersonFiltered));
     assert_ne!(off.status, Some(SelectiveStatus::PersonFiltered));
 }

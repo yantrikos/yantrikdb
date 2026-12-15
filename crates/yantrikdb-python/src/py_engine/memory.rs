@@ -416,11 +416,14 @@ impl PyYantrikDB {
                 // floor would somehow orphan everything, trim nothing.
                 //
                 // The floor is set by rows WITHOUT the selective-match tag
-                // (engine/selective.rs): a lifted row's score is not on the
-                // composite's scale, so letting it set the floor would trim
-                // rows the lift never touched. A result made only of tagged
-                // rows is not trimmed. With the rule off no row carries the
-                // tag and this is the historical floor.
+                // (engine/selective.rs). The tag marks only rows whose score
+                // the rule raised; such a score can sit above anything the
+                // composite gives the rest, so letting it set the floor
+                // would trim rows the rule never touched. An AND row the
+                // rule left unchanged is untagged and counts as usual. A
+                // result made only of tagged rows is not trimmed. With the
+                // rule off no row carries the tag and this is the
+                // historical floor.
                 let tagged = |r: &yantrikdb_core::RecallResult| {
                     r.why_retrieved.iter().any(|w| w == "selective_and_match")
                 };

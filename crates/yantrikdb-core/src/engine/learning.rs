@@ -686,27 +686,33 @@ impl YantrikDB {
              FROM ranking_labels l \
              JOIN recall_impressions i \
                ON i.episode_id = l.episode_id AND i.rid = l.rid \
-             WHERE i.created_at >= ?1 \
+             WHERE i.created_at >= ?1 AND i.weight_generation != ?2 \
              ORDER BY i.episode_id, i.rank",
         )?;
+        // Impressions of rows the selective-match rule raised carry the
+        // marker generation: labels bind there, but the served score is not
+        // a function of these features, so they never train or validate.
         let rows = stmt
-            .query_map(params![epoch], |r| {
-                Ok(LabeledImpression {
-                    episode_id: r.get(0)?,
-                    rid: r.get(1)?,
-                    first_seen: r.get(8)?,
-                    f_similarity: r.get(2)?,
-                    f_decay: r.get(3)?,
-                    f_recency: r.get(4)?,
-                    f_importance: r.get(5)?,
-                    f_valence: r.get(6)?,
-                    keyword_boosted: r.get::<_, i64>(7)? != 0,
-                    polarity: r.get(9)?,
-                    label_weight: r.get(10)?,
-                    source: r.get(11)?,
-                    label_created_at: r.get(12)?,
-                })
-            })?
+            .query_map(
+                params![epoch, super::impressions::SELECTIVE_MATCH_GENERATION],
+                |r| {
+                    Ok(LabeledImpression {
+                        episode_id: r.get(0)?,
+                        rid: r.get(1)?,
+                        first_seen: r.get(8)?,
+                        f_similarity: r.get(2)?,
+                        f_decay: r.get(3)?,
+                        f_recency: r.get(4)?,
+                        f_importance: r.get(5)?,
+                        f_valence: r.get(6)?,
+                        keyword_boosted: r.get::<_, i64>(7)? != 0,
+                        polarity: r.get(9)?,
+                        label_weight: r.get(10)?,
+                        source: r.get(11)?,
+                        label_created_at: r.get(12)?,
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
         drop(conn);
@@ -1180,6 +1186,56 @@ mod tests {
         inject_impression(db, &ep, "rid-b", 1, ts);
         inject_label(db, &ep, "rid-a", "explicit", 1, ts);
         inject_label(db, &ep, "rid-b", "explicit", -1, ts);
+    }
+
+    /// An impression of a row the selective-match rule raised carries the
+    /// marker generation. Its labels exist (they bound to the right recall)
+    /// but the learner never loads them: the same contrasting episode is
+    /// loaded when unmarked and skipped when either side is marked.
+    #[test]
+    fn the_learner_never_replays_a_marked_impression() {
+        let marker = super::super::impressions::SELECTIVE_MATCH_GENERATION;
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        inject_two_rid_episode(&db, 0);
+        inject_two_rid_episode(&db, 1);
+        inject_two_rid_episode(&db, 2);
+        let loaded = |db: &YantrikDB| -> Vec<String> {
+            let mut eps: Vec<String> = db
+                .load_preference_episodes()
+                .unwrap()
+                .episodes
+                .iter()
+                .map(|e| e.rows[0].episode_id.clone())
+                .collect();
+            eps.sort();
+            eps
+        };
+        assert_eq!(loaded(&db), vec!["pair-0000", "pair-0001", "pair-0002"]);
+        // Mark the positive side of episode 1 and the negative side of 2.
+        for (ep, rid) in [("pair-0001", "rid-a"), ("pair-0002", "rid-b")] {
+            db.conn()
+                .execute(
+                    "UPDATE recall_impressions SET weight_generation = ?1                      WHERE episode_id = ?2 AND rid = ?3",
+                    params![marker, ep, rid],
+                )
+                .unwrap();
+        }
+        let evidence = db.load_preference_episodes().unwrap();
+        assert_eq!(loaded(&db), vec!["pair-0000"]);
+        for ep in &evidence.episodes {
+            for row in &ep.rows {
+                assert!(
+                    !(row.episode_id != "pair-0000"),
+                    "a marked episode leaked into training"
+                );
+            }
+        }
+        // The labels themselves are untouched.
+        let labels: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM ranking_labels", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(labels, 6);
     }
 
     #[test]

@@ -61,7 +61,7 @@
 use std::sync::OnceLock;
 
 /// Which form of the selective-match rule runs (`YANTRIKDB_SELECTIVE_MATCH`).
-/// See `engine/selective.rs` and DESIGN 2026-12-15, 3.2-3.3.
+/// See `engine/selective.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectiveMode {
     /// 0.30.0 scoring: the rule never runs. The rollback.
@@ -70,7 +70,7 @@ pub enum SelectiveMode {
     /// experiments: it failed a label gate on bundled-64 stores.
     Lift,
     /// Cosine-unit floor through the composite, `RHO_F` 1.30. The default:
-    /// it passed every gate on all three embedders (DESIGN_v2 2026-12-15).
+    /// it passed every recall gate on all three embedders measured.
     Floor,
 }
 
@@ -320,8 +320,9 @@ pub struct Tuning {
     pub selective_match: SelectiveMode,
     /// The rule's multiplier (`YANTRIKDB_SELECTIVE_MATCH_RHO`; unset or
     /// non-positive takes the mode's pre-registered default, 1.05 for `lift`
-    /// and 1.30 for `floor`). An experiment parameter, stamped in the
-    /// fingerprint.
+    /// and 1.30 for `floor`; values above 3.0 are clamped to 3.0, so a typo
+    /// such as `130` cannot produce absurd scores). An experiment
+    /// parameter, stamped in the fingerprint.
     pub selective_match_rho: f64,
 
     /// The person-name keyword filter (`YANTRIKDB_PERSON_FILTER`, default
@@ -332,8 +333,8 @@ pub struct Tuning {
     /// keeps the user's keyword list as typed. On the production store the
     /// `person` type is wrong about 96% of the time (product and project
     /// names typed by the two-word Title-Case rule and by heuristic relation
-    /// claims), so the filter mostly removes content words (DESIGN_v2
-    /// 2026-12-15, section 1; gated as stage A, arm X). Group injection and
+    /// claims), so the filter mostly removes content words. Turning
+    /// it off cost literal lookups on bundled-64 stores, so it stays on. Group injection and
     /// the `has_person` graph factor are not affected.
     pub person_filter: bool,
 }
@@ -384,6 +385,16 @@ fn parse_switch(value: Option<&str>, fallback: bool) -> bool {
         Some("off" | "0" | "false" | "no") => false,
         Some("on" | "1" | "true" | "yes") => true,
         _ => fallback,
+    }
+}
+
+/// The selective-match multiplier from its environment value: unset or
+/// non-positive takes the mode's default; anything above 3.0 is 3.0.
+fn clamp_selective_rho(value: f64, mode: SelectiveMode) -> f64 {
+    if value > 0.0 {
+        value.min(3.0)
+    } else {
+        mode.default_rho()
     }
 }
 
@@ -454,12 +465,7 @@ impl Tuning {
                 let mode = SelectiveMode::parse(
                     std::env::var("YANTRIKDB_SELECTIVE_MATCH").ok().as_deref(),
                 );
-                let rho = env_f64("YANTRIKDB_SELECTIVE_MATCH_RHO", -1.0);
-                if rho > 0.0 {
-                    rho
-                } else {
-                    mode.default_rho()
-                }
+                clamp_selective_rho(env_f64("YANTRIKDB_SELECTIVE_MATCH_RHO", -1.0), mode)
             },
             person_filter: parse_switch(
                 std::env::var("YANTRIKDB_PERSON_FILTER").ok().as_deref(),
@@ -784,6 +790,11 @@ mod tests {
         }
         assert_eq!(SelectiveMode::Lift.default_rho(), 1.05);
         assert_eq!(SelectiveMode::Floor.default_rho(), 1.30);
+        let f = SelectiveMode::Floor;
+        assert_eq!(clamp_selective_rho(-1.0, f), 1.30, "unset");
+        assert_eq!(clamp_selective_rho(0.0, f), 1.30);
+        assert_eq!(clamp_selective_rho(1.2, f), 1.2);
+        assert_eq!(clamp_selective_rho(130.0, f), 3.0, "a typo is clamped");
         let d = Tuning::default();
         assert_eq!(d.selective_match, SelectiveMode::Floor);
         assert_eq!(d.selective_match_rho, 1.30);

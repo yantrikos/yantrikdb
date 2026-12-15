@@ -313,13 +313,38 @@ impl Drop for SelectiveOff {
     }
 }
 
-/// Impressions the returned rows should write: one each, except rows the
-/// selective-match rule touched, which write none (DESIGN 2026-12-15, 3.6.5).
-fn expected_impressions(results: &[RecallResult]) -> i64 {
-    results
+/// Under the shipped default the seeded TARGET (`ids[5]`) is the only row
+/// the selective-match rule raises. Pins that it is the one tagged row of
+/// `results`, that every returned row wrote one impression, and that only
+/// TARGET's carries the marker generation the learner excludes.
+fn assert_one_marked_impression(db: &YantrikDB, ids: &[String], results: &[RecallResult]) {
+    let tagged: Vec<&str> = results
         .iter()
-        .filter(|r| !crate::engine::selective::is_tagged(r))
-        .count() as i64
+        .filter(|r| crate::engine::selective::is_tagged(r))
+        .map(|r| r.rid.as_str())
+        .collect();
+    assert_eq!(tagged, vec![ids[5].as_str()], "only TARGET is raised");
+    assert_eq!(
+        impressions(db),
+        results.len() as i64,
+        "one impression per returned record"
+    );
+    let marked: Vec<String> = {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT rid FROM recall_impressions WHERE weight_generation = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map(
+                [crate::engine::impressions::SELECTIVE_MATCH_GENERATION],
+                |r| r.get(0),
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(marked, vec![ids[5].clone()], "only TARGET's is marked");
 }
 
 #[test]
@@ -331,6 +356,23 @@ fn the_selective_rule_leads_plain_recall_with_the_seeded_target() {
     assert_eq!(engine[0].rid, ids[5]);
     assert!(crate::engine::selective::is_tagged(&engine[0]));
     assert!(engine[1..]
+        .iter()
+        .all(|r| !crate::engine::selective::is_tagged(r)));
+}
+
+/// The shipped default through the reranked path: the reranker still
+/// decides the order, the engine rank it reports is the floored one, and the
+/// raised row keeps its tag.
+#[test]
+fn reranked_recall_under_the_default_keeps_the_tag() {
+    let (db, ids) = seeded();
+    let fake = Fake::default();
+    let (results, report) = reranked(&db, 3, true, None, None, Some(&fake)).unwrap();
+    assert!(report.applied);
+    assert_eq!(results[0].rid, ids[5], "the reranker's order");
+    assert_eq!(report.hits[0].pre_rerank_rank, 0, "the floor put it first");
+    assert!(crate::engine::selective::is_tagged(&results[0]));
+    assert!(results[1..]
         .iter()
         .all(|r| !crate::engine::selective::is_tagged(r)));
 }
@@ -534,11 +576,7 @@ fn side_effects_land_on_returned_records_only() {
         }
     }
     assert_eq!(results.len(), 2);
-    assert_eq!(
-        impressions(&db),
-        expected_impressions(&results),
-        "one impression per returned untagged record"
-    );
+    assert_one_marked_impression(&db, &ids, &results);
 }
 
 #[test]
@@ -580,7 +618,7 @@ fn a_broken_reranker_falls_back_to_plain_recall() {
         assert_eq!(now, was + u32::from(returned.contains(rid)), "{rid}");
     }
     assert_eq!(results.len(), 2);
-    assert_eq!(impressions(&db), expected_impressions(&results));
+    assert_one_marked_impression(&db, &ids, &results);
 }
 
 #[test]

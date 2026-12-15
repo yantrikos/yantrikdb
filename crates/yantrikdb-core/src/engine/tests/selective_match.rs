@@ -1,4 +1,4 @@
-//! The selective-match rule end to end (DESIGN 2026-12-15, gates G1 and G8).
+//! The selective-match rule end to end (the gate run's G1 and G8).
 //!
 //! G1 (hard invariants, zero violations), checked here on fixtures:
 //! - when the trigger does not fire, the final result is identical to the
@@ -65,6 +65,7 @@ impl Mode {
     fn set(mode: SelectiveMode) -> Self {
         SELECTIVE_IN_THIS_THREAD.with(|c| c.set(Some((mode, mode.default_rho()))));
         INSERTION_PROBE.with(|p| p.borrow_mut().clear());
+        crate::engine::recall::KEYWORD_PROBE.with(|p| p.borrow_mut().clear());
         Mode
     }
 }
@@ -76,6 +77,9 @@ impl Drop for Mode {
 }
 
 struct Run {
+    mode: SelectiveMode,
+    /// The person-name filter shortened this recall's FTS keyword list.
+    filter_shortened: bool,
     /// Final results: (rid, score bits, tagged).
     results: Vec<(String, u64, bool)>,
     explain: crate::types::RecallExplain,
@@ -106,7 +110,14 @@ fn run(db: &YantrikDB, mode: SelectiveMode, q: &[f32], text: &str, top_k: usize)
         .unwrap();
     let probe = INSERTION_PROBE.with(|p| p.borrow().clone());
     assert_eq!(probe.len(), 1, "one recall, one insertion-point snapshot");
+    let filter_shortened = crate::engine::recall::KEYWORD_PROBE.with(|p| {
+        p.borrow()
+            .last()
+            .is_some_and(|k| k.after_filter.len() < k.raw.len())
+    });
     Run {
+        mode,
+        filter_shortened,
         results: results
             .iter()
             .map(|r| {
@@ -169,14 +180,17 @@ fn check_g1(off: &Run, on: &Run) {
         q1(&b.before),
         "the pool entering the rule is unchanged"
     );
-    // With the rule off the DESIGN_v2 2.3 extra query never runs, so a
-    // person-term query reports the filter's abstention there; on, it reports
-    // the full AND's outcome, which can be any status except that abstention.
-    // Every other status is decided identically. Only the status equality is
-    // relaxed: every check below (candidate set, no lowered score, changed
-    // and tagged rows inside the AND result the rule used, untriggered means
+    // When the person-name filter shortened the keyword list, the rule-off
+    // run decides on the shortened list (it reports the filter's abstention,
+    // or too few groups when one group is left), while the rule-on run
+    // decides on the user's full list (the extra AND query), which can be
+    // any status except that abstention. On every other query the status is
+    // decided identically. Only the status equality is relaxed: every check
+    // below (candidate set, no lowered score, changed and tagged rows inside
+    // the AND result the rule used, the reference, untriggered means
     // identical final results) still runs on every query.
-    if a.status == SelectiveStatus::PersonFiltered {
+    assert_eq!(off.filter_shortened, on.filter_shortened);
+    if off.filter_shortened {
         assert_ne!(
             b.status,
             SelectiveStatus::PersonFiltered,
@@ -220,6 +234,44 @@ fn check_g1(off: &Run, on: &Run) {
     }
     let unique: std::collections::BTreeSet<_> = tagged.iter().cloned().collect();
     assert_eq!(unique.len(), tagged.len(), "every tagged rid is unique");
+    assert_eq!(
+        unique, changed,
+        "the tagged rows are exactly the rows whose score rose"
+    );
+    // The reference is taken over eligible rows only: the best score before
+    // the rule (lift) or the best similarity (floor). A pack row or a
+    // lifecycle-ineligible row must never set it.
+    if b.status == SelectiveStatus::Triggered && on.mode != SelectiveMode::Off {
+        let value: std::collections::HashMap<&str, f64> = match on.mode {
+            SelectiveMode::Floor => b
+                .sims
+                .iter()
+                .map(|(r, v)| (r.as_str(), f64::from_bits(*v)))
+                .collect(),
+            _ => b
+                .before
+                .iter()
+                .map(|(r, v)| (r.as_str(), f64::from_bits(*v)))
+                .collect(),
+        };
+        let want = b
+            .eligible
+            .iter()
+            .filter_map(|r| value.get(r.as_str()).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(None, |a: Option<f64>, v| Some(a.map_or(v, |x| x.max(v))));
+        assert_eq!(
+            b.reference.map(f64::to_bits),
+            want.map(f64::to_bits),
+            "{:?}: the reference is the best eligible {}",
+            on.mode,
+            if on.mode == SelectiveMode::Floor {
+                "similarity"
+            } else {
+                "score"
+            }
+        );
+    }
     for rid in &tagged {
         assert!(b.and_rids.contains(rid), "{rid} tagged but not an AND row");
         assert!(b.eligible.contains(rid), "{rid} tagged but not eligible");
@@ -284,7 +336,7 @@ fn and_counts_0_1_4_and_5() {
             let on = run(&db, mode, &q, "zephyr quokka", 10);
             assert_eq!(on.probe.status, want, "AND count {n}, {mode:?}");
             check_g1(&off, &on);
-            // Explain (DESIGN 3.5.4): the AND count and the trigger or
+            // Explain: the AND count and the trigger or
             // abstention reason on every query the rule is on for.
             let lane = &on.explain.lanes["selective_match"];
             let reason = lane.reason.as_deref().unwrap_or_default();
@@ -338,17 +390,23 @@ fn and_counts_0_1_4_and_5() {
 fn duplicated_query_terms_abstain() {
     let (db, _) = and_store(16, 2, 11);
     let q = e0(16);
-    for text in ["quokka quokka", "Quokka quokka QUOKKA"] {
-        let off = run(&db, SelectiveMode::Off, &q, text, 10);
-        let on = run(&db, SelectiveMode::Lift, &q, text, 10);
-        assert_eq!(on.probe.status, SelectiveStatus::DuplicateTerms, "{text}");
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        for text in ["quokka quokka", "Quokka quokka QUOKKA"] {
+            let off = run(&db, SelectiveMode::Off, &q, text, 10);
+            let on = run(&db, mode, &q, text, 10);
+            assert_eq!(
+                on.probe.status,
+                SelectiveStatus::DuplicateTerms,
+                "{mode:?} {text}"
+            );
+            check_g1(&off, &on);
+        }
+        // A single keyword never triggers.
+        let off = run(&db, SelectiveMode::Off, &q, "quokka", 10);
+        let on = run(&db, mode, &q, "quokka", 10);
+        assert_eq!(on.probe.status, SelectiveStatus::TooFewGroups, "{mode:?}");
         check_g1(&off, &on);
     }
-    // A single keyword never triggers.
-    let off = run(&db, SelectiveMode::Off, &q, "quokka", 10);
-    let on = run(&db, SelectiveMode::Lift, &q, "quokka", 10);
-    assert_eq!(on.probe.status, SelectiveStatus::TooFewGroups);
-    check_g1(&off, &on);
 }
 
 fn extra_queries() -> usize {
@@ -357,7 +415,7 @@ fn extra_queries() -> usize {
 
 /// Filter on (the shipped default): a person term no longer makes the rule
 /// abstain. The selective set is the AND over the user's own groups, from
-/// one extra query (DESIGN_v2 2.3). Here no record holds all three terms, so
+/// one extra query. Here no record holds all three terms, so
 /// nothing triggers, and the shortened AND's row is never tagged.
 #[test]
 fn a_person_term_uses_the_full_and() {
@@ -366,12 +424,17 @@ fn a_person_term_uses_the_full_and() {
     let q = e0(16);
     let text = "zelda zephyr quokka";
     let off = run(&db, SelectiveMode::Off, &q, text, 10);
-    let before = extra_queries();
-    let on = run(&db, SelectiveMode::Lift, &q, text, 10);
-    assert_eq!(extra_queries() - before, 1, "one extra AND query");
-    assert_eq!(on.probe.status, SelectiveStatus::NotSelective);
-    assert!(on.probe.after.iter().all(|x| !x.2), "nothing tagged");
-    check_g1(&off, &on);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let before = extra_queries();
+        let on = run(&db, mode, &q, text, 10);
+        assert_eq!(extra_queries() - before, 1, "{mode:?}: one extra AND query");
+        assert_eq!(on.probe.status, SelectiveStatus::NotSelective, "{mode:?}");
+        assert!(
+            on.probe.after.iter().all(|x| !x.2),
+            "{mode:?}: nothing tagged"
+        );
+        check_g1(&off, &on);
+    }
 }
 
 /// The full-AND record (it holds the person term too) is the only selective
@@ -430,13 +493,22 @@ fn no_extra_query_when_the_shortened_and_is_empty() {
     let (db, _) = and_store(16, 1, 23);
     db.relate("Zelda", "Mike", "knows", 1.0).unwrap();
     let q = e0(16);
-    let text = "zelda walrus quokka";
-    let off = run(&db, SelectiveMode::Off, &q, text, 10);
-    let before = extra_queries();
-    let on = run(&db, SelectiveMode::Lift, &q, text, 10);
-    assert_eq!(extra_queries(), before, "no extra query");
-    assert_eq!(on.probe.status, SelectiveStatus::NotSelective);
-    check_g1(&off, &on);
+    // Two remaining groups whose AND is empty, and one remaining group that
+    // matches nothing: either way the full AND is empty by containment.
+    for text in ["zelda walrus quokka", "zelda walrus"] {
+        let off = run(&db, SelectiveMode::Off, &q, text, 10);
+        for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+            let before = extra_queries();
+            let on = run(&db, mode, &q, text, 10);
+            assert_eq!(extra_queries(), before, "{mode:?} {text}: no extra query");
+            assert_eq!(
+                on.probe.status,
+                SelectiveStatus::NotSelective,
+                "{mode:?} {text}"
+            );
+            check_g1(&off, &on);
+        }
+    }
     // With the rule off, no extra query ever runs.
     let before = extra_queries();
     run(&db, SelectiveMode::Off, &q, "zelda zephyr quokka", 10);
@@ -450,9 +522,11 @@ fn an_injected_term_abstains() {
     let q = e0(16);
     let text = "flipkart team zephyr quokka";
     let off = run(&db, SelectiveMode::Off, &q, text, 10);
-    let on = run(&db, SelectiveMode::Lift, &q, text, 10);
-    assert_eq!(on.probe.status, SelectiveStatus::Injected);
-    check_g1(&off, &on);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let on = run(&db, mode, &q, text, 10);
+        assert_eq!(on.probe.status, SelectiveStatus::Injected, "{mode:?}");
+        check_g1(&off, &on);
+    }
 }
 
 #[test]
@@ -476,9 +550,11 @@ fn an_encrypted_store_never_triggers() {
     db.record_batch(&inputs).unwrap();
     let q = e0(16);
     let off = run(&db, SelectiveMode::Off, &q, "zephyr quokka", 10);
-    let on = run(&db, SelectiveMode::Lift, &q, "zephyr quokka", 10);
-    assert_eq!(on.probe.status, SelectiveStatus::FtsNotRun);
-    check_g1(&off, &on);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let on = run(&db, mode, &q, "zephyr quokka", 10);
+        assert_eq!(on.probe.status, SelectiveStatus::FtsNotRun, "{mode:?}");
+        check_g1(&off, &on);
+    }
 }
 
 #[test]
@@ -491,16 +567,18 @@ fn a_finite_lane_quota_keeps_the_invariants() {
     crate::engine::recall::QUOTA_TUNING_IN_THIS_THREAD.with(|c| *c.borrow_mut() = Some(quota));
     let (db, _) = and_store(16, 3, 23);
     let q = e0(16);
-    for text in ["zephyr quokka", "routine logistics"] {
-        let off = run(&db, SelectiveMode::Off, &q, text, 5);
-        let on = run(&db, SelectiveMode::Lift, &q, text, 5);
-        check_g1(&off, &on);
-        let again = run(&db, SelectiveMode::Lift, &q, text, 5);
-        assert_eq!(
-            q2(&on.results),
-            q2(&again.results),
-            "deterministic under a quota"
-        );
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        for text in ["zephyr quokka", "routine logistics"] {
+            let off = run(&db, SelectiveMode::Off, &q, text, 5);
+            let on = run(&db, mode, &q, text, 5);
+            check_g1(&off, &on);
+            let again = run(&db, mode, &q, text, 5);
+            assert_eq!(
+                q2(&on.results),
+                q2(&again.results),
+                "{mode:?}: deterministic under a quota"
+            );
+        }
     }
     crate::engine::recall::QUOTA_TUNING_IN_THIS_THREAD.with(|c| *c.borrow_mut() = None);
 }
@@ -541,16 +619,18 @@ fn deterministic_across_three_opens_with_tied_ranks() {
         db.search_state.load().vec_index.compact().unwrap();
     }
     let q = e0(16);
-    let mut seen: Vec<Vec<(String, u64, bool)>> = Vec::new();
-    for _ in 0..3 {
-        let db = YantrikDB::new(path, 16).unwrap();
-        let on = run(&db, SelectiveMode::Lift, &q, "zephyr quokka", 5);
-        assert_eq!(on.probe.status, SelectiveStatus::Triggered);
-        assert_eq!(on.results.iter().filter(|r| r.2).count(), 2);
-        seen.push(on.results);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let mut seen: Vec<Vec<(String, u64, bool)>> = Vec::new();
+        for _ in 0..3 {
+            let db = YantrikDB::new(path, 16).unwrap();
+            let on = run(&db, mode, &q, "zephyr quokka", 5);
+            assert_eq!(on.probe.status, SelectiveStatus::Triggered, "{mode:?}");
+            assert_eq!(on.results.iter().filter(|r| r.2).count(), 2, "{mode:?}");
+            seen.push(on.results);
+        }
+        assert_eq!(q2(&seen[0]), q2(&seen[1]), "{mode:?}");
+        assert_eq!(q2(&seen[1]), q2(&seen[2]), "{mode:?}");
     }
-    assert_eq!(q2(&seen[0]), q2(&seen[1]));
-    assert_eq!(q2(&seen[1]), q2(&seen[2]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -612,61 +692,183 @@ fn a_selective_match_outranks_a_higher_cosine_row_at_384_dims() {
 }
 
 #[test]
-fn a_lifted_row_writes_no_impression() {
+fn a_raised_row_writes_a_marked_impression() {
     for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
-        lifted_row_writes_no_impression(mode);
+        raised_row_writes_a_marked_impression(mode);
     }
 }
 
-fn lifted_row_writes_no_impression(mode: SelectiveMode) {
+fn recall_plain(db: &YantrikDB, q: &[f32], text: &str, top_k: usize) -> Vec<RecallResult> {
+    db.recall(
+        q,
+        top_k,
+        None,
+        None,
+        false,
+        true,
+        Some(text),
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+/// `(episode, weight_generation)` of every impression of `rid`, oldest first.
+fn impressions_of(db: &YantrikDB, rid: &str) -> Vec<(String, i64)> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(
+            "SELECT episode_id, weight_generation FROM recall_impressions \
+             WHERE rid = ?1 ORDER BY created_at, episode_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map(params![rid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+fn raised_row_writes_a_marked_impression(mode: SelectiveMode) {
     let (db, and_rids) = and_store(16, 1, 37);
     let q = e0(16);
     let _m = Mode::set(mode);
-    let results = db
-        .recall(
-            &q,
-            10,
-            None,
-            None,
-            false,
-            true,
-            Some("zephyr quokka"),
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-        )
-        .unwrap();
-    let lifted = results.iter().find(|r| r.rid == and_rids[0]).unwrap();
+    let results = recall_plain(&db, &q, "zephyr quokka", 10);
+    let raised = results.iter().find(|r| r.rid == and_rids[0]).unwrap();
     assert!(
-        lifted.why_retrieved.iter().any(|w| w == SELECTIVE_TAG),
+        raised.why_retrieved.iter().any(|w| w == SELECTIVE_TAG),
         "{mode:?}: the AND row carries the tag"
     );
-    let count = |rid: &str| -> i64 {
-        db.conn()
-            .query_row(
-                "SELECT COUNT(*) FROM recall_impressions WHERE rid = ?1",
-                params![rid],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(
-        count(&and_rids[0]),
-        0,
-        "{mode:?}: the lifted row has no impression"
-    );
-    let other = results.iter().find(|r| r.rid != and_rids[0]).unwrap();
-    assert_eq!(
-        count(&other.rid),
-        1,
-        "{mode:?}: untagged rows still write theirs"
-    );
+    let marker = crate::engine::impressions::SELECTIVE_MATCH_GENERATION;
+    let own = impressions_of(&db, &and_rids[0]);
+    assert_eq!(own.len(), 1, "{mode:?}: the raised row has one impression");
+    assert_eq!(own[0].1, marker, "{mode:?}: under the marker generation");
+    for other in results.iter().filter(|r| r.rid != and_rids[0]) {
+        let theirs = impressions_of(&db, &other.rid);
+        assert_eq!(theirs.len(), 1, "{mode:?}: untagged rows write theirs");
+        assert_ne!(theirs[0].1, marker, "{mode:?}: unmarked");
+        assert_eq!(theirs[0].0, own[0].0, "{mode:?}: one episode per recall");
+    }
+}
+
+/// Review finding: with no impression for a tagged row, a label on it bound
+/// to the rid's previous impression, from another query. Q1 serves the
+/// target untagged; Q2 serves it tagged; feedback must bind to Q2.
+#[test]
+fn feedback_on_a_raised_row_binds_to_the_recall_that_served_it() {
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let (db, and_rids) = and_store(16, 1, 41);
+        let target = &and_rids[0];
+        let q = e0(16);
+        let _m = Mode::set(mode);
+        let q1 = recall_plain(&db, &q, "quokka", 30);
+        let served = q1.iter().find(|r| &r.rid == target).expect("Q1 serves it");
+        assert!(
+            !served.why_retrieved.iter().any(|w| w == SELECTIVE_TAG),
+            "{mode:?}: Q1 (one keyword) never triggers"
+        );
+        let q2 = recall_plain(&db, &q, "zephyr quokka", 10);
+        let served = q2.iter().find(|r| &r.rid == target).expect("Q2 serves it");
+        assert!(
+            served.why_retrieved.iter().any(|w| w == SELECTIVE_TAG),
+            "{mode:?}: Q2 raises it"
+        );
+        let eps = impressions_of(&db, target);
+        assert_eq!(eps.len(), 2, "{mode:?}: one impression per recall");
+        let (q1_ep, q2_ep) = (eps[0].0.clone(), eps[1].0.clone());
+        assert_ne!(q1_ep, q2_ep);
+        db.recall_feedback(None, None, target, "irrelevant", None, None)
+            .unwrap();
+        let bound: Vec<(String, i64)> = {
+            let conn = db.conn();
+            let mut stmt = conn
+                .prepare("SELECT episode_id, polarity FROM ranking_labels WHERE rid = ?1")
+                .unwrap();
+            let rows = stmt
+                .query_map(params![target], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(
+            bound,
+            vec![(q2_ep.clone(), -1)],
+            "{mode:?}: the label binds to Q2's episode, not Q1's ({q1_ep})"
+        );
+    }
+}
+
+/// An unverified synthesis row with the highest cosine in the store. A lane
+/// still admits it to the pool (the lifecycle `retain` after the rule is
+/// what removes it), so it is present at the insertion point. It must
+/// neither set the reference nor move.
+#[test]
+fn an_unverified_synthesis_row_never_sets_the_reference() {
+    let (db, and_rids) = and_store(16, 1, 47);
+    let mut rng = SmallRng::seed_from_u64(4747);
+    let synth = db
+        .record_batch(&[input(
+            "a synthesis draft about the ledger",
+            0.9,
+            unit_with_cos(&mut rng, 0.99, 16),
+        )])
+        .unwrap()
+        .remove(0);
+    db.search_state.load().vec_index.compact().unwrap();
+    db.conn()
+        .execute(
+            "UPDATE memories SET synthesis_state = 'unverified' WHERE rid = ?1",
+            params![synth],
+        )
+        .unwrap();
+    db.scoring_cache
+        .write()
+        .get_mut(&synth)
+        .expect("cached")
+        .synthesis_state = Some("unverified".to_string());
+    let q = e0(16);
+    let off = run(&db, SelectiveMode::Off, &q, "zephyr quokka", 10);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        let on = run(&db, mode, &q, "zephyr quokka", 10);
+        assert_eq!(on.probe.status, SelectiveStatus::Triggered, "{mode:?}");
+        let values = if mode == SelectiveMode::Floor {
+            &on.probe.sims
+        } else {
+            &on.probe.before
+        };
+        let synth_value = values
+            .iter()
+            .find(|x| x.0 == synth)
+            .map(|x| f64::from_bits(x.1))
+            .expect("the unverified row is in the pool at the insertion point");
+        assert!(
+            !on.probe.eligible.contains(&synth),
+            "{mode:?}: and is ineligible"
+        );
+        assert!(
+            on.probe.reference.unwrap() < synth_value,
+            "{mode:?}: it would have been the reference"
+        );
+        let synth_after = on.probe.after.iter().find(|x| x.0 == synth).unwrap();
+        assert!(!synth_after.2, "{mode:?}: never tagged");
+        // check_g1 pins the reference to the best ELIGIBLE value.
+        check_g1(&off, &on);
+        assert!(
+            on.results.iter().all(|r| r.0 != synth),
+            "{mode:?}: retained out"
+        );
+        let tagged: Vec<&String> = on.results.iter().filter(|r| r.2).map(|r| &r.0).collect();
+        assert_eq!(tagged, vec![&and_rids[0]], "{mode:?}");
+    }
 }
 
 // ── a mounted pack ───────────────────────────────────────────────────
@@ -735,10 +937,12 @@ fn a_pack_row_is_never_the_reference_and_never_moves() {
     let mut host = YantrikDB::new(dir.join("host.db").to_str().unwrap(), 16).unwrap();
     host.set_embedder(Box::new(FixedEmbedder)).unwrap();
     let mut rng = SmallRng::seed_from_u64(43);
+    // A low cosine, so that both forms raise it: the floor's target is
+    // RHO_F x the best eligible (host) similarity.
     let mut inputs = vec![input(
         "zephyr quokka host record",
         0.5,
-        unit_with_cos(&mut rng, 0.25, 16),
+        unit_with_cos(&mut rng, 0.05, 16),
     )];
     for i in 0..20 {
         let c = rng.gen_range(0.2f32..0.5);
@@ -753,9 +957,18 @@ fn a_pack_row_is_never_the_reference_and_never_moves() {
     host.mount_pack(pack_path.to_str().unwrap()).unwrap();
     let q = e0(16);
     let off = run(&host, SelectiveMode::Off, &q, "zephyr quokka", 10);
-    let on = run(&host, SelectiveMode::Lift, &q, "zephyr quokka", 10);
-    assert_eq!(on.probe.status, SelectiveStatus::Triggered);
-    check_g1(&off, &on);
+    for mode in [SelectiveMode::Lift, SelectiveMode::Floor] {
+        pack_rows_stay_out_of_the_rule(&host, &off, mode, &rids[0]);
+    }
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn pack_rows_stay_out_of_the_rule(host: &YantrikDB, off: &Run, mode: SelectiveMode, target: &str) {
+    let q = e0(16);
+    let on = run(host, mode, &q, "zephyr quokka", 10);
+    assert_eq!(on.probe.status, SelectiveStatus::Triggered, "{mode:?}");
+    check_g1(off, &on);
     let pack_rids: Vec<&str> = on
         .explain
         .pool
@@ -770,16 +983,35 @@ fn a_pack_row_is_never_the_reference_and_never_moves() {
             "pack rows are ineligible"
         );
     }
-    // The host match rose, but only toward RHO x the best HOST score: had
+    // The pack rows out-rank every host row on both score and similarity,
+    // so check_g1's reference check above would fail if either set it.
+    let values = if mode == SelectiveMode::Floor {
+        &on.probe.sims
+    } else {
+        &on.probe.before
+    };
+    let pack_best = values
+        .iter()
+        .filter(|(r, _)| pack_rids.contains(&r.as_str()))
+        .map(|(_, v)| f64::from_bits(*v))
+        .fold(f64::MIN, f64::max);
+    assert!(
+        on.probe.reference.unwrap() < pack_best,
+        "{mode:?}: a pack row would have been a higher reference"
+    );
+    // The host match rose, but only toward RHO x the best HOST value: had
     // the pack row been the reference it would now lead the pack row.
     let pos = |rid: &str| on.results.iter().position(|r| r.0 == rid);
-    let target = pos(&rids[0]).expect("the host match is returned");
-    assert!(on.results[target].2, "the host match is tagged");
-    let before = off.probe.before.iter().find(|x| x.0 == rids[0]).unwrap().1;
-    let after = on.probe.after.iter().find(|x| x.0 == rids[0]).unwrap().1;
+    let target_pos = pos(target).expect("the host match is returned");
+    assert!(
+        on.results[target_pos].2,
+        "{mode:?}: the host match is tagged"
+    );
+    let before = off.probe.before.iter().find(|x| x.0 == target).unwrap().1;
+    let after = on.probe.after.iter().find(|x| x.0 == target).unwrap().1;
     assert!(
         f64::from_bits(after) > f64::from_bits(before),
-        "the host match rose"
+        "{mode:?}: the host match rose"
     );
     let best_pack = on
         .results
@@ -787,9 +1019,7 @@ fn a_pack_row_is_never_the_reference_and_never_moves() {
         .position(|r| pack_rids.contains(&r.0.as_str()))
         .expect("a pack row is returned");
     assert!(
-        best_pack < target,
-        "the pack row still leads the lifted host row"
+        best_pack < target_pos,
+        "{mode:?}: the pack row still leads the raised host row"
     );
-    drop(host);
-    let _ = std::fs::remove_dir_all(&dir);
 }
