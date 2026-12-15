@@ -250,6 +250,15 @@ pub enum YantrikDbError {
     #[error("cannot seal pack to {path}: the file already exists")]
     PackDestinationExists { path: String },
 
+    /// **Backup.** The destination already exists; backup never overwrites it.
+    #[error("cannot write backup to {path}: the file already exists")]
+    BackupDestinationExists { path: String },
+
+    /// **Backup.** Snapshot validation or file installation failed; the
+    /// temporary file was cleaned up and the destination is untouched.
+    #[error("backup to {path} failed: {reason}")]
+    BackupFailed { path: String, reason: String },
+
     /// **Packs.** The constitution exceeds its token budget. Enforced at
     /// seal time — where the author can still fix it — because every
     /// constitution rule costs tokens on every turn of every consumer,
