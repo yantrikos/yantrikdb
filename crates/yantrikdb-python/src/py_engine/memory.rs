@@ -310,11 +310,11 @@ impl PyYantrikDB {
         // 0.13 token diet. `snippets=True` replaces each long result's
         // text with its matched window (engine-computed `best_span`),
         // with `…` markers and a why_retrieved stamp carrying the
-        // original coordinates. `min_score_ratio=r` drops trailing
-        // results scoring below `r * top_score` — top_k becomes a
-        // ceiling, not a quota, so agents stop paying for
-        // below-the-cliff noise. Both default OFF (byte-identical
-        // behavior for existing callers).
+        // original coordinates. `min_score_ratio=r` filters on `score`
+        // (relevance before MMR), dropping any result below `r * top_score`
+        // — including one from the middle of an MMR list; top_k becomes a
+        // ceiling, not a quota. Both default OFF (byte-identical behavior
+        // for existing callers).
         snippets: bool,
         min_score_ratio: Option<f64>,
         // #149 phase 2: valid-time bounds (epoch seconds). FILTER-FIRST —

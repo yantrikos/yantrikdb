@@ -275,6 +275,7 @@ mod tests {
             importance: 0.5,
             valence: 0.0,
             score,
+            rank_score: score,
             scores: ScoreBreakdown {
                 similarity: sim,
                 decay: 0.0,

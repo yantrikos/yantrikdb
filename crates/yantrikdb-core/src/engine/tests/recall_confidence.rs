@@ -295,9 +295,10 @@ fn recall_order_invalid_string_returns_invalid_input_error() {
 
 #[test]
 fn recall_default_order_is_relevance_unchanged() {
-    // Issue #46: passing None for `order` must NOT change the existing
-    // relevance-based behaviour. The first result's score must be >= the
-    // last result's score (monotone non-increasing on score).
+    // Issue #46/#307: passing None for `order` keeps the default engine order
+    // (MMR selection order when the pool reaches the gate, otherwise rank_cmp
+    // order). `rank_score` is non-increasing at 1e-6 tolerance; `score` is
+    // pre-diversity relevance and is not required to be monotone.
     let db = YantrikDB::new(":memory:", 8).unwrap();
     let _rids = seed_for_certainty_test(&db, 5);
 
@@ -329,11 +330,112 @@ fn recall_default_order_is_relevance_unchanged() {
     );
     for w in results.windows(2) {
         assert!(
-            w[0].score >= w[1].score,
-            "default order must be score-desc (relevance); got [{}, {}]",
-            w[0].score,
-            w[1].score,
+            w[0].rank_score + 1e-6 >= w[1].rank_score,
+            "default order must be rank_score-non-increasing; got [{}, {}]",
+            w[0].rank_score,
+            w[1].rank_score,
         );
+    }
+    // Five records cannot reach the MMR gate (max(20, 3*top_k)); without MMR
+    // rank_score equals score.
+    for r in &results {
+        assert_eq!(r.rank_score, r.score);
+    }
+}
+
+#[test]
+fn rank_score_explains_mmr_order_on_a_pool_that_reaches_the_gate() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let q = vec_seed(1.0, 8);
+    for i in 0..30usize {
+        let mut emb = q.clone();
+        let dim = i % 8;
+        let sign = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        emb[dim] += sign * (0.25 + 0.06 * (i / 8) as f32);
+        let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in emb.iter_mut() {
+            *x /= norm;
+        }
+        db.record(
+            &format!("mmr rank test memory {i}"),
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &emb,
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    }
+    let results = db
+        .recall(
+            &q,
+            5,
+            None,
+            None,
+            false,
+            false,
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some("relevance"),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(results.len() >= 2);
+    for w in results.windows(2) {
+        assert!(
+            w[0].rank_score + 1e-6 >= w[1].rank_score,
+            "rank_score must be non-increasing: [{}, {}]",
+            w[0].rank_score,
+            w[1].rank_score
+        );
+    }
+    let diversifies = results
+        .windows(2)
+        .any(|w| w[1].score > w[0].score + 1e-9 && w[0].rank_score + 1e-9 >= w[1].rank_score);
+    assert!(
+        diversifies,
+        "fixture must show a score-rise/rank_score-fall pair: {:?}",
+        results
+            .iter()
+            .map(|r| (r.score, r.rank_score))
+            .collect::<Vec<_>>()
+    );
+    // Below the gate (`top_k = 30`, pool 30 < max(20, 3*30)): rank_score == score.
+    let no_mmr = db
+        .recall(
+            &q,
+            30,
+            None,
+            None,
+            false,
+            false,
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some("relevance"),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!no_mmr.is_empty());
+    for r in &no_mmr {
+        assert_eq!(r.rank_score, r.score, "below MMR gate rank_score == score");
     }
 }
 

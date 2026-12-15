@@ -133,6 +133,7 @@ mod tests {
             importance: 0.5,
             valence: 0.0,
             score: 0.5,
+            rank_score: 0.5,
             scores: ScoreBreakdown {
                 similarity: 0.5,
                 decay: 0.0,

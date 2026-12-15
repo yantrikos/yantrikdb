@@ -704,3 +704,16 @@ A measurement paper at 5K-skill scale: token cost vs filesystem catalogs (with t
 Apache-2.0. See [LICENSE](LICENSE) for the full text.
 
 The [MCP server](https://github.com/yantrikos/yantrikdb-mcp) is MIT-licensed.
+
+## Result order and scores
+
+`recall` / `recall_text` with the default `order="relevance"` return results
+in MMR selection order, not score-descending. Each hit has two numbers:
+`score` is relevance before the diversity pass; `rank_score` is the
+diversity-adjusted selection value (`score - ((1-lambda)/lambda)*max_sim`,
+lambda 0.9; equal to `score` for the first pick and whenever nothing was
+penalised, and non-increasing down the list). Presentation orders
+(`certainty`, `recency`, `first_mention`), `recall_with_links`, rerank and
+novelty selection reorder afterwards and set `rank_score = score`.
+`min_score_ratio` filters on `score` and can drop a row from the middle of
+the list; `rank_score` is only comparable within one result list.

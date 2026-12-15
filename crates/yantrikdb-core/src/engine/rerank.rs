@@ -617,6 +617,9 @@ impl YantrikDB {
         if recall_order == RecallOrder::FirstMention {
             apply_first_mention_order(&mut results);
         }
+        for r in &mut results {
+            r.rank_score = r.score;
+        }
 
         report.hits = results
             .iter()
