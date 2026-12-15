@@ -2400,9 +2400,9 @@ impl YantrikDB {
                                 )
                             };
 
-                            // The seen-set. Without the dedup knob it is the
-                            // historical snapshot, taken once before the loop
-                            // and never updated, so a rid matching two anchor
+                            // The seen-set. With YANTRIKDB_PHASE25_DEDUP=off it is
+                            // the old snapshot, taken once before the loop and
+                            // never updated, so a rid matching two anchor
                             // groups is pushed twice (DESIGN 2026-12-15, 3.5.1).
                             let phase25_dedup = phase25_dedup_enabled();
                             let mut existing_fts: std::collections::HashSet<String> =
