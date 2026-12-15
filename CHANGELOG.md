@@ -8,6 +8,70 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Upgrade notes
+
+- Recall scores and order change only on queries where the selective-match
+  rule fires (see Changed); on every other query the rule changes nothing.
+  `YANTRIKDB_SELECTIVE_MATCH=off` restores 0.30.0 scoring at the next
+  process start. No schema change, no stored state, no new API parameter,
+  no change to `RecallResult`.
+- On queries where the rule fires, also:
+  - the touched rows carry the `why_retrieved` tag `selective_and_match`
+    and write no recall impression;
+  - the confidence in `recall_with_response` and the demand ledger read
+    differently: confidence uses the first row's similarity, which is lower
+    when a low-cosine exact match leads, and demand records the best score,
+    which can be higher;
+  - the Python binding's `min_score_ratio` sets its cut from untagged rows
+    only, and does not trim a result made only of tagged rows.
+- `recall_explained` reports a `selective_match` lane on every call while
+  the rule is on, and the tuning fingerprint gains `selective=(...)` and
+  `pfilter=...`.
+
+### Added
+
+- `YANTRIKDB_PERSON_FILTER` (default `on`, today's behaviour). `off` keeps
+  the user's full FTS keyword list instead of dropping words of entities
+  typed `person`. Measured and kept on: turning it off cost literal lookups
+  on bundled-64 stores.
+- `YANTRIKDB_SELECTIVE_MATCH` (`floor` | `off` | `lift`) and
+  `YANTRIKDB_SELECTIVE_MATCH_RHO` (defaults 1.30 for `floor`, 1.05 for
+  `lift`), both in the tuning fingerprint.
+- The `why_retrieved` tag `selective_and_match` on every row the rule
+  touched, and a `selective_match` lane in `recall_explained`: mode, AND
+  count, trigger or abstention reason, rows matched, the reference score
+  and each tagged row's score delta.
+
+### Changed
+
+- **Recall's selective-match floor.** When the user's own keyword groups
+  (two or more) match 1 to 4 records together, those records, if already
+  candidates, are floored relative to the query's top score: their
+  relevance is raised toward 1.30 times the best eligible similarity,
+  in proportion to their keyword strength, and their score becomes the
+  larger of the old score and the composite at that relevance. At most
+  four rows per query move, none moves down, and no candidate is added.
+  When the person-name filter has shortened the keyword list, the rule
+  uses one extra AND query over every word the user typed. On by default;
+  `YANTRIKDB_SELECTIVE_MATCH=off` turns it off, and `lift` selects the
+  alternative form for experiments (it failed a labelled-question gate on
+  bundled-64 stores). Measured on a copy of a production store, 600
+  literal-lookup probes per store, hit@1:
+  - MiniLM-384: 0.9317 -> 0.9783;
+  - potion-8M-256: 0.910 -> 0.975;
+  - bundled potion-2M-64: 0.792 -> 0.980.
+
+  Labelled questions, paraphrases, the reranked path and LongMemEval-S were
+  neutral within their gates (the largest change was labelled MRR@10
+  -0.0010 on bundled-64). Recall latency stayed within 1% (p50 +0.89%,
+  p95 +0.12%).
+
+- `tuning_fingerprint()` now also records the keyword-boost override, the
+  lane quotas and the phase 2.5 switch, so runs with different settings no
+  longer share a fingerprint.
+- Comments that said the keyword boost had been removed are corrected; the
+  boost is live and its weight is documented with the dose curve behind it.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
@@ -21,14 +85,6 @@ this file up to date; contributors are welcome to add an entry under
 - **`relationship_insight` finds hubs it used to miss (#431, #432).** It
   limited its candidate query to 10 rows before filtering entities, so ten
   id-like hubs could hide a real one ranked below them.
-
-### Changed
-
-- `tuning_fingerprint()` now also records the keyword-boost override, the
-  lane quotas and the phase 2.5 switch, so runs with different settings no
-  longer share a fingerprint.
-- Comments that said the keyword boost had been removed are corrected; the
-  boost is live and its weight is documented with the dose curve behind it.
 
 ## 0.30.0 — 2026-12-15
 
