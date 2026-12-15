@@ -32,7 +32,10 @@
 //! per-stage, per-MMR-step, bit-level view, and its env-var interface
 //! is a stable contract: `YANTRIKDB_CAPTURE=<dir>` → JSONL per pid,
 //! stage names hnsw_pool / lex_by_rid / scored_pre_reserve /
-//! pool_post_reserve_sorted / mmr_step / final.
+//! pool_post_reserve_sorted / mmr_step / final. With the selective-match
+//! rule on (`YANTRIKDB_SELECTIVE_MATCH`), two more: scored_pre_selective
+//! (the pool entering the rule) and selective (its decision and deltas);
+//! scored_pre_reserve is then the pool after it.
 
 use std::fs::OpenOptions;
 use std::io::Write;

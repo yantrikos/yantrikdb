@@ -60,6 +60,49 @@
 
 use std::sync::OnceLock;
 
+/// Which form of the selective-match rule runs (`YANTRIKDB_SELECTIVE_MATCH`).
+/// See `engine/selective.rs` and DESIGN 2026-12-15, 3.2-3.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectiveMode {
+    /// 0.30.0 scoring: the rule never runs. The default until gated, and the
+    /// rollback.
+    Off,
+    /// Score-unit lift toward `RHO x` the query's best score (primary).
+    Lift,
+    /// Cosine-unit floor through the composite (fallback).
+    Floor,
+}
+
+impl SelectiveMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Lift => "lift",
+            Self::Floor => "floor",
+        }
+    }
+
+    /// `lift` or `floor` (any case) selects that form; anything else,
+    /// including unset or a typo, is `off`. A typo must never turn a scoring
+    /// change on.
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("lift") => Self::Lift,
+            Some("floor") => Self::Floor,
+            _ => Self::Off,
+        }
+    }
+
+    /// The pre-registered multiplier for each form: 1.05 for the lift, 1.30
+    /// for the floor. Frozen on 2026-12-15 before any engine gate ran.
+    pub fn default_rho(self) -> f64 {
+        match self {
+            Self::Floor => 1.30,
+            _ => 1.05,
+        }
+    }
+}
+
 /// All runtime-tunable retrieval parameters, with the historical constants as
 /// defaults so behaviour is unchanged unless something is explicitly set.
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +303,19 @@ pub struct Tuning {
     /// duplicate existed (DESIGN 2026-12-15, 3.5.1; gated as arm D1, which
     /// changed no final result on any of the gate populations).
     pub phase25_dedup: bool,
+
+    /// The selective-match rule (`YANTRIKDB_SELECTIVE_MATCH` = `off` | `lift`
+    /// | `floor`, default `off`). When the query's AND search over two or
+    /// more user-typed keyword groups returns 1 to 4 records, those records
+    /// (already candidates) move toward the front in proportion to their
+    /// lexical strength. Score-only; at most four rows per query change.
+    /// `off` restores 0.30.0 scoring at the next process start.
+    pub selective_match: SelectiveMode,
+    /// The rule's multiplier (`YANTRIKDB_SELECTIVE_MATCH_RHO`; unset or
+    /// non-positive takes the mode's pre-registered default, 1.05 for `lift`
+    /// and 1.30 for `floor`). An experiment parameter, stamped in the
+    /// fingerprint.
+    pub selective_match_rho: f64,
 }
 
 impl Default for Tuning {
@@ -294,6 +350,8 @@ impl Default for Tuning {
             fallback_strict: true,
             namespace_lane_max: 100_000,
             phase25_dedup: true,
+            selective_match: SelectiveMode::Off,
+            selective_match_rho: SelectiveMode::Off.default_rho(),
         }
     }
 }
@@ -368,6 +426,20 @@ impl Tuning {
                 std::env::var("YANTRIKDB_PHASE25_DEDUP").ok().as_deref(),
                 d.phase25_dedup,
             ),
+            selective_match: SelectiveMode::parse(
+                std::env::var("YANTRIKDB_SELECTIVE_MATCH").ok().as_deref(),
+            ),
+            selective_match_rho: {
+                let mode = SelectiveMode::parse(
+                    std::env::var("YANTRIKDB_SELECTIVE_MATCH").ok().as_deref(),
+                );
+                let rho = env_f64("YANTRIKDB_SELECTIVE_MATCH_RHO", -1.0);
+                if rho > 0.0 {
+                    rho
+                } else {
+                    mode.default_rho()
+                }
+            },
         }
     }
 
@@ -404,7 +476,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={}",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={} selective=({},{:.3})",
             self.policy_budget,
             f,
             i,
@@ -439,6 +511,8 @@ impl Tuning {
             self.quota_graph,
             self.quota_exploration,
             if self.phase25_dedup { "on" } else { "off" },
+            self.selective_match.as_str(),
+            self.selective_match_rho,
         )
     }
 }
@@ -598,6 +672,7 @@ mod tests {
         assert!(s.contains("kb=learned"));
         assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
         assert!(s.contains("p25dedup=on"));
+        assert!(s.contains("selective=(off,1.050)"));
     }
 
     #[test]
@@ -616,6 +691,14 @@ mod tests {
                 phase25_dedup: false,
                 ..Tuning::default()
             },
+            Tuning {
+                selective_match: SelectiveMode::Lift,
+                ..Tuning::default()
+            },
+            Tuning {
+                selective_match_rho: 1.30,
+                ..Tuning::default()
+            },
         ];
         for v in variants {
             assert_ne!(
@@ -624,6 +707,25 @@ mod tests {
                 "{v:?} left the fingerprint unchanged"
             );
         }
+    }
+
+    #[test]
+    fn the_selective_mode_parses_only_its_two_forms() {
+        assert_eq!(SelectiveMode::parse(Some("lift")), SelectiveMode::Lift);
+        assert_eq!(SelectiveMode::parse(Some(" FLOOR ")), SelectiveMode::Floor);
+        for off in [
+            None,
+            Some("off"),
+            Some("on"),
+            Some("1"),
+            Some("lfit"),
+            Some(""),
+        ] {
+            assert_eq!(SelectiveMode::parse(off), SelectiveMode::Off, "{off:?}");
+        }
+        assert_eq!(SelectiveMode::Lift.default_rho(), 1.05);
+        assert_eq!(SelectiveMode::Floor.default_rho(), 1.30);
+        assert_eq!(Tuning::default().selective_match, SelectiveMode::Off);
     }
 
     #[test]

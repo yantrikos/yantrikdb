@@ -85,6 +85,12 @@ impl YantrikDB {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for (rank, r) in results.iter().enumerate() {
+            // A selective-match row's score is not a function of the features
+            // this ledger stores, so the learner could only replay it wrongly
+            // (DESIGN 2026-12-15, 3.6.5). It writes no impression.
+            if crate::engine::selective::is_tagged(r) {
+                continue;
+            }
             let keyword_boosted = r
                 .why_retrieved
                 .iter()

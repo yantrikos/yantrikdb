@@ -76,6 +76,7 @@ mod reextract_entities;
 mod replication_api;
 mod rerank;
 mod ryw_visibility;
+mod selective_match;
 mod source_turn_columns;
 mod sqlite_cache;
 #[cfg(feature = "bundled-embedder")]
