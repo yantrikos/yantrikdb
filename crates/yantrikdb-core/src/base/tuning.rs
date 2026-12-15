@@ -243,6 +243,19 @@ pub struct Tuning {
     /// back starved (`YANTRIKDB_NAMESPACE_LANE_MAX`, default 100,000; 0
     /// turns the lane off). See recall.rs Step 2.65 and #414.
     pub namespace_lane_max: usize,
+
+    /// Deduplicate the phase 2.5 per-keyword anchor scan
+    /// (`YANTRIKDB_PHASE25_DEDUP`, default off until gated; `on`, `1`,
+    /// `true`, `yes` turns it on).
+    ///
+    /// The scan's "already seen" set was a snapshot taken before its
+    /// per-group loop and never updated, and the FTS-sourced admission did
+    /// not deduplicate either, so a record matching two anchor groups that
+    /// the vector lane had not found was scored, and entered the pool,
+    /// twice. On turns the seen-set into a running set and deduplicates the
+    /// admission list. Results can change only on a query where such a
+    /// duplicate existed (DESIGN 2026-12-15, 3.5.1; gated as arm D1).
+    pub phase25_dedup: bool,
 }
 
 impl Default for Tuning {
@@ -276,6 +289,7 @@ impl Default for Tuning {
             fallback_cap: 256,
             fallback_strict: true,
             namespace_lane_max: 100_000,
+            phase25_dedup: false,
         }
     }
 }
@@ -346,6 +360,10 @@ impl Tuning {
             ),
             namespace_lane_max: env_f64("YANTRIKDB_NAMESPACE_LANE_MAX", d.namespace_lane_max as f64)
                 .clamp(0.0, 1e12) as usize,
+            phase25_dedup: parse_switch(
+                std::env::var("YANTRIKDB_PHASE25_DEDUP").ok().as_deref(),
+                d.phase25_dedup,
+            ),
         }
     }
 

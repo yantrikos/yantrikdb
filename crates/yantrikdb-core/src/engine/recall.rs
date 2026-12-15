@@ -119,6 +119,23 @@ fn rid_rank_row(row: &rusqlite::Row) -> rusqlite::Result<(String, f64)> {
     Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The test stand-in for `YANTRIKDB_PHASE25_DEDUP`: the tuning is read
+    /// once per process, so a test sets the switch for its own thread here.
+    pub(crate) static PHASE25_DEDUP_IN_THIS_THREAD: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether the phase 2.5 anchor scan deduplicates (`YANTRIKDB_PHASE25_DEDUP`).
+fn phase25_dedup_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PHASE25_DEDUP_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::base::tuning::tuning().phase25_dedup
+}
+
 /// Simple English suffix stripping for FTS5 query expansion.
 ///
 /// Returns a stem suitable for FTS5 prefix matching (e.g., "reading" → "read",
@@ -2380,7 +2397,12 @@ impl YantrikDB {
                                 )
                             };
 
-                            let existing_fts: std::collections::HashSet<String> =
+                            // The seen-set. Without the dedup knob it is the
+                            // historical snapshot, taken once before the loop
+                            // and never updated, so a rid matching two anchor
+                            // groups is pushed twice (DESIGN 2026-12-15, 3.5.1).
+                            let phase25_dedup = phase25_dedup_enabled();
+                            let mut existing_fts: std::collections::HashSet<String> =
                                 fts_rids.iter().cloned().collect();
 
                             for group in &keyword_groups {
@@ -2422,7 +2444,11 @@ impl YantrikDB {
 
                                 for (rid, rank) in anchor_hits {
                                     lex_ranked.push((rid.clone(), rank));
-                                    if !existing_fts.contains(&rid) {
+                                    if phase25_dedup {
+                                        if existing_fts.insert(rid.clone()) {
+                                            fts_rids.push(rid);
+                                        }
+                                    } else if !existing_fts.contains(&rid) {
                                         fts_rids.push(rid);
                                     }
                                 }
@@ -2462,10 +2488,17 @@ impl YantrikDB {
                         // Add new FTS candidates not already in the pool
                         let existing_rids: std::collections::HashSet<String> =
                             scored.iter().map(|r| r.rid.clone()).collect();
-                        let new_fts_rids: Vec<String> = fts_rids
+                        let mut new_fts_rids: Vec<String> = fts_rids
                             .into_iter()
                             .filter(|r| !existing_rids.contains(r))
                             .collect();
+                        if phase25_dedup_enabled() {
+                            // First occurrence wins, so the order of every
+                            // rid that was not a duplicate is unchanged.
+                            let mut seen: std::collections::HashSet<String> =
+                                std::collections::HashSet::with_capacity(new_fts_rids.len());
+                            new_fts_rids.retain(|r| seen.insert(r.clone()));
+                        }
 
                         if !new_fts_rids.is_empty() {
                             let rid_refs: Vec<&str> =
