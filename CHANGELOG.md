@@ -8,10 +8,64 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.30.0 — 2026-12-15
+
+### Upgrade notes
+
+- Schema unchanged (v56). Rolling back to 0.29.0 opens the same store.
+- Rust API:
+  - `YantrikDbError` gains `LinkedRecordDeferredDuringReembed`, so an
+    exhaustive `match` needs a new arm.
+  - `SubstitutionCategory` gains the public fields `effective_mode` and
+    `mode_source`; code that builds it with a struct literal must set them.
+  - New: `fact_keys`, `FactKeyListing`, `FactKeyHeads`, `FactKeyHead`,
+    `FACT_KEYS_MAX_LIMIT`, `fact_key::normalize_fact_key_prefix`.
+- Behaviour: `record_with_links` is now all-or-nothing; a refused link no
+  longer leaves its record behind.
+
+### Fixed
+
+- **`record_with_links` commits the record and its links in one transaction
+  (#423, #424).** It used to commit the record, then insert each link
+  separately, so a link the engine refused (for example a `supersedes` link to
+  a record that already has an active successor) raised an error but left the
+  new record behind as a second current version of its fact, surviving a
+  reopen. The links, their oplog entries and the entity work now go in the
+  record's own transaction: if any link fails, nothing is committed and the
+  reserved vector slot is released. Contributed by @anesthetised with a
+  forced-failure test that checks every table, the vector index, pending work
+  and fact heads.
+  - During a re-embedding cutover, a call with links now returns the new
+    non-retryable `LinkedRecordDeferredDuringReembed` instead of queueing a
+    record that would land without its links. A call with no links behaves as
+    `record()` does.
+  - `record_with_links_partial` keeps its contract (the record commits first,
+    then per-link outcomes).
+- **`fact_key_heads` no longer walks the whole namespace (#425).** Its
+  `ORDER BY created_at` led SQLite to use `idx_memories_source_turn`
+  (namespace, created_at, …) and scan every row of the namespace instead of
+  the v56 `idx_memories_fact_key` partial index, so a named-fact lookup
+  slowed as the store grew: 46-52 ms at 6,300 records against 0.03 ms
+  through the right index, measured on a synthetic store with engine 0.28.0.
+  The statement now pins the index (`INDEXED BY`), and the plan test plans
+  the exact statement the engine runs; the old test planned a shorter query
+  without the `ORDER BY` and could not see the problem.
+- **`substitution_categories()` reports the mode the conflict scan applies
+  (#312).** Since 0.29.0 (#417) the relation registry decides each seeded
+  category's mode, so the eight seeds conflict only under a relation
+  (`relational`) while the stored `conflict_mode` column still says
+  `exclusive`. The listing showed only the column, so it reported a mode that
+  was not the one running. Each category now also carries `effective_mode`
+  (`exclusive`, `relational`, or `multi` for never) and `mode_source`
+  (`registry` or `stored`). One function decides the mode for both the scan
+  and the listing, so they cannot disagree. `conflict_mode` keeps its
+  meaning (the stored value). Rust: `SubstitutionCategory` gains two public
+  fields.
+
 ### Added
 
 - **`fact_keys(namespace, prefix, limit)`: enumerate named facts by key
-  prefix.** Read-only. Returns every named fact in the namespace whose key
+  prefix (#427).** Read-only. Returns every named fact in the namespace whose key
   starts with `prefix`, in ascending key order, each with its current
   version(s) as `fact_key_heads` defines them (active, not the target of a
   selected active `supersedes` link), newest first, and each head's rid,
@@ -31,32 +85,6 @@ this file up to date; contributors are welcome to add an entry under
   `fact_key_heads`) plans as `SEARCH m USING INDEX idx_memories_source_turn
   (namespace=?)` and fails it. Built for the working-set capsule in the MCP
   server, which renders current state from the heads under `work/`.
-
-### Fixed
-
-- **`substitution_categories()` reports the mode the conflict scan applies
-  (#312).** Since 0.29.0 (#417) the relation registry decides each seeded
-  category's mode, so the eight seeds conflict only under a relation
-  (`relational`) while the stored `conflict_mode` column still says
-  `exclusive`. The listing showed only the column, so it reported a mode that
-  was not the one running. Each category now also carries `effective_mode`
-  (`exclusive`, `relational`, or `multi` for never) and `mode_source`
-  (`registry` or `stored`). One function decides the mode for both the scan
-  and the listing, so they cannot disagree. `conflict_mode` keeps its
-  meaning (the stored value). Rust: `SubstitutionCategory` gains two public
-  fields.
-
-### Fixed
-
-- **`fact_key_heads` no longer walks the whole namespace.** Its
-  `ORDER BY created_at` led SQLite to use `idx_memories_source_turn`
-  (namespace, created_at, …) and scan every row of the namespace instead of
-  the v56 `idx_memories_fact_key` partial index, so a named-fact lookup
-  slowed as the store grew: 46-52 ms at 6,300 records against 0.03 ms
-  through the right index, measured on a synthetic store with engine 0.28.0.
-  The statement now pins the index (`INDEXED BY`), and the plan test plans
-  the exact statement the engine runs; the old test planned a shorter query
-  without the `ORDER BY` and could not see the problem.
 
 ## 0.29.0 — 2026-12-14
 
