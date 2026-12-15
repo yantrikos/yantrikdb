@@ -414,13 +414,26 @@ impl PyYantrikDB {
                 // max-scoring result passes its own floor whenever
                 // scores are non-negative (the practical case); if the
                 // floor would somehow orphan everything, trim nothing.
-                let max_score = results
-                    .iter()
-                    .map(|r| r.score)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let floor = max_score * ratio;
-                if results.iter().any(|r| r.score >= floor) {
-                    results.retain(|r| r.score >= floor);
+                //
+                // The floor is set by rows WITHOUT the selective-match tag
+                // (engine/selective.rs): a lifted row's score is not on the
+                // composite's scale, so letting it set the floor would trim
+                // rows the lift never touched. A result made only of tagged
+                // rows is not trimmed. With the rule off no row carries the
+                // tag and this is the historical floor.
+                let tagged = |r: &yantrikdb_core::RecallResult| {
+                    r.why_retrieved.iter().any(|w| w == "selective_and_match")
+                };
+                if results.iter().any(|r| !tagged(r)) {
+                    let max_score = results
+                        .iter()
+                        .filter(|r| !tagged(r))
+                        .map(|r| r.score)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let floor = max_score * ratio;
+                    if results.iter().any(|r| r.score >= floor) {
+                        results.retain(|r| r.score >= floor);
+                    }
                 }
             }
         }
