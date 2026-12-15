@@ -8,6 +8,28 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- **Recall no longer scores a keyword-lane record twice.** The phase 2.5
+  per-keyword anchor scan took its "already seen" set as a snapshot and
+  never updated it, so a record that matched two anchor groups and was not
+  found by the vector lane entered the candidate pool twice. The scan now
+  keeps a running seen-set and deduplicates what it admits. Measured on a
+  copy of a production store across three embedders, the labelled
+  questions, LongMemEval-S and 900 literal and identifier probes, it changed
+  no final result. `YANTRIKDB_PHASE25_DEDUP=off` restores the old behaviour.
+- **`relationship_insight` finds hubs it used to miss (#431, #432).** It
+  limited its candidate query to 10 rows before filtering entities, so ten
+  id-like hubs could hide a real one ranked below them.
+
+### Changed
+
+- `tuning_fingerprint()` now also records the keyword-boost override, the
+  lane quotas and the phase 2.5 switch, so runs with different settings no
+  longer share a fingerprint.
+- Comments that said the keyword boost had been removed are corrected; the
+  boost is live and its weight is documented with the dose curve behind it.
+
 ## 0.30.0 — 2026-12-15
 
 ### Upgrade notes

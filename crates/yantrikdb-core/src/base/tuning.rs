@@ -248,8 +248,8 @@ pub struct Tuning {
     pub namespace_lane_max: usize,
 
     /// Deduplicate the phase 2.5 per-keyword anchor scan
-    /// (`YANTRIKDB_PHASE25_DEDUP`, default off until gated; `on`, `1`,
-    /// `true`, `yes` turns it on).
+    /// (`YANTRIKDB_PHASE25_DEDUP`, default on; `off`, `0`, `false`, `no`
+    /// restores the pre-0.31 behaviour).
     ///
     /// The scan's "already seen" set was a snapshot taken before its
     /// per-group loop and never updated, and the FTS-sourced admission did
@@ -257,7 +257,8 @@ pub struct Tuning {
     /// the vector lane had not found was scored, and entered the pool,
     /// twice. On turns the seen-set into a running set and deduplicates the
     /// admission list. Results can change only on a query where such a
-    /// duplicate existed (DESIGN 2026-12-15, 3.5.1; gated as arm D1).
+    /// duplicate existed (DESIGN 2026-12-15, 3.5.1; gated as arm D1, which
+    /// changed no final result on any of the gate populations).
     pub phase25_dedup: bool,
 }
 
@@ -292,7 +293,7 @@ impl Default for Tuning {
             fallback_cap: 256,
             fallback_strict: true,
             namespace_lane_max: 100_000,
-            phase25_dedup: false,
+            phase25_dedup: true,
         }
     }
 }
@@ -596,7 +597,7 @@ mod tests {
         assert!(s.contains("fallback=(cap256,stricton) nslane=100000"));
         assert!(s.contains("kb=learned"));
         assert!(s.contains("quota=[v1.000,l1.000,c1.000,g1.000,e1.000]"));
-        assert!(s.contains("p25dedup=off"));
+        assert!(s.contains("p25dedup=on"));
     }
 
     #[test]
@@ -612,7 +613,7 @@ mod tests {
                 ..Tuning::default()
             },
             Tuning {
-                phase25_dedup: true,
+                phase25_dedup: false,
                 ..Tuning::default()
             },
         ];
