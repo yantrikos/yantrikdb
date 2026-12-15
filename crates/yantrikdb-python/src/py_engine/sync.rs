@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 type PyObject = pyo3::Py<pyo3::PyAny>;
 
 use crate::py_types::*;
@@ -744,6 +744,24 @@ impl PyYantrikDB {
         let events = events_from_py(events)?;
         let namespace = scoped_namespace(namespace).to_string();
         Self::detached(slf, move |db| db.observe_batch_in(&namespace, events))
+    }
+
+    /// Read-only derived-support traversal (#88). Returns a list of dicts
+    /// `{class, derived_id, support_total, support_surviving}` for every
+    /// derived object resting on `rid`. No delete cascade or status change.
+    fn derived_support(slf: &Bound<'_, Self>, rid: &str) -> PyResult<PyObject> {
+        let py = slf.py();
+        let rows = Self::detached(slf, |db| db.derived_support(rid))?;
+        let out = PyList::empty(py);
+        for row in rows {
+            let d = PyDict::new(py);
+            d.set_item("class", row.class.as_str())?;
+            d.set_item("derived_id", row.derived_id)?;
+            d.set_item("support_total", row.support_total)?;
+            d.set_item("support_surviving", row.support_surviving)?;
+            out.append(d)?;
+        }
+        Ok(out.into())
     }
 
     /// Start a new observer session in one namespace.

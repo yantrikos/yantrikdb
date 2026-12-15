@@ -564,6 +564,7 @@ RELEASES = {
     "query": lambda db, c: db.query(query="topic 3"),
     "get": lambda db, c: db.get(c["rid"]),
     "get_memory": lambda db, c: db.get_memory(c["rid"]),
+    "derived_support": lambda db, c: db.derived_support(c["rid"]),
     "forget": lambda db, c: db.forget("no-such-rid"),
     "list_memories": lambda db, c: db.list_memories(limit=10),
     "list_records": lambda db, c: db.list_records(limit=10),
