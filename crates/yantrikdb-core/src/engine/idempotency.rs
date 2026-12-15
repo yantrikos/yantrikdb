@@ -45,6 +45,14 @@
 //! cross-process claims); the column is schema-reserved for that, not dead.
 //!
 //! ## Claims are immutable, and `forget()` does not clean them — deliberately
+//
+// One deliberate exception: observer-event claims (`route = 'observer'`) are
+// scoped to the observer retention window. `observer_prune{,_for}` removes
+// them once they are older than the buffer's retention window, and
+// `observer_reset{,_for}` removes the scope's claims inside its savepoint so
+// "nothing of the old scope outlives an explicit reset". Memory record claims
+// are never cleaned: retrying a key whose record was forgotten returns the
+// tombstoned rid; re-recording forgotten content uses a new key.
 //!
 //! Nothing UPDATEs or DELETEs a claim row (verified: one INSERT, two SELECTs,
 //! nothing else touches the table — this immutability is what makes the

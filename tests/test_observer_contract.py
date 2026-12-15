@@ -9,6 +9,7 @@ These pin the shapes a host parses, not the Rust struct's serde layout:
 - `observer_summary` reports one namespace, and says which one it normalised to.
 """
 
+import itertools
 import math
 
 import pytest
@@ -23,8 +24,68 @@ def db(tmp_path):
     return yantrikdb.YantrikDB(str(tmp_path / "observer.db"), DIM)
 
 
-def opened(timestamp=1_700_000_000.0, app_id=7):
-    return {"kind": "app_opened", "timestamp": timestamp, "app_id": app_id}
+_IDS = itertools.count()
+
+
+def opened(timestamp=1_700_000_000.0, app_id=7, event_id=None):
+    return {
+        "event_id": event_id if event_id is not None else f"evt-{next(_IDS)}",
+        "kind": "app_opened", "timestamp": timestamp, "app_id": app_id,
+    }
+
+
+def test_event_id_is_required_and_validated(db):
+    with pytest.raises(ValueError, match=r"events\[0\].*missing 'event_id'"):
+        db.observe_batch([{"kind": "app_opened", "timestamp": 1.0, "app_id": 1}])
+    with pytest.raises(ValueError, match=r"events\[0\].*event_id.*non-empty"):
+        db.observe_batch([opened(event_id="  ")])
+    with pytest.raises(ValueError, match=r"events\[0\].*event_id.*string"):
+        db.observe_batch([{**opened(), "event_id": 4}])
+    with pytest.raises(ValueError, match=r"events\[0\].*event_id.*512"):
+        db.observe_batch([opened(event_id="x" * 513)])
+    assert db.observer_summary()["total_events"] == 0
+
+
+def test_replayed_event_is_counted_once(db):
+    ev = opened(event_id="replay-1")
+    assert db.observe_batch([ev]) == 1
+    assert db.observe_batch([ev]) == 0
+    summary = db.observer_summary()
+    assert summary["total_events"] == 1
+    assert summary["buffer_size"] == 1
+    assert summary["kind_totals"] == {"app_opened": 1}
+
+
+def test_same_event_id_with_changed_payload_conflicts(db):
+    assert db.observe_batch([opened(event_id="same-1")]) == 1
+    changed = opened(app_id=8, event_id="same-1")  # different payload, old id
+    with pytest.raises(yantrikdb.IdempotencyConflict) as exc:
+        db.observe_batch([changed])
+    msg = str(exc.value)
+    assert "same-1" in msg and "different payload" in msg and "old id" in msg
+    assert db.observer_summary()["total_events"] == 1
+    assert db.observer_summary()["buffer_size"] == 1
+
+
+def test_event_ids_are_scoped_by_namespace(db):
+    ev = opened(event_id="shared-id")
+    assert db.observe_batch([ev], namespace="alpha") == 1
+    assert db.observe_batch([ev], namespace="beta") == 1
+    assert db.observer_summary("alpha")["total_events"] == 1
+    assert db.observer_summary("beta")["total_events"] == 1
+
+
+def test_late_observation_with_new_id_is_accepted(db):
+    ev = opened(event_id="orig-1")
+    assert db.observe_batch([ev]) == 1
+    # A late outcome is a new observation with its own id (not an update).
+    late = {
+        "event_id": "late-1", "kind": "tool_call_completed",
+        "timestamp": 1_700_000_001.0, "tool_name": "recall", "success": True,
+        "duration_ms": 12,
+    }
+    assert db.observe_batch([late]) == 1
+    assert db.observer_summary()["total_events"] == 2
 
 
 def test_dict_input_is_accepted_and_counted(db):
@@ -93,9 +154,9 @@ def test_missing_and_non_finite_timestamps_are_rejected(db):
 
 
 def test_a_bad_element_mid_list_writes_nothing(db):
-    with pytest.raises(ValueError, match=r"events\[2\]"):
+    with pytest.raises(ValueError, match=r"events\[2\].*expected u16"):
         db.observe_batch(
-            [opened(), opened(), {"kind": "app_opened", "timestamp": 1.0, "app_id": -1}]
+            [opened(), opened(), {**opened(), "app_id": -1}]
         )
     # `app_id` is a u16: -1 does not fit, and the whole batch is rejected.
     assert db.observer_summary()["total_events"] == 0

@@ -12,6 +12,7 @@ use crate::observer::{
 use serde::{Deserialize, Serialize};
 
 use super::{now, YantrikDB};
+use crate::engine::idempotency::{claim_in_tx, probe_committed_claim, ClaimAttempt, ClaimRow};
 
 /// Meta key for persisted observer state (counters, histogram, config).
 const OBSERVER_STATE_META_KEY: &str = "event_observer_state";
@@ -209,6 +210,103 @@ fn meta_encode_error(e: serde_json::Error) -> crate::error::YantrikDbError {
     crate::error::YantrikDbError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
+fn validate_event_id(event_id: &str) -> Result<()> {
+    if event_id.trim().is_empty() || event_id.len() > 512 {
+        return Err(crate::error::YantrikDbError::InvalidIdempotencyKey {
+            reason: if event_id.len() > 512 {
+                format!("event_id is {} bytes; max 512", event_id.len())
+            } else {
+                "event_id is empty or whitespace-only".to_string()
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Process one event inside the observer transaction, with the idempotency
+/// claim first for events that carry an `event_id`.
+///
+/// Order matters:
+/// 1. an existing committed claim resolves first (duplicate hit = no change;
+///    changed payload = typed conflict even if the event would now be
+///    rate-limited/disabled);
+/// 2. gates run next — a filtered/rate-limited event is NOT claimed, so a
+///    later retry can still be accepted;
+/// 3. a new id is claimed before the state/buffer mutation, in this same tx.
+fn observe_event_claimed(
+    conn: &rusqlite::Connection,
+    actor_id: &str,
+    namespace: &str,
+    event: SystemEvent,
+    buffer: &mut EventBuffer,
+    state: &mut ObserverState,
+) -> Result<bool> {
+    let kind = event.kind();
+    let Some(event_id) = event.event_id.as_deref() else {
+        // No id: legacy/non-idempotent path; observe_event applies the gates.
+        return Ok(observe_event(event, buffer, state));
+    };
+    validate_event_id(event_id)?;
+    let data_json = serde_json::to_value(&event.data).map_err(meta_encode_error)?;
+    let digest = crate::payload_digest::observer_event_digest(event.timestamp, &data_json);
+    let claim_key = format!("observer:event:{event_id}");
+    let claim_rid = format!("observer-event:{event_id}");
+    let claim_op = format!("observer-op:{event_id}");
+    let map_conflict = |e: crate::error::YantrikDbError| {
+        match e {
+        crate::error::YantrikDbError::IdempotencyConflict {
+            namespace: ns,
+            existing_rid,
+            ..
+        } => crate::error::YantrikDbError::IdempotencyConflict {
+            namespace: ns,
+            existing_rid,
+            reason: format!(
+                "event_id '{event_id}' was already observed with a different payload — a changed payload was sent under an old id; send a new event_id"
+            ),
+        },
+        other => other,
+    }
+    };
+
+    // Existing claim resolves before gates: a changed digest is a conflict and
+    // a matching replay is a no-op (no drop counter movement).
+    match probe_committed_claim(conn, actor_id, namespace, &claim_key, &digest)
+        .map_err(map_conflict)?
+    {
+        Some(_) => return Ok(false),
+        None => {}
+    }
+
+    // Gates: filtered/rate-limited events are not claimed.
+    if !state.config.is_enabled(kind) {
+        return Ok(false);
+    }
+    if state.counters.total_rate(event.timestamp) > state.config.max_events_per_sec {
+        buffer.record_drop();
+        return Ok(false);
+    }
+
+    let attempt = claim_in_tx(
+        conn,
+        &ClaimRow {
+            origin_actor: actor_id,
+            namespace,
+            idempotency_key: &claim_key,
+            rid: &claim_rid,
+            payload_digest: &digest,
+            op_id: &claim_op,
+            route: "observer",
+            generation: 0,
+        },
+    )
+    .map_err(map_conflict)?;
+    if matches!(attempt, ClaimAttempt::Hit { .. }) {
+        return Ok(false);
+    }
+    Ok(observe_event(event, buffer, state))
+}
+
 impl YantrikDB {
     // ── Persistence ──
     //
@@ -248,10 +346,13 @@ impl YantrikDB {
     /// without an entry.
     pub fn save_observer_state(&self, state: &ObserverState) -> Result<()> {
         let state = state.clone();
-        self.update_observer_in(DEFAULT_OBSERVER_NAMESPACE, move |_buffer, current| {
-            *current = state;
-            ((), false)
-        })
+        self.update_observer_in(
+            DEFAULT_OBSERVER_NAMESPACE,
+            move |_conn, _buffer, current| {
+                *current = state;
+                Ok(((), false))
+            },
+        )
     }
 
     /// Load the event buffer of the `default` scope.
@@ -278,9 +379,9 @@ impl YantrikDB {
     /// `buffer_len` cannot disagree afterwards.
     pub fn save_event_buffer(&self, buffer: &EventBuffer) -> Result<()> {
         let buffer = buffer.clone();
-        self.update_observer_in(DEFAULT_OBSERVER_NAMESPACE, move |current, _state| {
+        self.update_observer_in(DEFAULT_OBSERVER_NAMESPACE, move |_conn, current, _state| {
             *current = buffer;
-            ((), true)
+            Ok(((), true))
         })
     }
 
@@ -377,8 +478,10 @@ impl YantrikDB {
 
     /// Observe a system event in one namespace.
     pub fn observe_in(&self, namespace: &str, event: SystemEvent) -> Result<bool> {
-        self.update_observer_in(namespace, |buffer, state| {
-            let accepted = observe_event(event, buffer, state);
+        let actor_id = self.actor_id.clone();
+        let ns = scoped_observer_namespace(namespace).to_owned();
+        self.update_observer_in(namespace, move |conn, buffer, state| {
+            let accepted = observe_event_claimed(conn, &actor_id, &ns, event, buffer, state)?;
             let ts = now();
             let flushed = needs_flush(state, ts);
             if flushed {
@@ -386,7 +489,7 @@ impl YantrikDB {
             }
             // Only save the buffer on a flush or with a pending batch: the
             // state is a small document, the buffer is the ring.
-            (accepted, flushed || state.pending_batch_count > 0)
+            Ok((accepted, flushed || state.pending_batch_count > 0))
         })
     }
 
@@ -397,15 +500,17 @@ impl YantrikDB {
 
     /// Observe multiple events in a batch, in one namespace.
     pub fn observe_batch_in(&self, namespace: &str, events: Vec<SystemEvent>) -> Result<u32> {
-        self.update_observer_in(namespace, |buffer, state| {
+        let actor_id = self.actor_id.clone();
+        let ns = scoped_observer_namespace(namespace).to_owned();
+        self.update_observer_in(namespace, move |conn, buffer, state| {
             let mut accepted = 0u32;
             for event in events {
-                if observe_event(event, buffer, state) {
+                if observe_event_claimed(conn, &actor_id, &ns, event, buffer, state)? {
                     accepted += 1;
                 }
             }
             mark_flushed(state, now());
-            (accepted, true)
+            Ok((accepted, true))
         })
     }
 
@@ -437,7 +542,11 @@ impl YantrikDB {
     fn update_observer_in<T>(
         &self,
         namespace: &str,
-        apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
+        apply: impl FnOnce(
+            &rusqlite::Connection,
+            &mut EventBuffer,
+            &mut ObserverState,
+        ) -> Result<(T, bool)>,
     ) -> Result<T> {
         self.update_observer_in_scoped(namespace, ScopeAccess::Create, apply)
             .map(|out| out.expect("a creating write always produces a value"))
@@ -453,7 +562,11 @@ impl YantrikDB {
         &self,
         namespace: &str,
         access: ScopeAccess,
-        apply: impl FnOnce(&mut EventBuffer, &mut ObserverState) -> (T, bool),
+        apply: impl FnOnce(
+            &rusqlite::Connection,
+            &mut EventBuffer,
+            &mut ObserverState,
+        ) -> Result<(T, bool)>,
     ) -> Result<Option<T>> {
         let namespace = scoped_observer_namespace(namespace).to_owned();
         let state_key = observer_key(OBSERVER_STATE_META_KEY, &namespace);
@@ -517,7 +630,7 @@ impl YantrikDB {
             // policy the caller set.
             state.config = load_config_for_conn_or(&conn, &namespace, Some(&state.config))?;
 
-            let (out, write_buffer) = apply(&mut buffer, &mut state);
+            let (out, write_buffer) = apply(&conn, &mut buffer, &mut state)?;
 
             let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
             conn.execute(
@@ -560,9 +673,9 @@ impl YantrikDB {
     /// around the registry is how a scope ends up in the store without an entry
     /// — the shape this review asked to close.
     pub fn observer_start_session_for(&self, namespace: &str) -> Result<()> {
-        self.update_observer_in(namespace, |_buffer, state| {
+        self.update_observer_in(namespace, |_conn, _buffer, state| {
             state.session_start = now();
-            ((), false)
+            Ok(((), false))
         })
     }
 
@@ -695,13 +808,19 @@ impl YantrikDB {
     /// two prunes of unknown scopes filled the store, and a host that prunes
     /// from a stale list could not write at all afterwards.
     pub fn observer_prune_for(&self, namespace: &str) -> Result<usize> {
+        let ns = scoped_observer_namespace(namespace).to_owned();
         let pruned = self.update_observer_in_scoped(
             namespace,
             ScopeAccess::ExistingOnly,
-            |buffer, state| {
+            move |conn, buffer, state| {
                 let cutoff = now() - state.config.retention_secs;
                 let pruned = buffer.prune_before(cutoff);
-                (pruned, pruned > 0)
+                conn.execute(
+                    "DELETE FROM idempotency_claims WHERE route = 'observer' \
+                     AND namespace = ?1 AND created_at < ?2",
+                    rusqlite::params![ns, cutoff],
+                )?;
+                Ok((pruned, pruned > 0 || conn.changes() > 0))
             },
         )?;
         Ok(pruned.unwrap_or(0))
@@ -758,11 +877,16 @@ impl YantrikDB {
     pub fn observer_reset_for(&self, namespace: &str) -> Result<()> {
         let namespace = scoped_observer_namespace(namespace).to_owned();
         if namespace == DEFAULT_OBSERVER_NAMESPACE {
-            return self.update_observer_in(&namespace, |buffer, state| {
-                let capacity = state.config.capacity_for(&namespace);
+            let ns = namespace.clone();
+            return self.update_observer_in(&namespace, move |conn, buffer, state| {
+                let capacity = state.config.capacity_for(&ns);
                 *state = ObserverState::with_config(state.config.clone());
                 *buffer = EventBuffer::new(capacity);
-                ((), true)
+                conn.execute(
+                    "DELETE FROM idempotency_claims WHERE route = 'observer' AND namespace = ?1",
+                    rusqlite::params![ns],
+                )?;
+                Ok(((), true))
             });
         }
 
@@ -779,6 +903,10 @@ impl YantrikDB {
             conn.execute(
                 "DELETE FROM meta WHERE key IN (?1, ?2, ?3)",
                 rusqlite::params![state_key, buffer_key, config_key],
+            )?;
+            conn.execute(
+                "DELETE FROM idempotency_claims WHERE route = 'observer' AND namespace = ?1",
+                rusqlite::params![namespace],
             )?;
             let mut registry = load_registry(&conn)?;
             registry.scopes.remove(&namespace);
@@ -1555,6 +1683,266 @@ mod tests {
         assert!(
             fresh.observe_in("beta", opened()).is_err(),
             "the registered scope used the only non-default slot"
+        );
+    }
+    #[test]
+    fn replayed_event_id_is_counted_once() {
+        let db = test_db();
+        let ev = make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-replay-1");
+        assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 1);
+        assert_eq!(db.observe_batch(vec![ev]).unwrap(), 0);
+        let summary = db.observer_summary().unwrap();
+        assert_eq!(summary.total_events, 1);
+        assert_eq!(summary.buffer_size, 1);
+        let state = db.load_observer_state().unwrap();
+        assert_eq!(state.counters.total(EventKind::AppOpened), 1);
+    }
+
+    #[test]
+    fn same_event_id_with_changed_payload_is_typed_conflict() {
+        let db = test_db();
+        assert_eq!(
+            db.observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: 1 })
+                .with_event_id("evt-conflict-1")])
+                .unwrap(),
+            1
+        );
+        let err = db
+            .observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: 2 })
+                .with_event_id("evt-conflict-1")])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("idempotency conflict"),
+            "error type: {msg}"
+        );
+        assert!(msg.contains("evt-conflict-1"));
+        assert!(msg.contains("different payload"));
+        assert!(msg.contains("old id"));
+        let summary = db.observer_summary().unwrap();
+        assert_eq!(summary.total_events, 1);
+        assert_eq!(summary.buffer_size, 1);
+    }
+
+    #[test]
+    fn filtered_event_is_not_claimed_so_retry_can_accept() {
+        let db = test_db();
+        db.observer_disable_kind(EventKind::AppOpened).unwrap();
+        let ev = make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-retry-1");
+        assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 0);
+        db.observer_enable_kind(EventKind::AppOpened).unwrap();
+        assert_eq!(db.observe_batch(vec![ev]).unwrap(), 1);
+        assert_eq!(db.observer_summary().unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn two_namespaces_concurrent_batches_lose_no_event() {
+        use std::sync::Arc;
+        const PER_NAMESPACE: usize = 25;
+        let db = Arc::new(test_db());
+        let mut handles = Vec::new();
+        for (ns, app) in [("alpha", 1u16), ("beta", 2u16)] {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..PER_NAMESPACE {
+                    let ev = make_event(SystemEventData::AppOpened { app_id: app })
+                        .with_event_id(format!("{ns}-{i}"));
+                    db.observe_batch_in(ns, vec![ev]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            db.observer_summary_for("alpha").unwrap().total_events,
+            PER_NAMESPACE as u64
+        );
+        assert_eq!(
+            db.observer_summary_for("beta").unwrap().total_events,
+            PER_NAMESPACE as u64
+        );
+    }
+    #[test]
+    fn single_observe_uses_event_id_claim_too() {
+        let db = test_db();
+        let ev = make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("single-1");
+        assert!(db.observe(ev.clone()).unwrap());
+        assert!(!db.observe(ev).unwrap());
+        assert_eq!(db.observer_summary().unwrap().total_events, 1);
+        let changed =
+            make_event(SystemEventData::AppOpened { app_id: 2 }).with_event_id("single-1");
+        let err = db.observe(changed).unwrap_err();
+        assert!(err
+            .to_string()
+            .to_lowercase()
+            .contains("idempotency conflict"));
+    }
+    #[test]
+    fn replayed_event_id_under_rate_pressure_does_not_move_drops() {
+        let db = test_db();
+        let mut cfg = db.load_observer_config().unwrap();
+        cfg.max_events_per_sec = 0.0;
+        db.save_observer_config(&cfg).unwrap();
+        let ev =
+            make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-pressure-1");
+        assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 1);
+        // Keep sending fresh ids until the one-second budget is exhausted.
+        let mut i = 2u16;
+        while db.observer_summary().unwrap().total_dropped == 0 && i < 10 {
+            let _ = db
+                .observe_batch(vec![make_event(SystemEventData::AppOpened { app_id: i })
+                    .with_event_id(format!("evt-pressure-{i}"))])
+                .unwrap();
+            i += 1;
+        }
+        let before = db.observer_summary().unwrap().total_dropped;
+        assert!(before >= 1, "fixture must exhaust the per-second budget");
+        // Replay resolves before the gates, so the drop counter does not move.
+        assert_eq!(db.observe_batch(vec![ev]).unwrap(), 0);
+        assert_eq!(db.observer_summary().unwrap().total_dropped, before);
+    }
+
+    #[test]
+    fn replayed_event_id_survives_close_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ydb-observer-reopen-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let ev = make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-reopen-1");
+        {
+            let db = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+            assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 1);
+            db.close().unwrap();
+        }
+        let db = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+        assert_eq!(db.observe_batch(vec![ev]).unwrap(), 0);
+        assert_eq!(db.observer_summary().unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn same_event_id_twice_in_one_batch_counts_once() {
+        let db = test_db();
+        let ev =
+            make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-dup-batch");
+        assert_eq!(db.observe_batch(vec![ev.clone(), ev]).unwrap(), 1);
+        assert_eq!(db.observer_summary().unwrap().total_events, 1);
+    }
+
+    #[test]
+    fn changed_payload_inside_one_batch_rolls_the_whole_batch_back() {
+        let db = test_db();
+        let first =
+            make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-inside-1");
+        let changed =
+            make_event(SystemEventData::AppOpened { app_id: 2 }).with_event_id("evt-inside-1");
+        let err = db.observe_batch(vec![first.clone(), changed]).unwrap_err();
+        assert!(err
+            .to_string()
+            .to_lowercase()
+            .contains("idempotency conflict"));
+        assert_eq!(db.observer_summary().unwrap().total_events, 0);
+        assert_eq!(db.observer_summary().unwrap().buffer_size, 0);
+        // Rolled-back claim: the same id can still be accepted afterwards.
+        assert_eq!(db.observe_batch(vec![first]).unwrap(), 1);
+    }
+
+    #[test]
+    fn invalid_event_ids_are_refused_with_invalid_idempotency_key() {
+        let db = test_db();
+        for bad in ["", "   ", &"x".repeat(513)] {
+            let ev =
+                make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id(bad.to_string());
+            let err = db.observe_batch(vec![ev]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::YantrikDbError::InvalidIdempotencyKey { .. }
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        assert_eq!(db.observer_summary().unwrap().total_events, 0);
+        let rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM idempotency_claims WHERE route='observer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn reset_and_prune_remove_observer_claims() {
+        let db = test_db();
+        let ev = make_event(SystemEventData::AppOpened { app_id: 1 }).with_event_id("evt-reset-1");
+        assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 1);
+        db.observer_reset().unwrap();
+        assert_eq!(db.observe_batch(vec![ev.clone()]).unwrap(), 1);
+        let changed =
+            make_event(SystemEventData::AppOpened { app_id: 2 }).with_event_id("evt-reset-1");
+        // The post-reset claim now belongs to the new payload; a different
+        // payload would conflict, so reset this scope once more and test prune.
+        db.observer_reset().unwrap();
+        assert_eq!(db.observe_batch(vec![ev]).unwrap(), 1);
+        db.conn()
+            .execute(
+                "UPDATE idempotency_claims SET created_at = 0 WHERE route='observer'",
+                [],
+            )
+            .unwrap();
+        let _ = db.observer_prune().unwrap();
+        let rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM idempotency_claims WHERE route='observer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "prune must remove claims older than retention");
+        assert_eq!(db.observe_batch(vec![changed]).unwrap(), 1);
+    }
+
+    #[test]
+    fn two_engine_instances_two_namespaces_with_ids_lose_no_event() {
+        const PER_NAMESPACE: usize = 20;
+        let dir = std::env::temp_dir().join(format!(
+            "ydb-observer-two-ns-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let engines: Vec<YantrikDB> = (0..2)
+            .map(|_| YantrikDB::new(path.to_str().unwrap(), 8).unwrap())
+            .collect();
+        let mut handles = Vec::new();
+        for (db, (ns, app)) in engines.into_iter().zip([("alpha", 1u16), ("beta", 2u16)]) {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..PER_NAMESPACE {
+                    let ev = make_event(SystemEventData::AppOpened { app_id: app })
+                        .with_event_id(format!("{ns}-{i}"));
+                    db.observe_batch_in(ns, vec![ev]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reader = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+        assert_eq!(
+            reader.observer_summary_for("alpha").unwrap().total_events,
+            PER_NAMESPACE as u64
+        );
+        assert_eq!(
+            reader.observer_summary_for("beta").unwrap().total_events,
+            PER_NAMESPACE as u64
         );
     }
 }

@@ -8,6 +8,30 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Python `observe_batch` now requires `event_id` on every event** (call
+  shape break from 0.27.0): each dict must carry a non-empty string of at
+  most 512 bytes. Events are accepted at most once per
+  `(origin_actor, namespace, event_id)`; a replay with the same payload
+  counts 0, and the same id with a changed payload raises
+  `IdempotencyConflict` and rejects the **whole batch** (all-or-nothing).
+- **Rust API:** `SystemEvent` gains the public field
+  `event_id: Option<String>` (serde default `None` for old persisted buffers
+  and struct-literal callers must set it). Memory idempotency keys starting
+  with the reserved `observer:` prefix are refused with
+  `InvalidIdempotencyKey`.
+- Observer claims are scoped to the observer retention window:
+  `observer_prune{,_for}` removes claims older than retention and
+  `observer_reset{,_for}` removes the scope's observer claims inside its
+  savepoint. Memory record claims remain immutable/never pruned.
+
+### Added
+
+- **Observer event idempotency (#361).** `event_id` claims reuse the engine's
+  `idempotency_claims` table, scoped by `(origin_actor, namespace)` and
+  written in the observer's savepoint with the buffer/state update.
+
 ### Fixed
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5

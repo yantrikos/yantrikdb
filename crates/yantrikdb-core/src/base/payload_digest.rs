@@ -371,6 +371,18 @@ pub fn payload_digest(v: &PayloadView<'_>) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Canonical digest of an observed system event (timestamp + typed payload).
+///
+/// `event_id` is the claim KEY and is deliberately not fed: the same id with
+/// different content must conflict, and the same id + content must hit.
+pub(crate) fn observer_event_digest(timestamp: f64, data: &serde_json::Value) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"yantrikdb.observer.event.v1");
+    feed_f64(&mut h, timestamp);
+    feed_json(&mut h, data);
+    h.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +749,25 @@ mod tests {
         // Multi-byte content round-trips deterministically.
         let s = "日本語 🎉 emoji";
         assert_eq!(payload_digest(&view(s, &m)), payload_digest(&view(s, &m)));
+    }
+    #[test]
+    fn observer_event_digest_pins_timestamp_and_payload_bytes() {
+        let a = serde_json::json!({"AppOpened": {"app_id": 1}});
+        let b = serde_json::json!({"AppOpened": {"app_id": 2}});
+        assert_eq!(
+            observer_event_digest(1.5, &a),
+            [
+                249, 190, 238, 135, 44, 31, 217, 75, 9, 151, 12, 35, 114, 196, 0, 180, 78, 124, 55,
+                179, 230, 145, 80, 222, 182, 185, 251, 22, 82, 232, 195, 171
+            ]
+        );
+        assert_ne!(
+            observer_event_digest(1.5, &a),
+            observer_event_digest(1.5, &b)
+        );
+        assert_ne!(
+            observer_event_digest(1.5, &a),
+            observer_event_digest(1.6, &a)
+        );
     }
 }
