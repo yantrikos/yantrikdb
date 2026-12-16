@@ -107,7 +107,9 @@ pub enum PayloadVariant {
     /// the sources' *current* state — and a plain `recall` reinforces half_life,
     /// recalibration rewrites importance — so those values would make an honest
     /// retry look like a different payload. None of the three is fed (#330, the
-    /// same class of defect #293 fixed for `consolidation_time`).
+    /// same class of defect #293 fixed for `consolidation_time`). The same rule
+    /// excludes the engine-stamped `source_provenance` metadata key from this
+    /// variant's digest (see `payload_digest`).
     Consolidation,
 }
 
@@ -359,7 +361,30 @@ pub fn payload_digest(v: &PayloadView<'_>) -> [u8; 32] {
     feed_str(&mut h, v.domain);
     feed_str(&mut h, v.source);
     feed_opt_str(&mut h, v.emotional_state);
-    feed_json(&mut h, v.metadata);
+    // #330's rule applied to metadata: a value the ENGINE derives stays out
+    // of the Consolidation digest. `commit_consolidation` stamps
+    // `source_provenance` (each source's stored `source`) into the summary
+    // metadata it writes; a store written before that stamp existed carries
+    // summaries without the key, so feeding it would make an honest retry
+    // of a pre-stamp keyed summary or `record_synthesis` evidence claim
+    // digest differently from its stored claim and fail as an
+    // IdempotencyConflict. The key stays in the STORED metadata — only the
+    // digest input drops it, and only for `Consolidation`: on a plain
+    // `record()` the caller's metadata is the caller's, all of it.
+    let stripped;
+    let digest_metadata = match v.metadata.as_object() {
+        Some(obj)
+            if matches!(v.variant, PayloadVariant::Consolidation)
+                && obj.contains_key("source_provenance") =>
+        {
+            let mut obj = obj.clone();
+            obj.remove("source_provenance");
+            stripped = serde_json::Value::Object(obj);
+            &stripped
+        }
+        _ => v.metadata,
+    };
+    feed_json(&mut h, digest_metadata);
     feed_embedding(&mut h, v.embedding);
     // Caller-supplied event time: fed ONLY when present, so an absent
     // created_at digests byte-for-byte as v1 — the deliberate deviation from
@@ -429,6 +454,49 @@ mod tests {
         let mut changed = view("different text", &meta);
         changed.variant = PayloadVariant::Consolidation;
         assert_ne!(payload_digest(&changed), base, "text is caller-supplied");
+    }
+
+    /// The engine-stamped `source_provenance` metadata key is derived (each
+    /// source's stored `source`, read at commit time), so for `Consolidation`
+    /// it must not move the digest: a summary stored before the stamp
+    /// existed has no such key, and its honest retry — whose metadata the
+    /// engine rebuilds WITH the stamp — must digest identically. Other
+    /// metadata keys still count, and on `Record` the key is the caller's
+    /// own metadata and stays digested.
+    #[test]
+    fn consolidation_digest_ignores_engine_stamped_source_provenance() {
+        let with_stamp = json!({
+            "consolidated_from": ["r1", "r2"],
+            "source_provenance": [
+                {"rid": "r1", "source": "user"},
+                {"rid": "r2", "source": "document"},
+            ],
+        });
+        let without_stamp = json!({"consolidated_from": ["r1", "r2"]});
+
+        let mut a = view("summary", &with_stamp);
+        a.variant = PayloadVariant::Consolidation;
+        let mut b = view("summary", &without_stamp);
+        b.variant = PayloadVariant::Consolidation;
+        assert_eq!(
+            payload_digest(&a),
+            payload_digest(&b),
+            "source_provenance is engine-derived and must not be fed"
+        );
+
+        // The exclusion is surgical: another metadata difference still
+        // changes the Consolidation digest.
+        let other = json!({"consolidated_from": ["r1", "r3"]});
+        let mut c = view("summary", &other);
+        c.variant = PayloadVariant::Consolidation;
+        assert_ne!(payload_digest(&a), payload_digest(&c));
+
+        // On Record the same key is caller metadata and stays in.
+        assert_ne!(
+            payload_digest(&view("summary", &with_stamp)),
+            payload_digest(&view("summary", &without_stamp)),
+            "Record must digest the caller's full metadata"
+        );
     }
 
     #[test]

@@ -560,6 +560,87 @@ fn a_source_importance_change_does_not_prevent_the_replay() {
     assert_eq!(second["consolidated_rid"], first["consolidated_rid"]);
 }
 
+/// PR 435 round 2, item 5: a `record_synthesis` evidence-v1 claim written
+/// BEFORE the engine stamped `source_provenance` into synthesis metadata
+/// was digested over metadata without that key. Rebuild that exact legacy
+/// state — stored row metadata stripped of the stamp, claim digest
+/// recomputed over the stripped metadata (byte-identical to what the
+/// pre-stamp engine stored, because the digest construction agrees on
+/// metadata that has no such key) — and the honest retry, whose metadata
+/// the current engine rebuilds WITH the stamp, must still replay: the
+/// stamp is engine-derived and out of the Consolidation digest (#330).
+#[test]
+fn synthesis_written_before_source_provenance_still_replays() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["delta one", "delta two"]);
+
+    let first = synthesis(&db, &rids, SYNTH_TEXT, "k-pre-stamp").unwrap();
+    let rid = first["consolidated_rid"].as_str().unwrap().to_string();
+
+    let (stored_meta, key, created_at): (serde_json::Value, String, f64) = db
+        .conn()
+        .query_row(
+            "SELECT metadata, idempotency_key, created_at FROM memories WHERE rid = ?1",
+            rusqlite::params![rid],
+            |r| {
+                Ok((
+                    serde_json::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get(1)?,
+                    r.get(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert!(
+        stored_meta.get("source_provenance").is_some(),
+        "control: the current engine stamps source_provenance"
+    );
+    let mut stripped = stored_meta.clone();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("source_provenance");
+    db.conn()
+        .execute(
+            "UPDATE memories SET metadata = ?1 WHERE rid = ?2",
+            rusqlite::params![stripped.to_string(), rid],
+        )
+        .unwrap();
+
+    // The digest the pre-stamp engine stored for this claim: the same
+    // view the write path builds, over the stripped metadata.
+    let emb = vec_seed(9.0, 8);
+    let view = crate::payload_digest::PayloadView {
+        variant: crate::payload_digest::PayloadVariant::Consolidation,
+        namespace: "default",
+        text: SYNTH_TEXT,
+        memory_type: "semantic",
+        importance: 0.5,
+        valence: 0.0,
+        half_life: 604800.0,
+        certainty: 0.8,
+        domain: "general",
+        source: "inference",
+        emotional_state: None,
+        metadata: &stripped,
+        embedding: Some(&emb),
+        created_at: Some(created_at),
+    };
+    let legacy_digest = crate::payload_digest::payload_digest(&view);
+    db.conn()
+        .execute(
+            "UPDATE idempotency_claims SET payload_digest = ?1 \
+             WHERE origin_actor = ?2 AND namespace = 'default' AND idempotency_key = ?3",
+            rusqlite::params![&legacy_digest[..], db.actor_id(), key],
+        )
+        .unwrap();
+
+    let second = synthesis(&db, &rids, SYNTH_TEXT, "k-pre-stamp")
+        .expect("an honest retry of a pre-stamp synthesis must replay, not conflict");
+    assert_eq!(second["idempotent_replay"], true);
+    assert_eq!(second["consolidated_rid"], first["consolidated_rid"]);
+}
+
 #[test]
 fn summary_refuses_a_changed_text_after_a_recall() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
