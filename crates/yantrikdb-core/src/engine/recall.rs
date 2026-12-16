@@ -963,10 +963,14 @@ pub(crate) fn apply_lane_quotas(
 /// exp(ln 1.30 x 0.13), shared inversion budget with freshness and graph). Runs before keyword-slot
 /// reservation in BOTH recall paths so the reserve cutoff sees final
 /// scores; tags boosted rows so the boost itself is explainable.
+/// Returns the multiplier actually applied per rid (rows with fewer
+/// than two lanes are absent and mean exactly 1.0) so the explain
+/// snapshot can report the applied value rather than re-deriving it.
 fn apply_lane_agreement(
     scored: &mut [crate::types::RecallResult],
     win_by_rid: &std::collections::HashMap<String, u32>,
-) {
+) -> std::collections::HashMap<String, f64> {
+    let mut applied: std::collections::HashMap<String, f64> = Default::default();
     for r in scored.iter_mut() {
         let why = &r.why_retrieved;
         let mut lanes = 0usize;
@@ -987,11 +991,14 @@ fn apply_lane_agreement(
         }
         let extra = lanes.saturating_sub(1);
         if extra > 0 {
-            r.score *= scoring::agreement_mult(extra);
+            let mult = scoring::agreement_mult(extra);
+            r.score *= mult;
+            applied.insert(r.rid.clone(), mult);
             r.why_retrieved
                 .push(format!("multi-lane agreement ({lanes} lanes)"));
         }
     }
+    applied
 }
 
 /// Issue #46: the caller-requested presentation order of the final top_k,
@@ -1540,6 +1547,13 @@ impl YantrikDB {
         // snapshot time; the three markerless admission paths (vector,
         // importance fallback, valence scan) are tracked by rid here.
         let explain_on = explain_sink.is_some();
+        // #430: per-row score factors the lanes apply AFTER admission
+        // (the additive keyword boost, the graph multiplier) live only
+        // in the mutation sites, so the sites stamp them here as they
+        // apply them and the explain snapshot reports the applied
+        // values. Populated only when explain is on.
+        let mut explain_kw_boost: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_graph_mult: std::collections::HashMap<String, f64> = Default::default();
         let mut explain_fallback_rids: std::collections::HashSet<String> = Default::default();
         let mut explain_valence_rids: std::collections::HashSet<String> = Default::default();
         // #149 phase 2: rows admitted by the valid-time universe lane
@@ -2709,6 +2723,9 @@ impl YantrikDB {
                                         lex,
                                     );
                                     result.score += boost;
+                                    if explain_on {
+                                        explain_kw_boost.insert(result.rid.clone(), boost);
+                                    }
                                     result.why_retrieved.push("keyword_match".to_string());
                                 }
                             }
@@ -2795,6 +2812,9 @@ impl YantrikDB {
                                     sim_score,
                                     lex,
                                 );
+                                if explain_on {
+                                    explain_kw_boost.insert(rid.clone(), kw_boost);
+                                }
                                 let mut why =
                                     scoring::build_why(sim_score, recency, decay, row.valence);
                                 why.push("keyword_match".to_string());
@@ -3472,7 +3492,11 @@ impl YantrikDB {
                             * consolidation_factor)
                             .clamp(0.0, 1.0);
                         result.scores.graph_proximity = prox;
-                        result.score *= scoring::graph_mult(evidence);
+                        let graph_factor = scoring::graph_mult(evidence);
+                        result.score *= graph_factor;
+                        if explain_on {
+                            explain_graph_mult.insert(result.rid.clone(), graph_factor);
+                        }
                         if !connecting_entity.is_empty() {
                             result
                                 .why_retrieved
@@ -3596,6 +3620,13 @@ impl YantrikDB {
                                 why.push(format!("graph-connected via {entity}"));
                                 break;
                             }
+                        }
+
+                        if explain_on {
+                            // The graph composite already folded
+                            // graph_mult(prox) into `composite` (via
+                            // adaptive_graph_composite_score).
+                            explain_graph_mult.insert(rid.clone(), scoring::graph_mult(prox));
                         }
 
                         scored.push(RecallResult {
@@ -3843,7 +3874,7 @@ impl YantrikDB {
                     .collect::<Vec<_>>()),
             );
         }
-        apply_lane_agreement(&mut scored, &win_by_rid);
+        let agreement_mult_by_rid = apply_lane_agreement(&mut scored, &win_by_rid);
         crate::engine::lexical::apply_keyword_reserve(&mut scored, &lex_by_rid, top_k);
 
         // Lifecycle eligibility is a result invariant, not a lane concern.
@@ -3953,7 +3984,32 @@ impl YantrikDB {
                     crate::types::ExplainPoolRow {
                         rid: r.rid.clone(),
                         score_q: crate::engine::lexical::quantize_score(r.score) / 1e6,
+                        // #430: the full decomposition, from the row
+                        // itself — its final score, the contributions
+                        // adaptive_contributions produced for it at
+                        // admission (the same struct its hit reports),
+                        // the policy factor of its own composite, and
+                        // the lane factors stamped as they were applied.
+                        score: r.score,
                         similarity: r.scores.similarity,
+                        contributions: r.scores.contributions.clone(),
+                        keyword_boost: explain_kw_boost.get(r.rid.as_str()).copied().unwrap_or(0.0),
+                        policy_multiplier: scoring::adaptive_policy_multiplier(
+                            r.scores.similarity,
+                            r.scores.decay,
+                            r.scores.recency,
+                            r.scores.importance,
+                            &learned_weights,
+                        ),
+                        agreement_multiplier: agreement_mult_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        graph_multiplier: explain_graph_mult
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        valence_multiplier: r.scores.valence_multiplier,
                         lex: lex_by_rid.get(r.rid.as_str()).copied(),
                         lanes_admitted: lanes,
                         rank_pre_fusion: pre_rank[i],

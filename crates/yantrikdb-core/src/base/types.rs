@@ -338,8 +338,42 @@ pub struct ExplainPoolRow {
     /// Final score at the snapshot, quantized at the engine's own
     /// ranking resolution (1e-6) — the exact value `rank_cmp` compares.
     pub score_q: f64,
+    /// Final composite score at the snapshot, full precision — the
+    /// exact `score` the comparator ordered by and the value a
+    /// returned hit reports under that name. #430: a pool row exposed
+    /// only the quantized `score_q`, so a consumer looking the score
+    /// up as `score` read None and could not say why the row sat
+    /// where it did.
+    pub score: f64,
     /// Raw cosine similarity (pre-fusion signal).
     pub similarity: f64,
+    /// The row's own [`ScoreContributions`] — the exact values
+    /// `adaptive_contributions` produced when the row was scored,
+    /// carried on the row ever since. A returned hit reports the same
+    /// struct from the same object, so a pool row and its hit cannot
+    /// disagree about the semantic term (#430).
+    pub contributions: ScoreContributions,
+    /// Additive boost the keyword lane actually applied to this row
+    /// (`keyword_lane_boost`, summed into `score` at the FTS sites).
+    /// 0.0 when the lane never lifted the row; `lex` and
+    /// `lanes_admitted` say whether it matched at all.
+    pub keyword_boost: f64,
+    /// The policy factor of the row's adaptive composite
+    /// (`adaptive_policy_multiplier`): the `exp(policy_budget * z)`
+    /// freshness/importance multiplier inside the score.
+    pub policy_multiplier: f64,
+    /// `agreement_mult` as actually applied when two or more lanes
+    /// independently surfaced this row; 1.0 when a single lane did.
+    pub agreement_multiplier: f64,
+    /// `graph_mult` as actually applied — the evidence-discounted
+    /// lift for a row already in the pool, or `graph_mult(proximity)`
+    /// for a graph-admitted row; 1.0 when the graph lane never
+    /// lifted the row.
+    pub graph_multiplier: f64,
+    /// The row's valence multiplier, mirrored from its score
+    /// breakdown so the pool row names every factor of the algebra
+    /// the snapshot can itemize.
+    pub valence_multiplier: f64,
     /// Per-query bm25 lexical strength in (0, 1]. `None` is
     /// CONDITIONAL and the lane block disambiguates it (finding-1
     /// rule: a bare null never stands alone): if
