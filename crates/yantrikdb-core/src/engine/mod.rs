@@ -2663,6 +2663,49 @@ impl YantrikDB {
         }
     }
 
+    // ── Trigger context sealing (#393) ──
+    //
+    // A pairing trigger's `context` carries the verbatim text of both
+    // records (`text_a` / `text_b`, plus snippets), and `persist_trigger`
+    // stored it in `trigger_log.context` as bare JSON — the same class
+    // of leak as the oplog one above: a value crossed the encryption
+    // boundary into a projection that was never put on either side of
+    // it, so an encrypted store held record plaintext on disk while
+    // `is_encrypted()` reported true. The seal shares the oplog's
+    // `ENCv1:` marker, so one raw scan classifies every sealed JSON
+    // text column the same way, and decode tolerates unmarked rows:
+    // contexts written before this fix (and every context on a
+    // plaintext store) are bare JSON and read back unchanged.
+
+    /// Encrypt a trigger context string when the database is
+    /// encrypted. Plaintext databases pass through unchanged
+    /// (byte-identical `trigger_log` rows).
+    pub(crate) fn encode_trigger_context(&self, context_json: &str) -> Result<String> {
+        match &self.enc {
+            Some(e) => Ok(format!(
+                "{}{}",
+                Self::OPLOG_ENC_PREFIX,
+                e.encrypt_string(context_json)?
+            )),
+            None => Ok(context_json.to_string()),
+        }
+    }
+
+    /// Decode a stored trigger context. Marked rows are decrypted;
+    /// unmarked rows pass through so pre-#393 rows still parse.
+    pub(crate) fn decode_trigger_context(&self, stored: &str) -> Result<String> {
+        match stored.strip_prefix(Self::OPLOG_ENC_PREFIX) {
+            Some(b64) => match &self.enc {
+                Some(e) => e.decrypt_string(b64),
+                None => Err(YantrikDbError::Encryption(
+                    "trigger context is encrypted but this database was opened without a key"
+                        .into(),
+                )),
+            },
+            None => Ok(stored.to_string()),
+        }
+    }
+
     /// How many oplog rows still hold UNSEALED payloads.
     ///
     /// On an encrypted database this must be 0 after open; anything
