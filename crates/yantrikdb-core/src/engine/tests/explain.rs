@@ -91,6 +91,202 @@ fn explain_pool_is_a_superset_of_results_and_marks_selection() {
     }
 }
 
+/// #430: a pool row must say why it sits where it does — its final
+/// composite score under the name consumers look up, the contributions
+/// that produced it, and the lane factors. Written against the
+/// serialized surface on purpose: before the fix, `score` read as
+/// null and the breakdown keys were absent entirely, which is the
+/// exact shape the issue reported.
+#[test]
+fn explain_pool_rows_carry_score_contributions_and_factors() {
+    let db = seeded_db();
+    let (results, explain) = db
+        .recall_text_explained("Who does Taylor report to?", 5, None, false, true)
+        .unwrap();
+
+    let json = serde_json::to_value(&explain).unwrap();
+    let pool = json["pool"]
+        .as_array()
+        .expect("pool serializes as an array");
+    assert!(!pool.is_empty(), "seeded corpus produces a pool");
+    for row in pool {
+        let score = row["score"]
+            .as_f64()
+            .expect("pool row carries a numeric score (#430: it read as null)");
+        assert!(score.is_finite(), "pool score is a real number: {row}");
+        let contributions = row["contributions"]
+            .as_object()
+            .expect("pool row carries its contributions (#430)");
+        for key in [
+            "similarity",
+            "decay",
+            "recency",
+            "importance",
+            "graph_proximity",
+        ] {
+            assert!(
+                contributions[key].is_number(),
+                "contributions.{key} present: {row}"
+            );
+        }
+        for key in [
+            "keyword_boost",
+            "policy_multiplier",
+            "agreement_multiplier",
+            "graph_multiplier",
+            "valence_multiplier",
+        ] {
+            assert!(row[key].is_number(), "pool row carries {key}: {row}");
+        }
+        // The factors are multipliers/addends with neutral floors:
+        // a factor below its floor would mean the breakdown discounts
+        // a row the algebra never discounted.
+        assert!(row["policy_multiplier"].as_f64().unwrap() >= 1.0);
+        assert!(row["agreement_multiplier"].as_f64().unwrap() >= 1.0);
+        assert!(row["graph_multiplier"].as_f64().unwrap() >= 1.0);
+        assert!(row["keyword_boost"].as_f64().unwrap() >= 0.0);
+        // score_q remains the quantized form of the same score.
+        let q = row["score_q"].as_f64().unwrap();
+        assert!(
+            (q - score).abs() <= 1e-6,
+            "score_q is score at ranking resolution: {q} vs {score}"
+        );
+    }
+    assert!(
+        pool.iter()
+            .any(|p| p["policy_multiplier"].as_f64().unwrap() > 1.0),
+        "the policy factor engages somewhere in a real pool"
+    );
+
+    // Consistency: a returned hit and its pool row are the same scored
+    // object seen twice, so the pool breakdown must equal the hit's
+    // own reported numbers exactly — no recomputation to drift.
+    assert!(!results.is_empty());
+    for r in &results {
+        let row = pool
+            .iter()
+            .find(|p| p["rid"] == r.rid)
+            .expect("every hit has a pool row");
+        assert_eq!(row["score"].as_f64().unwrap(), r.score);
+        let c = &row["contributions"];
+        assert_eq!(
+            c["similarity"].as_f64().unwrap(),
+            r.scores.contributions.similarity
+        );
+        assert_eq!(c["decay"].as_f64().unwrap(), r.scores.contributions.decay);
+        assert_eq!(
+            c["recency"].as_f64().unwrap(),
+            r.scores.contributions.recency
+        );
+        assert_eq!(
+            c["importance"].as_f64().unwrap(),
+            r.scores.contributions.importance
+        );
+        assert_eq!(
+            c["graph_proximity"].as_f64().unwrap(),
+            r.scores.contributions.graph_proximity
+        );
+        assert_eq!(
+            row["valence_multiplier"].as_f64().unwrap(),
+            r.scores.valence_multiplier
+        );
+    }
+
+    // The keyword lane's boost and the two-lane agreement multiplier
+    // must be visible on the rows they touched: with the whole corpus
+    // in the vector pool, an FTS-matched row got both.
+    assert!(
+        pool.iter()
+            .any(|p| p["keyword_boost"].as_f64().unwrap() > 0.0),
+        "an FTS-matched pool row shows its keyword boost"
+    );
+    assert!(
+        pool.iter()
+            .any(|p| p["agreement_multiplier"].as_f64().unwrap() > 1.0),
+        "a row two lanes surfaced shows its agreement multiplier"
+    );
+}
+
+/// #430, graph side: with expansion on, a row the graph lane lifted
+/// shows the multiplier that lifted it. Seeded the way the graph
+/// recall tests seed: explicit entities and links, because the
+/// bundled-embedder corpus above never engages the lane.
+#[test]
+fn explain_pool_graph_multiplier_visible_with_expansion() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let r1 = db
+        .record(
+            "Alice discussed the project plan",
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(1.0, 8),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    let r2 = db
+        .record(
+            "Bob reviewed the code",
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(5.0, 8),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    db.relate("Alice", "Bob", "knows", 1.0).unwrap();
+    db.link_memory_entity(&r1, "Alice").unwrap();
+    db.link_memory_entity(&r2, "Bob").unwrap();
+
+    let (_, explain) = db
+        .recall_explained(
+            &vec_seed(1.0, 8),
+            10,
+            None,
+            None,
+            false,
+            true, // expand_entities
+            Some("What is Alice working on?"),
+            true, // skip_reinforce
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+    assert_ne!(explain.lanes["graph"].status, "never_ran");
+    let alice = explain
+        .pool
+        .iter()
+        .find(|p| p.rid == r1)
+        .expect("the Alice memory is in the pool");
+    assert!(
+        alice.lanes_admitted.iter().any(|l| l == "graph"),
+        "the graph lane admitted/lifted the Alice row: {alice:?}"
+    );
+    assert!(
+        alice.graph_multiplier > 1.0,
+        "the graph-lifted row shows the multiplier that lifted it: {alice:?}"
+    );
+}
+
 #[test]
 fn explain_rows_carry_rid_lanes_and_ranks() {
     let db = seeded_db();

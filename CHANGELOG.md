@@ -97,6 +97,17 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **Explain pool rows carry their score and its breakdown (#430).** A
+  pool row in `recall_text(..., explain=True)` / `recall_explained`
+  exposed only the quantized `score_q` and no contributions, so the
+  score read as absent under its own name and nothing said why a
+  candidate sat at its pool position. Each row now also carries
+  `score` (the final composite at full precision), `contributions`
+  (the same `ScoreContributions` the row's returned hit reports —
+  one object, so the two cannot disagree), and the factors that
+  produced the score: `keyword_boost`, `policy_multiplier`,
+  `agreement_multiplier`, `graph_multiplier` and
+  `valence_multiplier`, stamped where the pipeline applied them.
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
