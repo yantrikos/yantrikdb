@@ -97,6 +97,16 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **`trigger_log.context` is sealed on encrypted stores (#393).** A
+  pairing trigger's context carries the verbatim text of both records
+  (`text_a` / `text_b` and their snippets), and it was persisted as
+  bare JSON — record plaintext on disk while `is_encrypted()` reported
+  true, on the leader and on every replica that materialized the
+  `trigger_fire` op. Contexts are now stored under the same `ENCv1:`
+  seal as oplog payloads and decoded transparently on read; plaintext
+  stores are byte-identical, and pre-fix rows (bare JSON) still read
+  correctly. Contexts written before this fix remain plaintext until
+  the trigger rows expire; they are not rewritten on open.
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
