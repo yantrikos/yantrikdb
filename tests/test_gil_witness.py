@@ -565,6 +565,7 @@ RELEASES = {
     "get": lambda db, c: db.get(c["rid"]),
     "get_memory": lambda db, c: db.get_memory(c["rid"]),
     "forget": lambda db, c: db.forget("no-such-rid"),
+    "forget_with_reason": lambda db, c: db.forget_with_reason("no-such-rid", "witness"),
     "list_memories": lambda db, c: db.list_memories(limit=10),
     "list_records": lambda db, c: db.list_records(limit=10),
     "chain_head": lambda db, c: db.chain_head("default"),

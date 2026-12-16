@@ -991,6 +991,20 @@ impl PyYantrikDB {
         Self::detached(slf, |db| db.forget(rid))
     }
 
+    /// Forget a memory, recording the reason on the tombstone.
+    ///
+    /// Returns True when the memory was live and is now tombstoned;
+    /// False when the rid is missing or already tombstoned. The reason
+    /// is stored, trimmed, in `memories.tombstone_reason`, and the
+    /// first recorded reason wins: a later forget never rewrites it.
+    /// A blank (empty or whitespace-only) reason raises RuntimeError
+    /// and leaves the record active. `reason` is a required `str`;
+    /// None is not accepted — to forget without recording a reason,
+    /// use `forget`.
+    fn forget_with_reason(slf: &Bound<'_, Self>, rid: &str, reason: &str) -> PyResult<bool> {
+        Self::detached(slf, |db| db.forget_with_reason(rid, Some(reason)))
+    }
+
     /// Fetch one memory by rid, or None.
     ///
     /// The binding had no rid point-read: `list_memories` pages and
