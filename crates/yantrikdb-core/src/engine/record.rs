@@ -2484,9 +2484,10 @@ impl YantrikDB {
               half_life, last_access, valence, metadata, namespace, \
               certainty, domain, source, emotional_state, \
               created_at_unix_micros, embedding_model, embedding_generation, \
-              event_time_min, event_time_max, source_turn, confidence_basis, fact_key) \
+              event_time_min, event_time_max, source_turn, confidence_basis, fact_key, \
+              origin_actor) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21, ?22)",
+                     ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 rid, memory_type, stored_text, stored_emb,
                 ts_secs,
@@ -2502,6 +2503,10 @@ impl YantrikDB {
                 confidence_basis,
                 // v56 fact_key.
                 fact_key,
+                // v37 origin_actor: every write path stamps the writing
+                // engine's actor; this path (pack import, cluster apply)
+                // used to leave it NULL.
+                self.actor_id.as_str(),
             ],
         )?;
         crate::engine::thread::marker_restore(&conn, &marker_prior)?;

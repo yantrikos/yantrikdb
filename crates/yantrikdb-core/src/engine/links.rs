@@ -320,7 +320,15 @@ impl YantrikDB {
 
     /// The caller holds the writer lock. The link savepoint nests inside
     /// the record transaction for `record_with_links` (#423).
-    pub(super) fn link_on(
+    ///
+    /// This is also the engine-internal link path: it performs the insert
+    /// and its oplog op WITHOUT the `caller_used` outcome anchors that
+    /// [`Self::link`] records, and the Supersedes gate runs only for
+    /// `LinkType::Supersedes`. Engine machinery writing its own provenance
+    /// edges (consolidation's `DerivedFrom` lineage) goes through here, on
+    /// the connection it already holds, so the edge commits with the
+    /// caller's own writes instead of as a separate caller action.
+    pub(crate) fn link_on(
         &self,
         conn: &rusqlite::Connection,
         source_rid: &str,

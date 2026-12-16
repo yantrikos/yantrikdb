@@ -26,7 +26,7 @@ def memory_record(
     namespace: str = "default",
     certainty: float = 0.8,
     domain: str = "general",
-    source: str = "inference",
+    source: str = "user",
     emotional_state: str | None = None,
     claims: list[dict] | None = None,
     ctx: Context = None,

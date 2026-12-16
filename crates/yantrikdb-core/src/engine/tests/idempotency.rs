@@ -171,6 +171,145 @@ fn keyless_record_text_stamps_origin_actor_and_source() {
     assert_eq!(source, "inference");
 }
 
+fn stored_origin_actor(db: &YantrikDB, rid: &str) -> Option<String> {
+    db.conn()
+        .query_row(
+            "SELECT origin_actor FROM memories WHERE rid = ?1",
+            [rid],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// PR 435 round 2, item 8: `record_batch` stamps `origin_actor` on every
+/// item, keyed or not (it used to stamp only keyed items).
+#[test]
+fn record_batch_stamps_origin_actor_on_every_item() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let mk = |text: &str, key: Option<String>| RecordInput {
+        created_at: None,
+        idempotency_key: key,
+        text: text.into(),
+        memory_type: "episodic".into(),
+        importance: 0.6,
+        valence: 0.0,
+        half_life: 604800.0,
+        metadata: serde_json::json!({}),
+        embedding: vec_seed(1.5, 8),
+        namespace: "batch_ns".into(),
+        certainty: 0.8,
+        domain: "work".into(),
+        source: "user".into(),
+        emotional_state: None,
+    };
+    let rids = db
+        .record_batch(&[
+            mk("batch keyless item", None),
+            mk("batch keyed item", Some("batch-key-1".into())),
+        ])
+        .unwrap();
+    assert_eq!(rids.len(), 2);
+    for rid in &rids {
+        assert_eq!(
+            stored_origin_actor(&db, rid).as_deref(),
+            Some(db.actor_id()),
+            "batch item {rid} must carry the writer's origin_actor"
+        );
+    }
+}
+
+/// PR 435 round 2, item 8: `record_with_rid` (pack import, cluster apply)
+/// stamps `origin_actor` too — it was the path still writing NULL.
+#[test]
+fn record_with_rid_stamps_origin_actor() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    db.record_with_rid(
+        "with-rid-provenance-probe",
+        "alpha",
+        "semantic",
+        0.5,
+        0.0,
+        604800.0,
+        &empty_meta(),
+        &vec_seed(1.0, 8),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+        1_000_000,
+        &[],
+        "test-embedder",
+        None,
+        crate::provenance::WriteAdmission::Admitted,
+    )
+    .unwrap();
+    assert_eq!(
+        stored_origin_actor(&db, "with-rid-provenance-probe").as_deref(),
+        Some(db.actor_id())
+    );
+}
+
+/// PR 435 round 2, item 8: the replica round-trip. A record written on the
+/// leader — sync or queued — materializes on a follower with the LEADER's
+/// `origin_actor` from the op payload, not the follower's own actor and
+/// not NULL.
+#[test]
+fn replica_round_trip_carries_origin_actor() {
+    use crate::replication::{apply_ops, extract_ops_since};
+
+    let leader = YantrikDB::new(":memory:", 8).unwrap();
+    let sync_rid = leader
+        .record(
+            "sync leader write",
+            "episodic",
+            0.7,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(3.0, 8),
+            "default",
+            0.9,
+            "work",
+            "user",
+            None,
+        )
+        .unwrap();
+    let queued_rid = leader
+        .record_queued(
+            "queued leader write",
+            "episodic",
+            0.7,
+            0.0,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(4.0, 8),
+            "default",
+            0.9,
+            "work",
+            "user",
+            None,
+            crate::provenance::GateVerdict::Clean,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let ops = extract_ops_since(&leader.conn(), None, None, None, 100).unwrap();
+    let follower = YantrikDB::new(":memory:", 8).unwrap();
+    assert_ne!(follower.actor_id(), leader.actor_id());
+    apply_ops(&follower, &ops).unwrap();
+
+    for rid in [&sync_rid, &queued_rid] {
+        assert_eq!(
+            stored_origin_actor(&follower, rid).as_deref(),
+            Some(leader.actor_id()),
+            "follower row {rid} must carry the leader's origin_actor"
+        );
+    }
+}
+
 /// 4a.6c: the same key with a DIFFERENT payload is a typed conflict carrying
 /// the existing rid — never a silent merge, and it writes nothing.
 #[test]
