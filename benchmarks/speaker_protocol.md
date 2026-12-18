@@ -1,0 +1,9 @@
+# Evidence by speaker
+
+Freeze before examining results. Use the existing positional ranking caches and the same 438 aligned public cases as the earlier conversation study. This reuses a previously studied dataset. The split below is a check on this one decision, not an independent validation set.
+
+Keep eight turns at up to 256 cl100k_base tokens per turn. Primary outcome is the number of questions with at least one fully visible marked answer turn in each supporting session. Also count untruncated reach, gains, losses, average tokens, abstention exposure and competing versions. Recompute using each question's actual baseline token spend as the total ceiling in addition to the per-turn limit, in rank order. Evaluate the 71 wrong-turn cases separately. Assign the bottom half of SHA-256(question_id) to development and the rest to confirmation. Do not retune between halves.
+
+Compare the engine top 40 and the same candidates ordered by the MCP cascade. For each, use the first eight as the control. Apply a four-position rank bonus for turns whose role matches the first-person query cue, or an explicit assistant request (takes precedence). Leave uncued questions alone. Controls always favor user turns or deterministically shuffle the roles within each candidate pool before applying the cue. Rank never receives labels, IDs of supporting sessions, question types or dates. Use only supplied turn roles. The engine source field is not a verified speaker.
+
+An automatic change must improve the confirmation result over the matching unadjusted control at both budgets, beat both role controls, and avoid increasing exposure to competing versions in the 48 synthetic cases. Retain ordinary ranking otherwise. The cascade is a diagnostic on a fixed pool. Production can use a different pool or apply additional ordering.
