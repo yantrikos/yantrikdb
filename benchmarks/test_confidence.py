@@ -7,6 +7,7 @@ from confidence_logits import documents
 from confidence_negatives import withheld
 from confidence_policy import Cutoffs, calibrate, choose, percentile, substitute
 from confidence_score import positions
+from confidence_stress import validate_redaction
 
 
 class PolicyTests(unittest.TestCase):
@@ -70,6 +71,15 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(list(map(len, item["haystack_sessions"])), [0, 8, 0])
         self.assertNotIn("answer_session_ids", item)
         self.assertEqual(len(self.q["haystack_sessions"][0]), 1)
+
+    def test_marked_only_keeps_indices_and_neighboring_context(self):
+        self.q["haystack_sessions"][0].append({"content": "more"})
+        item = withheld(self.q, marked_only=True)
+        self.assertEqual(item["haystack_sessions"][0], [{"content": ""}, {"content": "more"}])
+        self.assertEqual(item["haystack_sessions"][2], [{"content": "duplicate"}])
+        validate_redaction(self.q, {"hits": [(0, 1, .5)]})
+        with self.assertRaisesRegex(ValueError, "leaked"):
+            validate_redaction(self.q, {"hits": [(0, 0, .5)]})
 
     def test_abstention_and_mismatch_excluded(self):
         self.assertIsNone(withheld(dict(self.q, question_id="example_abs")))

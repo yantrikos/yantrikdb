@@ -107,7 +107,7 @@ def report(rows):
                 b = [r["negative_triggers"][name] for r in hold]
             print("paired", name, "intact", sum(a), "withheld", sum(b),
                   "difference 95% interval in pp", bootstrap([x-y for x, y in zip(a, b)]))
-        for name in ("full", "strict_swap"):
+        for name in ("full", "model", "strict_swap"):
             print("coverage difference vs baseline in pp", name, bootstrap([
                 r["outcomes"][name]["complete"] - r["outcomes"]["baseline"]["complete"]
                 for r in hold
