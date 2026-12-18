@@ -116,7 +116,9 @@ this file up to date; contributors are welcome to add an entry under
 - Global recall with a narrow creation-time window can now recover a
   matching memory that stronger out-of-window vectors pushed past the
   candidate cap. This applies when the complete window fits the candidate
-  budget. Named namespaces and event-time bounds retain their existing paths.
+  budget. Retrieval diagnostics count the live parents searched in that
+  window and only report a binding cap on the bounded fallback path.
+  Named namespaces and event-time bounds retain their existing paths.
 - **`relationship_insight` finds hubs it used to miss (#431, #432).** It
   limited its candidate query to 10 rows before filtering entities, so ten
   id-like hubs could hide a real one ranked below them.
