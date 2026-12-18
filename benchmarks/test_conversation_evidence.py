@@ -6,6 +6,7 @@ import unittest
 from conversation_budget import allocate
 from conversation_evidence import choices, evaluate
 from conversation_probes import probe
+from conversation_followup_score import options
 
 
 class TestConversationEvidence(unittest.TestCase):
@@ -49,6 +50,23 @@ class TestConversationEvidence(unittest.TestCase):
             self.assertEqual(result["visible"], 0)
             self.assertFalse(result["complete"])
             self.assertTrue(result["lure_only"])
+
+    def test_scoped_followup_preserves_all_eight_hits(self):
+        row = {
+            "hits": [(i, 0, 1.0) for i in range(13)],
+            "local": {"hits": [(0, 0), (0, 1), (0, 2)]},
+            "global": {"hits": [(i, 0) for i in range(12)]},
+        }
+        arms = options(row)
+        self.assertEqual(arms["global"], arms["cached"])
+        for slots in arms.values():
+            self.assertEqual(slots[:8], arms["initial"])
+            self.assertEqual(len(slots), len(set(slots)))
+        self.assertEqual(arms["local"][8:], [(0, 1), (0, 2)])
+        self.assertEqual(arms["local_fill"][10:], [(8, 0), (9, 0)])
+        row["local"]["hits"].append((1, 1))
+        with self.assertRaises(AssertionError):
+            options(row)
 
     def test_budget_is_conserved_and_no_hit_loses_text(self):
         rng = random.Random(71)

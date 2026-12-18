@@ -18,7 +18,7 @@ def parse(date):
     return dt.datetime.strptime(date, "%Y/%m/%d (%a) %H:%M")
 
 
-def rank(q):
+def rank(q, *, followup=False, refine=False):
     db = YantrikDB.with_default(":memory:")
     try:
         reference = parse(q["question_date"])
@@ -32,6 +32,10 @@ def rank(q):
             for j, turn in enumerate(turns):
                 if turn["content"].strip():
                     records.append(dict(text=turn["content"], created_at=created))
+                    if followup:
+                        # Isolated benchmark stores have no application domains.
+                        # Label session occurrences without using support labels.
+                        records[-1]["domain"] = f"session-{i}"
                     positions.append((i, j))
         ids = []
         for start in range(0, len(records), 100):
@@ -53,11 +57,42 @@ def rank(q):
             query=question, query_embedding=vector, top_k=40, skip_reinforce=True
         )
         elapsed = (time.perf_counter() - start) * 1000
-        return dict(
+        row = dict(
             id=q["question_id"],
             ms=elapsed,
             hits=[[*index[h["rid"]], h["score"]] for h in hits],
         )
+        if followup:
+            session = row["hits"][0][0]
+            for scoped in (False, True):
+                start = time.perf_counter()
+                fresh = db.recall(
+                    query=question, query_embedding=vector, top_k=12,
+                    domain=f"session-{session}" if scoped else None,
+                    skip_reinforce=True,
+                )
+                ms = (time.perf_counter() - start) * 1000
+                pairs = [index[h["rid"]] for h in fresh]
+                if scoped:
+                    assert all(i == session for i, _ in pairs)
+                row["local" if scoped else "global"] = dict(ms=ms, hits=pairs)
+        if refine:
+            # Stress overlap by holding the query fixed. This is an unseen
+            # pagination check, not a simulation of natural user refinements.
+            previous = [h["rid"] for h in hits[:8]]
+            start = time.perf_counter()
+            more = db.recall_refine(
+                vector, refinement_embedding=vector, original_rids=previous, top_k=4
+            )
+            ms = (time.perf_counter() - start) * 1000
+            fresh = [h["rid"] for h in more["results"]]
+            assert not set(fresh).intersection(previous)
+            assert len(set(fresh)) == len(fresh) <= 4
+            row["refined"] = dict(
+                hits=[index[rid] for rid in fresh], ms=ms,
+                outcome=more["coverage"]["outcome"], confidence=more["confidence"],
+            )
+        return row
     finally:
         db.close()
 
