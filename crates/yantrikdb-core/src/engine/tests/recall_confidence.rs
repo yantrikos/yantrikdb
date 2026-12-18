@@ -520,11 +520,13 @@ fn recall_as_of_excludes_later_and_replaced_choices_before_selecting_a_winner() 
     };
     let original = write("approved room", at, 1.3);
     let mut choices = vec![original.clone()];
-    for i in 1..=18 {
+    // At k=1, four ranking slots request 80 vector candidates. Force
+    // the first pass to be entirely ineligible for both cutoffs.
+    for i in 1..=100 {
         choices.push(write(
             &format!("alternative {i}"),
             at + 1.0,
-            i as f32 * 0.033,
+            i as f32 * 0.006,
         ));
     }
     let read = |time| {
