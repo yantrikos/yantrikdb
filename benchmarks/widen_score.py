@@ -9,7 +9,9 @@ from pathlib import Path
 
 import tiktoken
 
-from conversation_rank import parse
+def parse(date):
+    from datetime import datetime
+    return datetime.strptime(date, "%Y/%m/%d (%a) %H:%M")
 
 
 def assess(picks, lengths, marks, ids, gold, ceiling):

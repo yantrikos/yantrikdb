@@ -3,6 +3,7 @@
 import unittest
 
 from widen_rank import inputs
+from widen_reply import pair
 from widen_score import assess, evaluate
 from widen_select import pools, select
 
@@ -61,3 +62,35 @@ class WidenTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "future"):
             evaluate(q, {"picks": {"baseline": [[0, 0]]}}, None)
 
+
+class ReplyTests(unittest.TestCase):
+    class Encoder:
+        def encode_ordinary(self, text):
+            return text.split()
+
+    def setUp(self):
+        self.turns = [[{"role": "assistant", "content": "Which room?"},
+                       {"role": "user", "content": "Room 204."}]]
+        self.head = [(i, 0) for i in range(8)]
+        self.candidates = set(self.head + [(0, 1)])
+
+    def pick(self, query="Where is the meeting?", guard=True):
+        return pair(query, self.turns, self.candidates, self.head, self.Encoder(), guard=guard)
+
+    def test_adjacent_answer_and_history_veto(self):
+        self.assertEqual(self.pick(), self.head[:7] + [(0, 1)])
+        self.assertEqual(self.pick("Where was it before the move?"), self.head)
+        self.assertEqual(self.pick("Where was it before the move?", False)[-1], (0, 1))
+
+    def test_no_reintroduction_or_duplication(self):
+        self.candidates.remove((0, 1))
+        self.assertEqual(self.pick(), self.head)
+        self.candidates.add((0, 1))
+        self.head[5] = (0, 1)
+        self.assertEqual(self.pick(), self.head)
+
+    def test_declines_question_long_message_or_wrong_role(self):
+        for role, text in [("assistant", "Room 204."), ("user", "Room 204?"),
+                           ("user", "word " * 65)]:
+            self.turns[0][1] = dict(role=role, content=text)
+            self.assertEqual(self.pick(), self.head)
