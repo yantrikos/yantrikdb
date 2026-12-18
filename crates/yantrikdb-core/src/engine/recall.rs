@@ -5278,9 +5278,22 @@ impl YantrikDB {
         let seen: HashSet<&str> = original_rids.iter().map(String::as_str).collect();
         let excluded = (!seen.is_empty()).then_some(&seen);
         let (results, limits) = self.recall_with_limits(
-            &combined, top_k, None, None, false, false, None,
+            &combined,
+            top_k,
+            None,
+            None,
+            false,
+            false,
+            None,
             true, // Refinement must not reinforce memories.
-            namespace, domain, source, None, None, false, None, None,
+            namespace,
+            domain,
+            source,
+            None,
+            None,
+            SupersessionView::Current,
+            None,
+            None,
             true, // Stamp the final unseen results.
             excluded,
         )?;
