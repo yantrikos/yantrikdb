@@ -399,6 +399,7 @@ impl YantrikDB {
             limits,
             query_embedding,
             top_k,
+            time_window,
             memory_type,
             include_consolidated,
             expand_entities,

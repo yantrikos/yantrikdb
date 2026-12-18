@@ -345,6 +345,26 @@ class TestPhase1InteractiveRecall:
         assert exhausted["coverage"]["outcome"] == "no_matching_record"
         assert exhausted["retrieval_summary"]["top_similarity"] == 0.0
 
+    def test_refine_window_excludes_outside_and_seen_before_top_k(self, db):
+        query = _vec(0.0)
+        t = 1_780_000_000.0
+        first = db.record("original", embedding=query, created_at=t)
+        target = db.record("eligible", embedding=_vec(1.0), created_at=t + 1)
+        db.record("later", embedding=query, created_at=t + 2)
+        kwargs = dict(original_query_embedding=query, refinement_embedding=query, top_k=1)
+        response = db.recall_refine(**kwargs, original_rids=[first], time_window=(t, t + 1))
+        assert [row["rid"] for row in response["results"]] == [target]
+        assert response["coverage"]["candidate_count"] == 1
+        assert response["retrieval_summary"]["candidate_count"] == 1
+        response = db.recall_refine(**kwargs, original_rids=[first], time_window=(t, t))
+        assert response["results"] == []
+        assert response["coverage"]["outcome"] == "no_matching_record"
+        plain = db.recall_with_response(query_embedding=query, time_window=(t, t))
+        assert plain["coverage"]["candidate_count"] == 1
+        for bounds in ((t + 1, t), (float("nan"), t), (t, float("inf"))):
+            with pytest.raises(RuntimeError, match="time_window"):
+                db.recall_refine(**kwargs, time_window=bounds)
+
     # 15
     def test_recall_refine_returns_response(self, db):
         """recall_refine should return a dict with results, confidence, hints."""

@@ -97,6 +97,10 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Python `recall_refine` accepts an optional inclusive `time_window` in
+  Unix seconds. Rust callers can use `recall_refine_with_window`. Coverage
+  counts for dated queries exclude records outside the creation window.
+
 - `recall_refine` now removes previously seen records before selecting
   the final results. Other eligible matches can fill those slots, and
   confidence, coverage and hints reflect the unseen results.
