@@ -519,6 +519,9 @@ fn no_extra_query_when_the_shortened_and_is_empty() {
 fn an_injected_term_abstains() {
     let (db, _) = and_store(16, 1, 17);
     db.relate("Mike", "Flipkart", "works_at", 1.0).unwrap();
+    // #434: a work relationship no longer types its subject `person`; the
+    // person-typing now needs a person-person relation.
+    db.relate("Mike", "Zelda", "knows", 1.0).unwrap();
     let q = e0(16);
     let text = "flipkart team zephyr quokka";
     let off = run(&db, SelectiveMode::Off, &q, text, 10);

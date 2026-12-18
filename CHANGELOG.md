@@ -59,6 +59,17 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Changed
 
+- **Entity typing: no `person` from name shape alone (#434).** `classify_entity_type`
+  no longer types a two-word Title-Case name as `person` — on a production store
+  96–97 % of the entities typed that way were project, tool or phrase names
+  (`Recovery State`, `Json Snapshot`). `classify_with_relationship` types an
+  endpoint `person` only through a person-person relation, and only when that
+  endpoint is name-shaped (`is_name_shaped`: one or two capitalised words the
+  tech/prefix blocklists do not claim). Home-place, employment, project and
+  concept relations keep their destination type but no longer force the
+  subject to `person`. Forward-only: existing entity labels are unchanged (no
+  re-typing, no migration).
+
 - **Recall's selective-match floor.** When the user's own keyword groups
   (two or more) match 1 to 4 records together, those records, if already
   candidates, are floored relative to the query's top score: their
