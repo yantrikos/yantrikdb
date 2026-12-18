@@ -2,22 +2,28 @@ use super::*;
 
 #[test]
 fn recall_fetch_plan_reports_only_effective_cap_binding() {
-    let ordinary = crate::engine::recall::recall_fetch_plan(20, 5_000, false);
+    let ordinary = crate::engine::recall::recall_fetch_plan(20, 5_000, false, 0);
     assert_eq!(ordinary.fetch_k, 400);
     assert_eq!(ordinary.requested_candidates, 400);
     assert_eq!(ordinary.candidate_cap, 10_000);
     assert!(!ordinary.cap_bound);
 
-    let filtered = crate::engine::recall::recall_fetch_plan(20, 20_000, true);
+    let excluded = crate::engine::recall::recall_fetch_plan(1, 5_000, false, 24);
+    assert_eq!(excluded.fetch_k, 44);
+    let huge = crate::engine::recall::recall_fetch_plan(1, 20_000, false, usize::MAX);
+    assert_eq!(huge.fetch_k, 10_000);
+    assert!(huge.cap_bound);
+
+    let filtered = crate::engine::recall::recall_fetch_plan(20, 20_000, true, 0);
     assert_eq!(filtered.fetch_k, 10_000);
     assert_eq!(filtered.requested_candidates, 20_000);
     assert!(filtered.cap_bound);
 
-    let small_index = crate::engine::recall::recall_fetch_plan(1_000, 5_000, false);
+    let small_index = crate::engine::recall::recall_fetch_plan(1_000, 5_000, false, 0);
     assert_eq!(small_index.fetch_k, 5_000);
     assert!(!small_index.cap_bound);
 
-    let above_static_cap = crate::engine::recall::recall_fetch_plan(10_001, 20_000, false);
+    let above_static_cap = crate::engine::recall::recall_fetch_plan(10_001, 20_000, false, 0);
     assert_eq!(above_static_cap.fetch_k, 10_001);
     assert_eq!(above_static_cap.candidate_cap, 10_001);
     assert!(above_static_cap.cap_bound);
