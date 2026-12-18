@@ -867,7 +867,8 @@ impl PyYantrikDB {
     }
 
     /// Refine a previous recall using a follow-up query.
-    #[pyo3(signature = (original_query_embedding, refinement_text=None, refinement_embedding=None, original_rids=vec![], top_k=10, namespace=None, domain=None, source=None))]
+    /// time_window restricts creation times to inclusive Unix-second bounds.
+    #[pyo3(signature = (original_query_embedding, refinement_text=None, refinement_embedding=None, original_rids=vec![], top_k=10, namespace=None, domain=None, source=None, time_window=None))]
     fn recall_refine(
         slf: &Bound<'_, Self>,
         original_query_embedding: Vec<f32>,
@@ -878,6 +879,7 @@ impl PyYantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        time_window: Option<(f64, f64)>,
     ) -> PyResult<PyObject> {
         let py = slf.py();
         let (db, plan) = Self::planned(slf, |e| {
@@ -891,7 +893,7 @@ impl PyYantrikDB {
         })?;
         let response = run_detached(py, db, move |db| {
             let ref_emb = plan.into_vector(db)?;
-            db.recall_refine(
+            db.recall_refine_with_window(
                 &original_query_embedding,
                 &ref_emb,
                 &original_rids,
@@ -899,6 +901,7 @@ impl PyYantrikDB {
                 namespace,
                 domain,
                 source,
+                time_window,
             )
         })?;
 

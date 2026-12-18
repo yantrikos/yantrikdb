@@ -517,3 +517,48 @@ fn record_op_payload_carries_the_imported_event_time() {
          materialize a different row than the origin's"
     );
 }
+
+#[test]
+fn recall_refine_window_intersects_scope_and_seen_ids_before_selection() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let at = 1_780_000_000.0;
+    let q = vec_seed(1.0, 8);
+    let record = |text: &str, namespace: &str, date: f64, seed: f32| RecordInput {
+        text: text.into(),
+        memory_type: "episodic".into(),
+        importance: 0.5,
+        valence: 0.0,
+        half_life: 604800.0,
+        metadata: empty_meta(),
+        embedding: vec_seed(seed, 8),
+        namespace: namespace.into(),
+        certainty: 0.8,
+        domain: "general".into(),
+        source: "user".into(),
+        emotional_state: None,
+        idempotency_key: None,
+        created_at: Some(date),
+    };
+    let ids = db
+        .record_batch(&[
+            record("previously shown", "work", at, 1.0),
+            record("eligible alternative", "work", at, 9.0),
+            record("later decision", "work", at + 1.0, 1.0),
+            record("other context", "private", at, 1.0),
+        ])
+        .unwrap();
+    let refine = |seen: &[String], bounds| {
+        db.recall_refine_with_window(&q, &q, seen, 1, Some("work"), None, None, Some(bounds))
+    };
+    let result = refine(&ids[..1], (at, at)).unwrap();
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].rid, ids[1]);
+    assert_eq!(result.coverage.candidate_count, 1);
+    let empty = refine(&ids[..2], (at, at)).unwrap();
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.coverage.candidate_count, 0);
+    assert_eq!(empty.retrieval_summary.top_similarity, 0.0);
+    assert!(refine(&[], (at + 1.0, at)).is_err());
+    assert!(refine(&[], (f64::NAN, at)).is_err());
+    assert!(refine(&[], (at, f64::INFINITY)).is_err());
+}

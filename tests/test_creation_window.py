@@ -68,6 +68,15 @@ def test_creation_window_before_global_candidate_cap():
                 time.sleep(0.05)
 
     assert rid not in ids()
+    # The follow-up uses the same creation-time path as ordinary recall.
+    # Stronger matches from other dates cannot crowd out the unseen target.
+    seen = db.record("previously shown", embedding=query, created_at=t, importance=0.4)
+    refined = db.recall_refine(
+        query, refinement_embedding=query, original_rids=[seen], top_k=1, **window
+    )
+    assert [r["rid"] for r in refined["results"]] == [rid]
+    assert refined["coverage"]["candidate_count"] == 1
+    assert db.forget(seen)
     assert ids(**window) == [rid]
     assert ids(**event) == [rid]
     assert ids(**window, **event) == [rid]

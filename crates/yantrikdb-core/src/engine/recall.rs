@@ -4960,6 +4960,7 @@ impl YantrikDB {
             retrieval_limits,
             query_embedding,
             top_k,
+            time_window,
             memory_type,
             include_consolidated,
             expand_entities,
@@ -4981,6 +4982,7 @@ impl YantrikDB {
         retrieval_limits: crate::types::RetrievalLimits,
         query_embedding: &[f32],
         top_k: usize,
+        time_window: Option<(f64, f64)>,
         memory_type: Option<&str>,
         include_consolidated: bool,
         expand_entities: bool,
@@ -5018,6 +5020,9 @@ impl YantrikDB {
                         row.consolidation_status == "active"
                     };
                     status_ok
+                        && time_window.is_none_or(|(start, end)| {
+                            row.created_at >= start && row.created_at <= end
+                        })
                         && !excluded.is_some_and(|seen| seen.contains(rid.as_str()))
                         && memory_type.map_or(true, |mt| row.memory_type == mt)
                         && namespace.map_or(true, |ns| row.namespace == ns)
@@ -5398,6 +5403,39 @@ impl YantrikDB {
         domain: Option<&str>,
         source: Option<&str>,
     ) -> Result<RecallResponse> {
+        self.recall_refine_with_window(
+            original_query_embedding,
+            refinement_embedding,
+            original_rids,
+            top_k,
+            namespace,
+            domain,
+            source,
+            None,
+        )
+    }
+
+    /// Refine within an optional inclusive creation-time window in Unix seconds.
+    /// The window and seen IDs both restrict eligibility before final selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recall_refine_with_window(
+        &self,
+        original_query_embedding: &[f32],
+        refinement_embedding: &[f32],
+        original_rids: &[String],
+        top_k: usize,
+        namespace: Option<&str>,
+        domain: Option<&str>,
+        source: Option<&str>,
+        time_window: Option<(f64, f64)>,
+    ) -> Result<RecallResponse> {
+        if let Some((start, end)) = time_window {
+            if !start.is_finite() || !end.is_finite() || start > end {
+                return Err(YantrikDbError::InvalidInput(
+                    "recall_refine: time_window requires finite bounds with start <= end".into(),
+                ));
+            }
+        }
         // Combine embeddings: 0.4 * original + 0.6 * refinement
         let dim = original_query_embedding
             .len()
@@ -5417,14 +5455,38 @@ impl YantrikDB {
         let seen: HashSet<&str> = original_rids.iter().map(String::as_str).collect();
         let excluded = (!seen.is_empty()).then_some(&seen);
         let (results, limits) = self.recall_with_limits(
-            &combined, top_k, None, None, false, false, None,
+            &combined,
+            top_k,
+            time_window,
+            None,
+            false,
+            false,
+            None,
             true, // Refinement must not reinforce memories.
-            namespace, domain, source, None, None, false, None, None,
+            namespace,
+            domain,
+            source,
+            None,
+            None,
+            false,
+            None,
+            None,
             true, // Stamp the final unseen results.
             excluded,
         )?;
         self.build_recall_response(
-            results, limits, &combined, top_k, None, false, false, None, namespace, domain, source,
+            results,
+            limits,
+            &combined,
+            top_k,
+            time_window,
+            None,
+            false,
+            false,
+            None,
+            namespace,
+            domain,
+            source,
             excluded,
         )
     }
