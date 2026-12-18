@@ -74,33 +74,43 @@ impl YantrikDB {
             .clamp(top_k, AS_OF_POOL_CAP.max(top_k));
         // A later decision or an already replaced one must not occupy a
         // result slot. Apply both cutoffs before diversity selection.
-        let (mut pool, _) = self.recall_with_limits(
-            query_embedding,
-            fetch_k,
-            Some((f64::MIN, as_of)),
-            memory_type,
-            false, // include_consolidated
-            // Aligned 2026-08-15: graph expansion measured −0.24 MRR and is
-            // off by default on every other surface; this pre-decision
-            // hardcode was never revisited (no comment defended it), and
-            // as_of passes query_text=None — the weakest seeding mode.
-            false, // expand_entities
-            None,  // query_text
-            true,  // skip_reinforce: archaeology is not usage
-            namespace,
-            None, // domain
-            None, // source
-            None, // certainty_min
-            None, // order
-            SupersessionView::AsOf(as_of),
-            None, // event_after (#149)
-            None, // event_before (#149)
-            true, // stamp present-day status even for a historical answer
-            None, // no previous results to exclude
-        )?;
+        let search = |widen| {
+            self.recall_with_limits(
+                query_embedding,
+                fetch_k,
+                Some((f64::MIN, as_of)),
+                memory_type,
+                false, // include_consolidated
+                // Aligned 2026-08-15: graph expansion measured −0.24 MRR and is
+                // off by default on every other surface; this pre-decision
+                // hardcode was never revisited (no comment defended it), and
+                // as_of passes query_text=None — the weakest seeding mode.
+                false, // expand_entities
+                None,  // query_text
+                true,  // skip_reinforce: archaeology is not usage
+                namespace,
+                None, // domain
+                None, // source
+                None, // certainty_min
+                None, // order
+                SupersessionView::AsOf {
+                    cutoff: as_of,
+                    widen,
+                },
+                None,  // event_after (#149)
+                None,  // event_before (#149)
+                false, // stamp only after the final pass
+                None,  // no previous results to exclude
+            )
+        };
+        let (mut pool, limits) = search(false)?;
+        if pool.len() < fetch_k && limits.fetch_k < limits.index_len.min(limits.candidate_cap) {
+            pool = search(true)?.0;
+        }
 
         // Only roll back records the caller will actually see.
         pool.truncate(top_k);
+        self.stamp_recall_results(&mut pool)?;
         for result in pool.iter_mut() {
             self.rollback_result_to(result, as_of)?;
         }
