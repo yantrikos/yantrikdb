@@ -154,59 +154,37 @@ const ANCHOR_MIN_IMPORTANCE: f64 = 0.5;
 /// whole store's matches to return nothing: about 5 s for a 200-word query
 /// on 110k rows (#447). An error reads as "has rows", the old behaviour.
 fn namespace_has_active_rows(conn: &rusqlite::Connection, namespace: &str) -> bool {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM memories \
          WHERE namespace = ?1 AND consolidation_status = 'active')",
-        params![namespace],
-        |r| r.get::<_, bool>(0),
     )
+    .and_then(|mut stmt| stmt.query_row([namespace], |r| r.get(0)))
     .unwrap_or(true)
 }
 
-/// Whether any row passes the phase 2.5 anchor scan's filters other than
-/// MATCH: active, importance above the floor, and the recall's type and
-/// namespace. When none does, every anchor query returns nothing (#447).
-///
-/// This SQL is what decides a skip. Every row it visits costs a read of the
-/// row (about 9 us on a store of long records), so the caller picks the index
-/// that visits fewer: `by_namespace` walks the namespace's rows; otherwise
-/// the `+` prefixes leave SQLite only the importance index, which walks the
-/// rows above the floor. An error reads as "a row passes", the old
-/// behaviour.
+/// The partial index stores just active rows above the scan's floor. Test
+/// exactly the same scope as the anchor SQL, even if the scoring cache is
+/// stale. Use equality constraints so SQLite can seek to a namespace. A
+/// type-only probe may walk the partial index, but needs no text or vectors.
+/// If the index is unavailable, run the ordinary scan.
 fn anchor_rows_exist(
     conn: &rusqlite::Connection,
     memory_type: Option<&str>,
     namespace: Option<&str>,
-    by_namespace: bool,
 ) -> bool {
-    let by_namespace = by_namespace && namespace.is_some();
-    let sql = if by_namespace {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM memories \
-             WHERE namespace = ?2 \
-             AND +importance > {ANCHOR_MIN_IMPORTANCE} \
-             AND +consolidation_status = 'active' \
-             AND (?1 IS NULL OR +type = ?1))"
-        )
-    } else {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM memories \
-             WHERE importance > {ANCHOR_MIN_IMPORTANCE} \
-             AND +consolidation_status = 'active' \
-             AND (?1 IS NULL OR +type = ?1) \
-             AND (?2 IS NULL OR +namespace = ?2))"
-        )
+    let scope = match (namespace, memory_type) {
+        (Some(_), Some(_)) => " AND namespace = ?1 AND type = ?2",
+        (Some(_), None) => " AND namespace = ?1",
+        (None, Some(_)) => " AND type = ?1",
+        (None, None) => "",
     };
-    note_fts_statement(
-        if by_namespace {
-            "gate_by_namespace"
-        } else {
-            "gate_by_importance"
-        },
-        "",
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM memories INDEXED BY idx_memories_anchors \
+         WHERE consolidation_status = 'active' AND importance > {ANCHOR_MIN_IMPORTANCE}{scope})"
     );
+    let args = namespace.into_iter().chain(memory_type);
     conn.prepare_cached(&sql)
-        .and_then(|mut stmt| stmt.query_row(params![memory_type, namespace], |r| r.get(0)))
+        .and_then(|mut stmt| stmt.query_row(rusqlite::params_from_iter(args), |r| r.get(0)))
         .unwrap_or(true)
 }
 
@@ -219,7 +197,7 @@ fn anchor_rows_exist(
 /// lowercasing and the tokenizer's folding are not shown to agree there.
 fn anchor_query_key(keyword: &str, group: &str) -> String {
     if keyword.is_ascii() {
-        fts_keyword_group(&keyword.to_ascii_lowercase()).1
+        group.to_ascii_lowercase()
     } else {
         group.to_string()
     }
@@ -251,8 +229,8 @@ thread_local! {
     pub(crate) static FTS_SHORTCUTS_IN_THIS_THREAD: std::cell::Cell<FtsShortcuts> =
         const { std::cell::Cell::new(FtsShortcuts::ALL_ON) };
     /// Every keyword-lane FTS statement this thread ran, as `(phase, MATCH)`.
-    pub(crate) static FTS_STATEMENTS: std::cell::RefCell<Vec<(&'static str, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static FTS_STATEMENTS: std::cell::RefCell<Option<Vec<(&'static str, String)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn fts_shortcuts() -> FtsShortcuts {
@@ -285,7 +263,11 @@ fn recall_now() -> f64 {
 
 #[cfg(test)]
 fn note_fts_statement(phase: &'static str, fts_match: &str) {
-    FTS_STATEMENTS.with(|s| s.borrow_mut().push((phase, fts_match.to_string())));
+    FTS_STATEMENTS.with(|s| {
+        if let Some(log) = s.borrow_mut().as_mut() {
+            log.push((phase, fts_match.to_string()));
+        }
+    });
 }
 
 #[cfg(not(test))]
@@ -1507,39 +1489,6 @@ impl YantrikDB {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Whether the phase 2.5 anchor scan can admit a row (#447 skips it
-    /// when not). One pass over the scoring cache settles "yes" with no SQL
-    /// when it shows a row in scope above the floor. Otherwise the cache only
-    /// picks the cheaper index for [`anchor_rows_exist`], whose answer
-    /// decides: the cache is not the source of truth for these columns, so
-    /// it never skips the scan on its own.
-    fn anchor_scan_can_admit(&self, memory_type: Option<&str>, namespace: Option<&str>) -> bool {
-        let (namespace_rows, above_floor) = {
-            let cache = self.scoring_cache.read();
-            let (mut namespace_rows, mut above_floor) = (0usize, 0usize);
-            for row in cache.values() {
-                let in_namespace = namespace.is_none_or(|ns| row.namespace == ns);
-                namespace_rows += usize::from(in_namespace);
-                if row.importance > ANCHOR_MIN_IMPORTANCE {
-                    if in_namespace
-                        && row.consolidation_status == "active"
-                        && memory_type.is_none_or(|t| row.memory_type == t)
-                    {
-                        return true;
-                    }
-                    above_floor += 1;
-                }
-            }
-            (namespace_rows, above_floor)
-        };
-        anchor_rows_exist(
-            &self.read_conn(),
-            memory_type,
-            namespace,
-            namespace_rows < above_floor,
-        )
-    }
-
     fn recall_inner(
         &self,
         query_embedding: &[f32],
@@ -2792,7 +2741,7 @@ impl YantrikDB {
                         let run_anchor_scan = keyword_groups.len() >= 2
                             && !fts_scope_empty
                             && (!fts_shortcuts.anchor_gate
-                                || self.anchor_scan_can_admit(memory_type, namespace));
+                                || anchor_rows_exist(&self.read_conn(), memory_type, namespace));
                         if run_anchor_scan {
                             let anchor_fts_sql = if memory_type.is_some() {
                                 format!(
@@ -2878,24 +2827,24 @@ impl YantrikDB {
                             let mut anchor_results: HashMap<String, Vec<(String, f64)>> =
                                 HashMap::new();
                             for (kw, group) in keywords.iter().zip(&keyword_groups) {
-                                let key = anchor_query_key(kw, group);
-                                let anchor_hits = match anchor_results.get(&key) {
-                                    Some(hits) if fts_shortcuts.anchor_dedup => hits.clone(),
-                                    _ => {
-                                        let hits = run_anchor(group);
-                                        anchor_results.insert(key, hits.clone());
-                                        hits
-                                    }
+                                let uncached;
+                                let anchor_hits = if fts_shortcuts.anchor_dedup {
+                                    anchor_results
+                                        .entry(anchor_query_key(kw, group))
+                                        .or_insert_with(|| run_anchor(group))
+                                } else {
+                                    uncached = run_anchor(group);
+                                    &uncached
                                 };
-
                                 for (rid, rank) in anchor_hits {
-                                    lex_ranked.push((rid.clone(), rank));
-                                    if phase25_dedup {
-                                        if existing_fts.insert(rid.clone()) {
-                                            fts_rids.push(rid);
-                                        }
-                                    } else if !existing_fts.contains(&rid) {
-                                        fts_rids.push(rid);
+                                    lex_ranked.push((rid.clone(), *rank));
+                                    let admit = if phase25_dedup {
+                                        existing_fts.insert(rid.clone())
+                                    } else {
+                                        !existing_fts.contains(rid)
+                                    };
+                                    if admit {
+                                        fts_rids.push(rid.clone());
                                     }
                                 }
                             }

@@ -201,7 +201,7 @@ fn recall(
     memory_type: Option<&str>,
 ) -> Recalled {
     FTS_SHORTCUTS_IN_THIS_THREAD.with(|c| c.set(shortcuts));
-    FTS_STATEMENTS.with(|s| s.borrow_mut().clear());
+    FTS_STATEMENTS.with(|s| s.replace(Some(Vec::new())));
     // Scores are compared to the bit, so every recall scores at one time.
     RECALL_NOW_IN_THIS_THREAD.with(|c| c.set(Some(1_790_100_000.0)));
     let mut q = vec![0.0f32; DIM];
@@ -234,7 +234,7 @@ fn recall(
     Recalled {
         results: serde_json::to_value(&results).unwrap(),
         explain,
-        statements: FTS_STATEMENTS.with(|s| s.borrow_mut().split_off(0)),
+        statements: FTS_STATEMENTS.with(|s| s.take().unwrap()),
     }
 }
 
@@ -459,7 +459,12 @@ fn phase_2_5_is_skipped_when_nothing_in_scope_is_above_the_floor() {
     // `quiet`: rows at exactly the floor (0.5) and below; the gate is strict.
     // `typed` as `semantic`: the rows above the floor are another type.
     // `ghost`'s tombstoned rows at 0.9 are not in any scope.
-    for (ns, ty) in [("quiet", None), ("typed", Some("semantic"))] {
+    for (ns, ty) in [
+        ("quiet", None),
+        ("typed", Some("semantic")),
+        ("ghost", None),
+        ("tiny", None),
+    ] {
         let (off, on) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some(ns), ty);
         assert_eq!(off.count("anchor"), 3, "{ns}: the scan ran before");
         assert_eq!(on.count("anchor"), 0, "{ns}: and is skipped now");
@@ -468,41 +473,49 @@ fn phase_2_5_is_skipped_when_nothing_in_scope_is_above_the_floor() {
 }
 
 #[test]
-fn the_cache_settles_yes_and_sql_settles_no() {
+fn a_stale_cache_cannot_decide_whether_to_skip() {
     let f = fixture();
-    let gates = |r: &Recalled| r.count("gate_by_namespace") + r.count("gate_by_importance");
-    // `busy`: the cache shows the 0.55 row, so no SQL runs.
-    let (_, busy) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some("busy"), None);
-    assert_eq!((gates(&busy), busy.count("anchor")), (0, 3));
-    // `quiet` (11 rows; 4 active rows above the floor in the store) walks
-    // the importance index, `tiny` (1 row) its namespace.
+    // Both directions of cache drift: the SQL filters take precedence.
+    f.db.scoring_cache
+        .write()
+        .get_mut(&f.quiet_fts_only)
+        .unwrap()
+        .importance = 0.99;
     let (_, quiet) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some("quiet"), None);
-    assert_eq!(quiet.count("gate_by_importance"), 1);
     assert_eq!(quiet.count("anchor"), 0);
-    let (_, tiny) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some("tiny"), None);
-    assert_eq!(tiny.count("gate_by_namespace"), 1);
-    assert_eq!(tiny.count("anchor"), 0);
-}
-
-#[test]
-fn a_stale_cache_cannot_skip_the_scan() {
-    // The cache says the anchor target sits at the floor; the table says
-    // 0.55. The scan filters on the table, so the SQL must overrule the
-    // cache and the scan must run.
-    let f = fixture();
     f.db.scoring_cache
         .write()
         .get_mut(&f.anchor_target)
         .unwrap()
         .importance = ANCHOR_FLOOR;
     let (off, on) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some("busy"), None);
-    assert_eq!(on.count("gate_by_importance"), 1, "the SQL decided");
     assert_eq!((off.count("anchor"), on.count("anchor")), (3, 3));
     let target = on.pool_rows(&f.anchor_target);
     assert!(
         target.len() == 1 && !target[0]["lex"].is_null(),
         "the scan still found the target: {target:?}"
     );
+}
+
+#[test]
+fn missing_anchor_index_falls_back_to_the_full_scan() {
+    let f = fixture();
+    f.db.conn()
+        .execute_batch("DROP INDEX idx_memories_anchors")
+        .unwrap();
+    for ns in ["busy", "quiet"] {
+        let (_, on) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, Some(ns), None);
+        assert_eq!(on.count("anchor"), 3);
+    }
+}
+
+#[test]
+fn type_only_anchor_gate_uses_the_strict_floor() {
+    let f = fixture();
+    for (ty, expected) in [("episodic", 0), ("semantic", 3), ("procedural", 3)] {
+        let (_, on) = same_with_and_without(&f.db, only("anchor_gate"), QUERY, None, Some(ty));
+        assert_eq!(on.count("anchor"), expected, "{ty}");
+    }
 }
 
 #[test]
