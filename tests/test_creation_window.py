@@ -69,6 +69,12 @@ def test_creation_window_before_global_candidate_cap():
 
     assert rid not in ids()
     assert ids(**window) == [rid]
+    # The first historical pass is full of future rows. Its retry must
+    # reach the same exact date path, even beyond the global vector cap.
+    assert db.recall_as_of(t - 1, query_embedding=query, top_k=1) == []
+    at_cutoff = db.recall_as_of(t, query_embedding=query, top_k=1)
+    assert [h["rid"] for h in at_cutoff] == [rid]
+
     # A complete date-first search never hit the global candidate cap.
     # A wider window still uses the bounded global search.
     def limits(bounds):
@@ -129,6 +135,28 @@ def test_creation_window_before_global_candidate_cap():
     assert db.stats()["chunk_vectors"] > 1
     assert ids(**window) == [parent, distractor]
     db.close()
+
+
+def test_historical_read_does_not_change_followup_eligibility():
+    db = YantrikDB(":memory:", embedding_dim=8)
+    try:
+        t = time.time() - 3600
+        q = [1.0] + [0.0] * 7
+        old = db.record("original plan", embedding=q, created_at=t)
+        new = db.record("revised plan", embedding=q, created_at=t + 1)
+        db.link(new, old, "supersedes")
+        extra = db.record(
+            "additional detail", embedding=[0.8, 0.6] + [0.0] * 6, created_at=t + 2,
+        )
+        past = db.recall_as_of(t, query_embedding=q, top_k=1)
+        assert [h["rid"] for h in past] == [old]
+        followup = db.recall_refine(
+            original_query_embedding=q, refinement_embedding=q,
+            original_rids=[new], top_k=1,
+        )
+        assert [h["rid"] for h in followup["results"]] == [extra]
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":
