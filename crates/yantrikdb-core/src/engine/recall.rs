@@ -1534,23 +1534,6 @@ impl YantrikDB {
             || source.is_some()
             || certainty_min.is_some();
         let fetch_plan = recall_fetch_plan(top_k, state.vec_index.len(), has_post_filters);
-        let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
-        if fetch_plan.cap_bound {
-            if observe_limit_binding {
-                self.note_recall_candidate_cap_bound(namespace);
-            }
-            tracing::debug!(
-                target: "yantrikdb::recall",
-                requested_top_k = top_k,
-                requested_candidates = fetch_plan.requested_candidates,
-                fetch_k = fetch_plan.fetch_k,
-                candidate_cap = fetch_plan.candidate_cap,
-                index_len = state.vec_index.len(),
-                has_post_filters,
-                counted_since_boot = observe_limit_binding,
-                "recall candidate cap bound"
-            );
-        }
         let fetch_k = fetch_plan.fetch_k;
         // v0.9.3 contract gate: a caller-supplied NaN/wrong-dim QUERY vector
         // poisons every distance in the search. Typed rejection instead.
@@ -1586,6 +1569,36 @@ impl YantrikDB {
                 .vec_index
                 .search_with_windows(query_embedding, fetch_k)?
         };
+        // Report the plan actually used. The date-first path examined
+        // every live parent in the window, including when there were none.
+        // Count parents after collapsing chunks, just like the result pool.
+        let fetch_plan = if window_keys.is_some() {
+            RecallFetchPlan {
+                requested_candidates: vec_results.len(),
+                fetch_k: vec_results.len(),
+                cap_bound: false,
+                ..fetch_plan
+            }
+        } else {
+            fetch_plan
+        };
+        let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
+        if fetch_plan.cap_bound {
+            if observe_limit_binding {
+                self.note_recall_candidate_cap_bound(namespace);
+            }
+            tracing::debug!(
+                target: "yantrikdb::recall",
+                requested_top_k = top_k,
+                requested_candidates = fetch_plan.requested_candidates,
+                fetch_k = fetch_plan.fetch_k,
+                candidate_cap = fetch_plan.candidate_cap,
+                index_len = state.vec_index.len(),
+                has_post_filters,
+                counted_since_boot = observe_limit_binding,
+                "recall candidate cap bound"
+            );
+        }
         // Winning chunk window per candidate — consumed by snippet-span
         // stamping after hydration (engine/snippet.rs). Only trusted for
         // records that actually have chunk vectors (filtered there).

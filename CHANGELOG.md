@@ -100,7 +100,9 @@ this file up to date; contributors are welcome to add an entry under
 - Global recall with a narrow creation-time window can now recover a
   matching memory that stronger out-of-window vectors pushed past the
   candidate cap. This applies when the complete window fits the candidate
-  budget. Named namespaces and event-time bounds retain their existing paths.
+  budget. Retrieval diagnostics count the live parents searched in that
+  window and only report a binding cap on the bounded fallback path.
+  Named namespaces and event-time bounds retain their existing paths.
 
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
