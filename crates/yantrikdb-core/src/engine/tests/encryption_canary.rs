@@ -204,19 +204,30 @@ fn migration_erases_freed_pages_not_merely_live_rows() {
     );
 }
 
-// ── #393: trigger_log.context is record content too ──
+// ── #393: trigger_log is record content too ──
 //
-// The canary suite above never ran a trigger check, so it could not
-// see that a pairing trigger's context — the verbatim text of both
-// records — was persisted as bare JSON while the records themselves
-// were sealed. These tests run the redundancy check end to end. The
-// canary text is longer than the 120-char snippet the trigger's
-// `reason` legitimately carries, and its distinctive tail sits past
-// that cut, so the raw scan can tell the sealed context apart from
-// the (truncated, by design) reason.
+// The canary suite above never ran a trigger check, so it could not see
+// that a pairing trigger was persisted in plaintext while the records
+// themselves were sealed: `context` held the verbatim text of both
+// records, and `reason` held both records' snippets as display text.
+// These tests run the redundancy check end to end and hold the whole
+// table to the suite's rule, with no column exempt. They also cover the
+// rows a store already had, because nothing deletes from trigger_log,
+// so a pre-fix row never expires away on its own.
 
 const TRIG_CANARY_A: &str = "SECRET-CANARY my bank PIN hint is the cat's birthday and the vault word is written on the back of the blue ledger in the harbor office annex records room drawer under codeword ZULU-HARBOR-9917";
 const TRIG_CANARY_B: &str = "SECRET-CANARY my bank PIN hint is the cat's birthday and the vault word is written on the back of the blue ledger in the harbor office annex records room drawer under codeword ZULU-HARBOR-9917!";
+
+/// Fragments of the canary records, including ones inside the first 120
+/// characters, where the reason's snippets used to keep them.
+const TRIG_NEEDLES: [&str; 6] = [
+    "SECRET-CANARY",
+    "bank PIN hint",
+    "cat's birthday",
+    "blue ledger",
+    "records room drawer",
+    "ZULU-HARBOR-9917",
+];
 
 fn write_trigger_canaries(db: &YantrikDB) {
     for (text, emb) in [
@@ -246,8 +257,43 @@ fn write_trigger_canaries(db: &YantrikDB) {
     assert_eq!(persisted.len(), 1, "the near-duplicate pair must fire");
 }
 
+/// Every text column of every trigger_log row, in column order, so a
+/// canary assertion covers the table rather than the column the fix
+/// happened to touch.
+fn stored_trigger_text(db: &YantrikDB) -> Vec<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(
+            "SELECT trigger_id, trigger_type, status, reason, suggested_action, \
+             source_rids, context, COALESCE(cooldown_key, ''), origin_actor \
+             FROM trigger_log ORDER BY trigger_id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        (0..9)
+            .map(|i| r.get::<_, String>(i))
+            .collect::<std::result::Result<Vec<_>, _>>()
+    })
+    .unwrap()
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+fn insert_trigger_row(db: &YantrikDB, trigger_id: &str, status: &str, reason: &str, context: &str) {
+    db.conn()
+        .execute(
+            "INSERT INTO trigger_log \
+             (trigger_id, trigger_type, urgency, status, reason, suggested_action, \
+              source_rids, context, created_at, expires_at, cooldown_key, hlc, origin_actor) \
+             VALUES (?1, 'redundancy', 0.9, ?2, ?3, 'consolidate_or_forget', \
+                     '[]', ?4, 1000.0, 2000.0, NULL, x'00', 'legacy')",
+            rusqlite::params![trigger_id, status, reason, context],
+        )
+        .unwrap();
+}
+
 #[test]
-fn encrypted_trigger_context_is_sealed_at_rest() {
+fn encrypted_trigger_log_is_sealed_at_rest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trig.db");
     {
@@ -255,23 +301,30 @@ fn encrypted_trigger_context_is_sealed_at_rest() {
         assert!(db.is_encrypted());
         write_trigger_canaries(&db);
 
-        // The column itself: sealed and marked, no canary fragment.
-        let stored: String = db
-            .conn()
-            .query_row("SELECT context FROM trigger_log LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert!(
-            stored.starts_with("ENCv1:"),
-            "context on an encrypted store must carry the seal marker, got: {}",
-            &stored[..stored.len().min(24)]
-        );
-        assert!(
-            !stored.contains("SECRET-CANARY"),
-            "PLAINTEXT LEAK: trigger_log.context holds record text on an encrypted store"
-        );
+        // The table itself: both content columns sealed and marked, and
+        // no canary fragment in any text column of any row.
+        let rows = stored_trigger_text(&db);
+        assert_eq!(rows.len(), 1);
+        for (column, value) in [("reason", &rows[0][3]), ("context", &rows[0][6])] {
+            assert!(
+                value.starts_with("ENCv1:"),
+                "{column} on an encrypted store must carry the seal marker, got: {}",
+                &value[..value.len().min(24)]
+            );
+        }
+        for row in &rows {
+            for value in row {
+                for needle in TRIG_NEEDLES {
+                    assert!(
+                        !value.contains(needle),
+                        "PLAINTEXT LEAK: trigger_log holds {needle:?} on an encrypted store"
+                    );
+                }
+            }
+        }
 
-        // The read paths must hand the real context back — a seal that
-        // ate the payload would trade the leak for silent data loss.
+        // The read paths must hand the real context and reason back. A
+        // seal that ate either would trade the leak for silent data loss.
         // (Which record lands in text_a vs text_b follows the check's
         // newest-first row order, so compare the pair as a set.)
         let pending = db.get_pending_triggers(10).unwrap();
@@ -282,6 +335,12 @@ fn encrypted_trigger_context_is_sealed_at_rest() {
         ];
         pair.sort();
         assert_eq!(pair, [TRIG_CANARY_A, TRIG_CANARY_B]);
+        assert!(
+            pending[0].reason.contains("may be redundant")
+                && pending[0].reason.contains("SECRET-CANARY my bank PIN"),
+            "a keyed reader must get the real reason, snippets included: {}",
+            pending[0].reason
+        );
         let history = db.get_trigger_history(None, 10).unwrap();
         assert_eq!(history.len(), 1);
         let mut pair = [
@@ -290,13 +349,44 @@ fn encrypted_trigger_context_is_sealed_at_rest() {
         ];
         pair.sort();
         assert_eq!(pair, [TRIG_CANARY_A, TRIG_CANARY_B]);
+        assert_eq!(history[0].reason, pending[0].reason);
+
+        // The session digest is the reader that made sealing `reason`
+        // worth checking before doing it: its scoped view reads the
+        // column with its own SQL rather than through the listings. Both
+        // views must still show the real display text.
+        for namespace in [Some("probe".to_string()), None] {
+            let digest = db
+                .session_digest(&crate::SessionDigestConfig {
+                    namespace: namespace.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                digest.pending_triggers.len(),
+                1,
+                "digest for {namespace:?} must list the trigger"
+            );
+            assert_eq!(
+                digest.pending_triggers[0].reason, pending[0].reason,
+                "digest for {namespace:?} must unseal the reason"
+            );
+        }
     }
 
-    // And the file itself: nothing past the reason's 120-char snippet
-    // may appear — the full text and its tail codeword stay sealed.
+    // And the file itself. These phrases exist only in the records, the
+    // trigger's context, and its reason, so none of them may appear in
+    // the raw bytes now that all three are sealed.
     let blob = raw_bytes(&path);
     assert!(!blob.is_empty(), "the scan must actually read the file");
-    for needle in [TRIG_CANARY_A, "ZULU-HARBOR-9917", "records room drawer"] {
+    for needle in [
+        TRIG_CANARY_A,
+        "SECRET-CANARY my bank PIN",
+        "bank PIN hint is",
+        "blue ledger in the harbor",
+        "records room drawer",
+        "ZULU-HARBOR-9917",
+    ] {
         assert!(
             !contains(&blob, needle),
             "PLAINTEXT LEAK: {needle:?} found in the raw database file"
@@ -305,36 +395,203 @@ fn encrypted_trigger_context_is_sealed_at_rest() {
 }
 
 #[test]
-fn plaintext_trigger_context_is_stored_verbatim() {
-    // The control for the seal: a plaintext store's trigger_log rows
-    // are byte-identical to before — no marker, no transform — and
-    // read back exactly what was persisted.
+fn pre_fix_trigger_rows_are_healed_on_open() {
+    // The migration, in the shape the oplog one has. Nothing deletes from
+    // trigger_log, since expiry and pruning only move a row's status, so
+    // a row written before the seal would keep its record text forever
+    // without this pass. Two vintages ride along: a fully pre-fix row that
+    // has already expired, and a row from between the two halves of the
+    // fix, whose context is sealed while its reason is still plain.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_trig.db");
+    let k = key();
+    let legacy_reason =
+        "Two memories are 99% similar and may be redundant: 'LEGACY-TRIGGER-CANARY the spare key is taped under the green mailbox' vs 'LEGACY-TRIGGER-CANARY the spare key is taped under the green mailbox!'";
+    let legacy_context = serde_json::json!({
+        "text_a": "LEGACY-TRIGGER-CANARY the spare key is taped under the green mailbox",
+        "text_b": "LEGACY-TRIGGER-CANARY the spare key is taped under the green mailbox!",
+    })
+    .to_string();
+    let half_reason = "Entity 'HALF-SEALED-CANARY' is a hub with 9 connections";
+    let half_context = serde_json::json!({"entity": "HALF-SEALED-CANARY"}).to_string();
+    let sealed_half_context;
+    {
+        let db = YantrikDB::new_encrypted(path.to_str().unwrap(), 4, &k).unwrap();
+        sealed_half_context =
+            YantrikDB::encode_sealed_with(db.encryption(), &half_context).unwrap();
+        insert_trigger_row(
+            &db,
+            "legacy-full",
+            "expired",
+            legacy_reason,
+            &legacy_context,
+        );
+        insert_trigger_row(
+            &db,
+            "legacy-half",
+            "pending",
+            half_reason,
+            &sealed_half_context,
+        );
+    }
+
+    let healed;
+    {
+        let db = YantrikDB::new_encrypted(path.to_str().unwrap(), 4, &k).unwrap();
+        healed = stored_trigger_text(&db);
+        assert_eq!(healed.len(), 2);
+        for row in &healed {
+            assert!(
+                row[3].starts_with("ENCv1:"),
+                "reason must be sealed: {row:?}"
+            );
+            assert!(
+                row[6].starts_with("ENCv1:"),
+                "context must be sealed: {row:?}"
+            );
+            for value in row {
+                for needle in [
+                    "LEGACY-TRIGGER-CANARY",
+                    "green mailbox",
+                    "HALF-SEALED-CANARY",
+                ] {
+                    assert!(
+                        !value.contains(needle),
+                        "PLAINTEXT LEAK: a healed trigger_log still holds {needle:?}"
+                    );
+                }
+            }
+        }
+        // The column that was already sealed stays byte for byte as it
+        // was. Sealing it again would bury the real value a layer deep.
+        let half = healed.iter().find(|r| r[0] == "legacy-half").unwrap();
+        assert_eq!(half[6], sealed_half_context);
+
+        // And both rows still read as what they were, the expired one
+        // through history, since healed history is the point.
+        let history = db.get_trigger_history(None, 10).unwrap();
+        let full = history
+            .iter()
+            .find(|t| t.trigger_id == "legacy-full")
+            .unwrap();
+        assert_eq!(full.reason, legacy_reason);
+        assert_eq!(
+            full.context,
+            serde_json::from_str::<serde_json::Value>(&legacy_context).unwrap()
+        );
+        let pending = db.get_pending_triggers(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reason, half_reason);
+        assert_eq!(pending[0].context["entity"], "HALF-SEALED-CANARY");
+    }
+
+    // Idempotent: a second open finds nothing plain, so it rewrites
+    // nothing, ciphertext included.
+    {
+        let db = YantrikDB::new_encrypted(path.to_str().unwrap(), 4, &k).unwrap();
+        assert_eq!(stored_trigger_text(&db), healed);
+    }
+
+    // Rows are not bytes. The migration rewrites the file, so the pages
+    // that held the plaintext are gone rather than merely freed.
+    let blob = raw_bytes(&path);
+    for needle in [
+        "LEGACY-TRIGGER-CANARY",
+        "spare key is taped",
+        "HALF-SEALED-CANARY",
+    ] {
+        assert!(
+            !contains(&blob, needle),
+            "PLAINTEXT SURVIVES IN FREED PAGES: {needle:?} is still in the raw file after the trigger_log migration"
+        );
+    }
+}
+
+#[test]
+fn one_corrupt_trigger_row_does_not_hide_the_rest() {
+    // Before the seal, a context that did not parse degraded to an empty
+    // object and the listing carried on. A row that will not unseal gets
+    // the same tolerance in both columns, because one damaged row hiding
+    // every good trigger behind it is a worse failure than the damage.
+    let db = YantrikDB::new_encrypted(":memory:", 4, &key()).unwrap();
+    write_trigger_canaries(&db);
+    insert_trigger_row(
+        &db,
+        "corrupt",
+        "pending",
+        "ENCv1:not!valid!base64!",
+        "ENCv1:not!valid!base64!",
+    );
+
+    for listing in [
+        db.get_pending_triggers(10).unwrap(),
+        db.get_trigger_history(None, 10).unwrap(),
+    ] {
+        assert_eq!(listing.len(), 2, "both rows must be listed");
+        let good = listing.iter().find(|t| t.trigger_id != "corrupt").unwrap();
+        assert!(
+            good.reason.contains("SECRET-CANARY my bank PIN"),
+            "the good row keeps its reason: {}",
+            good.reason
+        );
+        assert!(good.context["text_a"].as_str().is_some());
+        let corrupt = listing.iter().find(|t| t.trigger_id == "corrupt").unwrap();
+        assert_eq!(corrupt.reason, "[unreadable trigger reason]");
+        assert_eq!(corrupt.context, serde_json::json!({}));
+    }
+
+    // The digest composes from the same listings, so it survives too.
+    let digest = db
+        .session_digest(&crate::SessionDigestConfig::default())
+        .unwrap();
+    assert_eq!(digest.pending_triggers.len(), 2);
+}
+
+#[test]
+fn plaintext_trigger_log_is_stored_verbatim() {
+    // The control for the seal: a plaintext store's trigger_log rows are
+    // byte-identical to before, with no marker and no transform in either
+    // column, they read back exactly what was persisted, and reopening
+    // the store does not touch them, since the migration is for encrypted
+    // stores only.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plain_trig.db");
-    let db = YantrikDB::new(path.to_str().unwrap(), 4).unwrap();
-    assert!(!db.is_encrypted());
-    write_trigger_canaries(&db);
+    let before;
+    {
+        let db = YantrikDB::new(path.to_str().unwrap(), 4).unwrap();
+        assert!(!db.is_encrypted());
+        write_trigger_canaries(&db);
+        before = stored_trigger_text(&db);
+        assert_eq!(before.len(), 1);
+        assert!(
+            !before[0][3].starts_with("ENCv1:") && !before[0][6].starts_with("ENCv1:"),
+            "a plaintext store must not gain the seal marker"
+        );
+        assert!(
+            before[0][3].contains("SECRET-CANARY my bank PIN"),
+            "control: a plaintext store keeps the reason's snippets as plain text"
+        );
+        assert!(
+            before[0][6].contains("SECRET-CANARY"),
+            "control: a plaintext store keeps the context as plain JSON"
+        );
+        let pending = db.get_pending_triggers(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reason, before[0][3]);
+        let mut pair = [
+            pending[0].context["text_a"].as_str().unwrap(),
+            pending[0].context["text_b"].as_str().unwrap(),
+        ];
+        pair.sort();
+        assert_eq!(pair, [TRIG_CANARY_A, TRIG_CANARY_B]);
+    }
 
-    let stored: String = db
-        .conn()
-        .query_row("SELECT context FROM trigger_log LIMIT 1", [], |r| r.get(0))
-        .unwrap();
-    assert!(
-        !stored.starts_with("ENCv1:"),
-        "a plaintext store must not gain the seal marker"
+    let db = YantrikDB::new(path.to_str().unwrap(), 4).unwrap();
+    assert_eq!(
+        stored_trigger_text(&db),
+        before,
+        "reopening a plaintext store must leave trigger_log byte-identical"
     );
-    assert!(
-        stored.contains("SECRET-CANARY"),
-        "control: a plaintext store keeps the context as plain JSON"
-    );
-    let pending = db.get_pending_triggers(10).unwrap();
-    assert_eq!(pending.len(), 1);
-    let mut pair = [
-        pending[0].context["text_a"].as_str().unwrap(),
-        pending[0].context["text_b"].as_str().unwrap(),
-    ];
-    pair.sort();
-    assert_eq!(pair, [TRIG_CANARY_A, TRIG_CANARY_B]);
 }
 
 #[test]

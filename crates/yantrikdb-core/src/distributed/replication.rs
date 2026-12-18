@@ -12,42 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::YantrikDB;
 use crate::error::Result;
-
-/// Unseal a stored oplog payload given a provider (0.13.2). Mirrors
-/// `YantrikDB::decode_oplog_payload` for the free-function readers that
-/// hold a `Connection` rather than an engine.
-pub(crate) fn decode_oplog_payload_with(
-    enc: Option<&crate::encryption::EncryptionProvider>,
-    stored: &str,
-) -> Result<String> {
-    match stored.strip_prefix(YantrikDB::OPLOG_ENC_PREFIX) {
-        Some(b64) => match enc {
-            Some(e) => e.decrypt_string(b64),
-            None => Err(crate::error::YantrikDbError::Encryption(
-                "oplog payload is encrypted but no key was provided".into(),
-            )),
-        },
-        None => Ok(stored.to_string()),
-    }
-}
-
-/// Seal a payload string for storage on this store (#393). Mirrors
-/// `YantrikDB::encode_trigger_context` for the materializers that hold
-/// a provider rather than an engine: marked ciphertext when the store
-/// is encrypted, the value itself otherwise.
-pub(crate) fn encode_sealed_with(
-    enc: Option<&crate::encryption::EncryptionProvider>,
-    plaintext: &str,
-) -> Result<String> {
-    match enc {
-        Some(e) => Ok(format!(
-            "{}{}",
-            YantrikDB::OPLOG_ENC_PREFIX,
-            e.encrypt_string(plaintext)?
-        )),
-        None => Ok(plaintext.to_string()),
-    }
-}
 use crate::hlc::HLCTimestamp;
 use crate::types::{ScoringRow, SynthesisAdmission};
 
@@ -223,7 +187,7 @@ pub fn extract_ops_since_enc(
             // lose the record silently. `enc` is None on plaintext
             // databases and the row passes through unchanged.
             let payload_str = match enc {
-                Some(e) => decode_oplog_payload_with(Some(e), &payload_str)
+                Some(e) => YantrikDB::decode_sealed_with(Some(e), &payload_str, "oplog payload")
                     .unwrap_or_else(|_| payload_str.clone()),
                 None => payload_str,
             };
@@ -1786,15 +1750,17 @@ fn materialize_trigger_fire(
 
     // #393: the op payload is plaintext on the wire (the oplog seal is
     // an at-rest property), but the context it carries holds verbatim
-    // record text — seal it into THIS store's at-rest form before it
-    // reaches trigger_log, exactly as the leader's persist_trigger did.
-    let context_json = encode_sealed_with(
+    // record text and the reason holds both records' snippets. Seal both
+    // into THIS store's at-rest form before they reach trigger_log,
+    // exactly as the leader's persist_trigger did.
+    let context_json = YantrikDB::encode_sealed_with(
         enc,
         &payload
             .get("context")
             .map(|v| v.to_string())
             .unwrap_or("{}".to_string()),
     )?;
+    let reason = YantrikDB::encode_sealed_with(enc, payload["reason"].as_str().unwrap_or(""))?;
 
     conn.execute(
         "INSERT OR IGNORE INTO trigger_log \
@@ -1805,7 +1771,7 @@ fn materialize_trigger_fire(
             trigger_id,
             payload["trigger_type"].as_str().unwrap_or(""),
             payload["urgency"].as_f64().unwrap_or(0.0),
-            payload["reason"].as_str().unwrap_or(""),
+            reason,
             payload["suggested_action"].as_str().unwrap_or(""),
             payload
                 .get("source_rids")
@@ -1970,11 +1936,12 @@ mod tests {
     }
 
     #[test]
-    fn test_trigger_fire_materializes_sealed_context_on_encrypted_store() {
+    fn test_trigger_fire_materializes_sealed_trigger_on_encrypted_store() {
         // #393: the trigger_fire op payload is plaintext on the wire
         // (the oplog seal is at-rest only), but the replica must not
-        // persist the context it carries as plaintext — it seals into
-        // its own store's at-rest form, as the leader's persist did.
+        // persist the context or the reason it carries as plaintext. It
+        // seals both into its own store's at-rest form, as the leader's
+        // persist did, since the reason holds both records' snippets.
         let db = YantrikDB::new_encrypted(":memory:", 8, &[7u8; 32]).unwrap();
         let canary = "SECRET-CANARY replicated trigger text";
         let hlc = HLCTimestamp {
@@ -1993,7 +1960,7 @@ mod tests {
                 "trigger_id": "trig-393",
                 "trigger_type": "redundancy",
                 "urgency": 0.9,
-                "reason": "two memories are similar",
+                "reason": format!("two memories are similar: '{canary}' vs '{canary}'"),
                 "suggested_action": "consolidate_or_forget",
                 "source_rids": ["rid-a", "rid-b"],
                 "context": {"text_a": canary, "text_b": canary},
@@ -2008,27 +1975,33 @@ mod tests {
         };
         apply_ops(&db, &[op]).unwrap();
 
-        let stored: String = db
+        let (reason, context): (String, String) = db
             .conn()
             .query_row(
-                "SELECT context FROM trigger_log WHERE trigger_id = 'trig-393'",
+                "SELECT reason, context FROM trigger_log WHERE trigger_id = 'trig-393'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert!(
-            stored.starts_with("ENCv1:"),
-            "a replica on an encrypted store must seal the materialized context"
-        );
-        assert!(
-            !stored.contains("SECRET-CANARY"),
-            "PLAINTEXT LEAK: materialized trigger context holds record text"
-        );
+        for (column, stored) in [("reason", &reason), ("context", &context)] {
+            assert!(
+                stored.starts_with("ENCv1:"),
+                "a replica on an encrypted store must seal the materialized {column}"
+            );
+            assert!(
+                !stored.contains("SECRET-CANARY"),
+                "PLAINTEXT LEAK: materialized trigger {column} holds record text"
+            );
+        }
 
-        // And the replica's own read path returns the real context.
+        // And the replica's own read path returns the real values.
         let pending = db.get_pending_triggers(10).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].context["text_a"].as_str().unwrap(), canary);
+        assert_eq!(
+            pending[0].reason,
+            format!("two memories are similar: '{canary}' vs '{canary}'")
+        );
     }
 
     #[test]

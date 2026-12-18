@@ -97,16 +97,23 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
-- **`trigger_log.context` is sealed on encrypted stores (#393).** A
-  pairing trigger's context carries the verbatim text of both records
-  (`text_a` / `text_b` and their snippets), and it was persisted as
-  bare JSON — record plaintext on disk while `is_encrypted()` reported
-  true, on the leader and on every replica that materialized the
-  `trigger_fire` op. Contexts are now stored under the same `ENCv1:`
-  seal as oplog payloads and decoded transparently on read; plaintext
-  stores are byte-identical, and pre-fix rows (bare JSON) still read
-  correctly. Contexts written before this fix remain plaintext until
-  the trigger rows expire; they are not rewritten on open.
+- **`trigger_log.context` and `trigger_log.reason` are sealed on
+  encrypted stores (#393).** A pairing trigger's context carries the
+  verbatim text of both records (`text_a` / `text_b` and their snippets)
+  and its reason carries both records' snippets, and both were persisted
+  in plaintext: record text on disk while `is_encrypted()` reported true,
+  on the leader and on every replica that materialized the `trigger_fire`
+  op. Both columns now use the same `ENCv1:` seal as oplog payloads and
+  are decoded transparently on read, the session digest included, so a
+  keyed reader still sees the real display text. Opening an encrypted
+  store also seals the rows it already had and rewrites the file to erase
+  the freed pages, the way the oplog migration does. That pass matters
+  here, because expiry and pruning only change a trigger's status and
+  nothing deletes from `trigger_log`, so pre-fix rows would not have aged
+  out on their own. Plaintext stores are byte-identical and untouched on
+  open. A single trigger row that cannot be unsealed now degrades to an
+  unreadable reason and an empty context instead of failing the whole
+  pending or history listing.
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
