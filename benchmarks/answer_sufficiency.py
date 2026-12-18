@@ -72,6 +72,20 @@ def prepare(args):
     return blind(cases, tiktoken.get_encoding("cl100k_base"))
 
 
+def serialize(sheet):
+    return "".join(json.dumps(dict(n=n, **item)) + "\n" for n, item in sheet.items())
+
+
+def verified_labels(sheet, text):
+    header, _, body = text.partition("\n")
+    if header != "worksheet-sha256 " + opaque(serialize(sheet)):
+        raise ValueError("review items changed, collect fresh labels")
+    labels = dict(enumerate(body.split(), 1))
+    if set(labels) != set(sheet) or not set(labels.values()) <= set(LABELS):
+        raise ValueError("expected one valid label per unique review item")
+    return labels
+
+
 def literal(item):
     def normalize(s):
         return " ".join(str(s).casefold().split())
@@ -80,8 +94,6 @@ def literal(item):
 
 
 def report(sheet, pairs, labels):
-    if set(labels) != set(sheet) or not set(labels.values()) <= set(LABELS):
-        raise ValueError("expected one valid label per unique review item")
     for side, name in enumerate(("intact", "marked removed")):
         ids = [p[side] for p in pairs]
         matches = [n for n in ids if literal(sheet[n])]
@@ -105,9 +117,8 @@ if __name__ == "__main__":
     sheet, pairs = prepare(args)
     if args.worksheet:
         with args.worksheet.open("x", encoding="utf8") as out:
-            for n, item in sheet.items():
-                print(json.dumps(dict(n=n, **item)), file=out)
+            out.write(serialize(sheet))
         print(len(sheet), "unique items")
     else:
-        labels = args.labels.read_text(encoding="utf-8-sig").split()
-        report(sheet, pairs, dict(enumerate(labels, 1)))
+        labels = verified_labels(sheet, args.labels.read_text(encoding="utf-8-sig"))
+        report(sheet, pairs, labels)
