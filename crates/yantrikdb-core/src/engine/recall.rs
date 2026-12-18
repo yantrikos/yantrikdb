@@ -15,7 +15,11 @@ use super::{now, TextMetadataRow, YantrikDB};
 pub(super) enum SupersessionView {
     Current,
     IncludeAll,
-    AsOf(f64),
+    AsOf {
+        cutoff: f64,
+        /// Widen the vector search only after a short first pass.
+        widen: bool,
+    },
 }
 
 impl From<bool> for SupersessionView {
@@ -1269,9 +1273,8 @@ impl YantrikDB {
         event_after: Option<f64>,
         event_before: Option<f64>,
         // Stamp conflict and trust signals on the results (and count served
-        // superseded rows). False only for the rerank stage's candidate
-        // pool, which stamps the rows it finally returns, after their
-        // reinforcement, so the stamps match plain recall's.
+        // superseded rows). False for rerank and as-of candidate pools.
+        // Both stamp only the rows they finally return.
         stamp: bool,
         excluded: Option<&HashSet<&str>>,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
@@ -1503,7 +1506,12 @@ impl YantrikDB {
         // underfill top_k. Namespace is the ordinary partition key, so making
         // it exhaustive would turn the common scoped-recall path into a near
         // full traversal; namespace-aware indexes are the durable fix there.
-        let has_post_filters = time_window.is_some()
+        // An as-of query often includes nearly the entire store. On its
+        // first pass keep ordinary search depth, still applying the cutoff
+        // in every lane. Its caller retries with the full filtered plan
+        // when too few eligible results survive.
+        let has_post_filters = (time_window.is_some()
+            && !matches!(view, SupersessionView::AsOf { widen: false, .. }))
             || memory_type.is_some()
             || domain.is_some()
             || source.is_some()
@@ -3738,12 +3746,14 @@ impl YantrikDB {
         let filter_superseded = match view {
             SupersessionView::Current => self.status_read_policy(),
             SupersessionView::IncludeAll => false,
-            SupersessionView::AsOf(_) => true,
+            SupersessionView::AsOf { .. } => true,
         };
         if filter_superseded && !scored.is_empty() {
             let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
             let superseded = match view {
-                SupersessionView::AsOf(t) => self.superseded_rids_through(&pool_rids, Some(t))?,
+                SupersessionView::AsOf { cutoff, .. } => {
+                    self.superseded_rids_through(&pool_rids, Some(cutoff))?
+                }
                 _ => self.superseded_rids_among(&pool_rids)?,
             };
             if !superseded.is_empty() {
