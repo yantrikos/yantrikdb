@@ -97,6 +97,13 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **Faster full-text recall for long queries (#449).** Empty namespaces
+  skip the keyword searches. The importance-gated pass skips scopes with
+  no eligible records and reuses matches for repeated terms and ASCII
+  case variants. Each occurrence still contributes as before. On first
+  open the engine builds a partial index over active records above 0.5
+  importance. No API or configuration changes are needed.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not

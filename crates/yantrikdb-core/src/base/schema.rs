@@ -1064,6 +1064,10 @@ CREATE INDEX IF NOT EXISTS idx_memories_importance ON memories(importance DESC);
 CREATE INDEX IF NOT EXISTS idx_memories_consolidation ON memories(consolidation_status);
 CREATE INDEX IF NOT EXISTS idx_memories_storage_tier ON memories(storage_tier);
 CREATE INDEX IF NOT EXISTS idx_memories_namespace ON memories(namespace);
+-- #449: phase 2.5 eligibility. Keep the predicate in sync with
+-- ANCHOR_MIN_IMPORTANCE. Rows at the default 0.5 cost no index entries.
+CREATE INDEX IF NOT EXISTS idx_memories_anchors ON memories(namespace, type)
+    WHERE consolidation_status = 'active' AND importance > 0.5;
 CREATE INDEX IF NOT EXISTS idx_memories_access_count ON memories(access_count);
 -- v32 (structural query / list_records): secondary indexes over the generated
 -- metadata columns, so list-by-kind / FK-by-drive_id are O(log n) index walks
