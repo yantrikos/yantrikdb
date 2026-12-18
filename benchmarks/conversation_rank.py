@@ -18,7 +18,7 @@ def parse(date):
     return dt.datetime.strptime(date, "%Y/%m/%d (%a) %H:%M")
 
 
-def rank(q, *, followup=False, refine=False):
+def rank(q, *, followup=False, refine=False, widen=False):
     db = YantrikDB.with_default(":memory:")
     try:
         reference = parse(q["question_date"])
@@ -32,7 +32,7 @@ def rank(q, *, followup=False, refine=False):
             for j, turn in enumerate(turns):
                 if turn["content"].strip():
                     records.append(dict(text=turn["content"], created_at=created))
-                    if followup:
+                    if followup or widen:
                         # Isolated benchmark stores have no application domains.
                         # Label session occurrences without using support labels.
                         records[-1]["domain"] = f"session-{i}"
@@ -54,7 +54,8 @@ def rank(q, *, followup=False, refine=False):
         vector = db.embed(question)
         start = time.perf_counter()
         hits = db.recall(
-            query=question, query_embedding=vector, top_k=40, skip_reinforce=True
+            query=question, query_embedding=vector, top_k=40, skip_reinforce=True,
+            **({"time_window": (0., now)} if widen else {}),
         )
         elapsed = (time.perf_counter() - start) * 1000
         row = dict(
@@ -62,7 +63,21 @@ def rank(q, *, followup=False, refine=False):
             ms=elapsed,
             hits=[[*index[h["rid"]], h["score"]] for h in hits],
         )
-        if followup:
+        if widen:
+            anchors = list(dict.fromkeys(i for i, _, _ in row["hits"][:6]))[:2]
+            row["scoped"] = []
+            start = time.perf_counter()
+            for anchor in anchors:
+                fresh = db.recall(
+                    query=question, query_embedding=vector, top_k=8,
+                    domain=f"session-{anchor}", time_window=(0., now),
+                    skip_reinforce=True,
+                )
+                positions = [index[h["rid"]] for h in fresh]
+                assert all(i == anchor for i, _ in positions)
+                row["scoped"].append(positions)
+            row["scoped_ms"] = (time.perf_counter() - start) * 1000
+        elif followup:
             session = row["hits"][0][0]
             for scoped in (False, True):
                 start = time.perf_counter()
