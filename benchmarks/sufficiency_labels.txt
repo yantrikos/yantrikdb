@@ -1,0 +1,5 @@
+absent partial full full full full absent partial full absent
+absent full partial full full partial full partial full full
+full partial absent partial partial partial absent absent full absent
+partial full absent absent absent absent full partial partial unclear
+full full partial full conflict full partial
