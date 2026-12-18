@@ -97,6 +97,10 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- `recall_refine` now removes previously seen records before selecting
+  the final results. Other eligible matches can fill those slots, and
+  confidence, coverage and hints reflect the unseen results.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
