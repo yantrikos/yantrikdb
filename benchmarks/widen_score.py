@@ -25,7 +25,7 @@ def assess(picks, lengths, marks, ids, gold, ceiling):
     return bool(gold) and gold <= visible, bool(visible), spend
 
 
-def evaluate(q, row, enc):
+def evaluate(q, row, enc, *, protected=6):
     ids = q["haystack_session_ids"]
     sessions = q["haystack_sessions"]
     times = list(map(parse, q["haystack_dates"]))
@@ -55,7 +55,7 @@ def evaluate(q, row, enc):
     for name, picks in arms.items():
         if len(picks) != len(set(picks)) or len(picks) != len(base) or len(picks) > 8:
             raise ValueError("invalid slot count")
-        if name != "rerank40" and picks[:6] != base[:6]:
+        if name != "rerank40" and picks[:protected] != base[:protected]:
             raise ValueError("protected results changed")
         for pos in picks:
             i, j = pos
