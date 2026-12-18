@@ -40,3 +40,10 @@ python benchmarks/summarize_temporal_replay.py results.jsonl longmemeval_s_clean
 
 The controls were added after the initial trial. The results are exploratory. A deployment decision needs an independent set of real queries with answer-bearing spans, stale revisions, absent answers, and a latency budget.
 
+## Large-store regression
+
+Run `python benchmarks/window_reach.py` with the target release binding. This separate test bypasses keywords, sets importance below the fallback threshold and puts one weak vector inside a two-second window. All decoys score higher by similarity but have a creation time one day later. The 470 public question histories were too small to exercise this failure.
+
+At 101 rows the creation and event windows both worked on main 2e64f7c5. At 10,001 and 11,001 rows the global vector pool excluded the target, so a creation-only search missed it. Event-only and combined bounds still worked. The local change recovers the target at both sizes, also at an exact timestamp. Domain, source, type and disjoint date controls return no rows.
+
+The local branch adds a bounded lookup over the creation-time index for a capped query with no namespace or event filter. It reuses the in-memory vector scan to recover eligible rows missing from the initial candidate pool. It does not bypass the global search or change the public date parameters. If more rows fall inside the interval than the candidate budget permits, it discards the entire supplemental list and keeps the existing behavior. The limit applies before the other eligibility filters. This is a correctness improvement for selective windows, with no measured latency benefit. Named namespaces and explicit event bounds keep their existing retrieval paths.

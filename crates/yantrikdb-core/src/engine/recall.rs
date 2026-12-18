@@ -81,6 +81,21 @@ impl RecallFetchPlan {
     }
 }
 
+/// Return a complete small creation-time window, never an arbitrary prefix.
+/// Use the created_at index even if the global vector pool is full of
+/// stronger out-of-window matches. Wide windows keep the usual ANN path.
+fn narrow_creation_window(
+    conn: &rusqlite::Connection,
+    (start, end): (f64, f64),
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT rid FROM memories WHERE created_at BETWEEN ?1 AND ?2 LIMIT ?3")?;
+    let rows = stmt.query_map(params![start, end, limit + 1], |row| row.get(0))?;
+    let ids = rows.collect::<std::result::Result<Vec<String>, _>>()?;
+    Ok((ids.len() <= limit).then_some(ids))
+}
+
 pub(super) fn recall_fetch_plan(
     top_k: usize,
     index_len: usize,
@@ -1967,15 +1982,34 @@ impl YantrikDB {
         // record is scored by its own vector; a long record's chunk
         // windows are not, so a match deep inside one still needs the
         // vector or keyword lanes.
-        let explain_len_before_namespace = scored.len();
-        let mut namespace_lane_status: Option<(&'static str, String)> = None;
-        if let (Some(_), None) = (namespace, event_allow) {
-            let lane_max = crate::base::tuning::tuning().namespace_lane_max;
+        let explain_len_before_scope = scored.len();
+        let mut scope_lane_status: Option<(&'static str, String)> = None;
+        // A capped global search can miss every row of a narrow saved-time
+        // window. Named namespaces already have this rescue and valid time
+        // has an exhaustive lane. Reuse the vector scoring below, without
+        // scanning the entire cache or changing either existing lane.
+        let created = match (namespace, event_allow, time_window) {
+            (None, None, Some(bounds)) if fetch_plan.cap_bound => {
+                narrow_creation_window(&self.read_conn(), bounds, fetch_k)?
+            }
+            _ => None,
+        };
+        let scope_lane = if created.is_some() {
+            "created_at_window"
+        } else {
+            "namespace"
+        };
+        if (namespace.is_some() && event_allow.is_none()) || created.is_some() {
+            let lane_max = if created.is_some() {
+                fetch_k
+            } else {
+                crate::base::tuning::tuning().namespace_lane_max
+            };
             let vec_yield = explain_len_before_fallback;
             if lane_max == 0 {
-                namespace_lane_status = Some(("never_ran", "disabled by tuning".to_string()));
-            } else if vec_yield * 2 >= fetch_k {
-                namespace_lane_status = Some((
+                scope_lane_status = Some(("never_ran", "disabled by tuning".to_string()));
+            } else if created.is_none() && vec_yield * 2 >= fetch_k {
+                scope_lane_status = Some((
                     "never_ran",
                     format!("vector pool yielded {vec_yield} of fetch_k={fetch_k}"),
                 ));
@@ -1984,28 +2018,38 @@ impl YantrikDB {
                     let existing_rids: std::collections::HashSet<&str> =
                         scored.iter().map(|r| r.rid.as_str()).collect();
                     let cache = self.scoring_cache.read();
-                    cache
-                        .iter()
-                        .filter(|(rid, row)| {
-                            !existing_rids.contains(rid.as_str())
-                                && passes_recall_filters(
-                                    rid,
-                                    row,
-                                    include_consolidated,
-                                    memory_type,
-                                    time_window,
-                                    namespace,
-                                    domain,
-                                    source,
-                                    certainty_min,
-                                    None,
-                                )
-                        })
-                        .map(|(rid, _)| rid.clone())
-                        .collect()
+                    let accepts = |rid: &str, row: &crate::types::ScoringRow| {
+                        !existing_rids.contains(rid)
+                            && passes_recall_filters(
+                                rid,
+                                row,
+                                include_consolidated,
+                                memory_type,
+                                time_window,
+                                namespace,
+                                domain,
+                                source,
+                                certainty_min,
+                                None,
+                            )
+                    };
+                    if let Some(ids) = &created {
+                        ids.iter()
+                            .filter(|rid| {
+                                cache.get(rid.as_str()).is_some_and(|row| accepts(rid, row))
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        cache
+                            .iter()
+                            .filter(|(rid, row)| accepts(rid, row))
+                            .map(|(rid, _)| rid.clone())
+                            .collect()
+                    }
                 };
                 if eligible.len() > lane_max {
-                    namespace_lane_status = Some((
+                    scope_lane_status = Some((
                         "never_ran",
                         format!(
                             "{} eligible rows exceed lane max {lane_max}",
@@ -2045,8 +2089,8 @@ impl YantrikDB {
                         // stamping treat it as one.
                         win_by_rid.insert(rid.to_string(), 0);
                     }
-                    namespace_lane_status = Some((
-                        if scored.len() > explain_len_before_namespace {
+                    scope_lane_status = Some((
+                        if scored.len() > explain_len_before_scope {
                             "ran"
                         } else {
                             "ran_empty"
@@ -2056,8 +2100,8 @@ impl YantrikDB {
                 }
             }
         }
-        let explain_namespace_rids: std::collections::HashSet<String> = if explain_on {
-            scored[explain_len_before_namespace..]
+        let explain_scope_rids: std::collections::HashSet<String> = if explain_on {
+            scored[explain_len_before_scope..]
                 .iter()
                 .map(|r| r.rid.clone())
                 .collect()
@@ -3941,8 +3985,8 @@ impl YantrikDB {
                     if explain_event_universe_rids.contains(&r.rid) {
                         lanes.push("event_time_universe".into());
                     }
-                    if explain_namespace_rids.contains(&r.rid) {
-                        lanes.push("namespace".into());
+                    if explain_scope_rids.contains(&r.rid) {
+                        lanes.push(scope_lane.into());
                     }
                     if pack_rids.contains(&r.rid) {
                         lanes.push("pack".into());
@@ -4092,12 +4136,11 @@ impl YantrikDB {
                     ),
                 );
             }
-            // #414: reported only for namespace-scoped recall, so unscoped
-            // recalls keep their explain shape.
-            if let Some((status, reason)) = namespace_lane_status.as_ref() {
+            // Name the actual scope that supplied the extra candidates.
+            if let Some((status, reason)) = scope_lane_status.as_ref() {
                 lanes.insert(
-                    "namespace".to_string(),
-                    lane(status, explain_namespace_rids.len(), Some(reason.clone())),
+                    scope_lane.to_string(),
+                    lane(status, explain_scope_rids.len(), Some(reason.clone())),
                 );
             }
             lanes.insert(
@@ -5744,5 +5787,33 @@ mod mmr_select_tests {
             vec![(0, f64::NEG_INFINITY)]
         );
         assert!(mmr_select(&[], &[], 5, 0.9, 0.98).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod saved_time_tests {
+    use super::*;
+
+    #[test]
+    fn creation_window_is_inclusive_and_never_returns_a_partial_prefix() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT INTO memories(rid,text,created_at,updated_at,last_access)
+             VALUES ('a','one',1,1,1),('b','two',2,2,2),('c','three',3,3,3);",
+        )
+        .unwrap();
+        let mut ids = narrow_creation_window(&conn, (1.0, 2.0), 2)
+            .unwrap()
+            .unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(narrow_creation_window(&conn, (1.0, 3.0), 2)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            narrow_creation_window(&conn, (4.0, 5.0), 2).unwrap(),
+            Some(vec![])
+        );
     }
 }
