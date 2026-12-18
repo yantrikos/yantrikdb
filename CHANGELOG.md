@@ -97,6 +97,10 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Historical recall checks creation dates and supersession links before
+  selecting the final results. A later plan or a plan already replaced at
+  the cutoff can no longer take the last result slot.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
