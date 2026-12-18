@@ -15,4 +15,3 @@ Test whether additional search inside strong conversations improves complete evi
 - The main outcome requires at least one fully visible marked turn per supporting session. Each turn is clipped to 256 cl100k_base tokens. Repeat with total spend capped at that question's baseline spend, in display order. Report the subset where baseline reached all supporting sessions but missed a marked turn, and the subset with no future-dated sessions. Count residual evidence on abstentions and specific lure positions on synthetic controls. Exclude inconsistent support labels from primary results.
 
 Follow-up selection sees question text, occurrence indices and ranked hits. Scoring of coverage is a separate step. Local session domains are a benchmark convention, not an instruction to overwrite application domains.
-
