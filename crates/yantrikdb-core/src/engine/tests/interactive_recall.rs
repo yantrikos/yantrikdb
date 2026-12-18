@@ -409,3 +409,60 @@ fn test_retrieval_summary_fields() {
         summary.candidate_count
     );
 }
+
+#[test]
+fn recall_refine_fills_unseen_slots_and_reports_only_eligible_records() {
+    use crate::types::CoverageOutcome;
+
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let q = vec_seed(1.0, 8);
+    let mut ids = Vec::new();
+    for i in 1..=25 {
+        ids.push(
+            db.record(
+                &format!("alternative {i}"),
+                "episodic",
+                0.4,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(i as f32, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let refine = |seen: &[String]| db.recall_refine(&q, &q, seen, 1, None, None, None).unwrap();
+    let first = refine(&[]);
+    let winner = first.results[0].rid.clone();
+    let second = refine(&[winner.clone(), winner.clone(), "missing".into()]);
+    assert_eq!(second.results.len(), 1);
+    assert_ne!(second.results[0].rid, winner);
+    assert_eq!(second.coverage.candidate_count, 24);
+    assert_eq!(
+        second.retrieval_summary.top_similarity,
+        second.results[0].scores.similarity
+    );
+    assert_eq!(second.retrieval_limits.requested_top_k, 1);
+
+    // More original IDs than the ordinary 20x candidate pool for top_k=1.
+    let last = refine(&ids[..24]);
+    assert_eq!(last.results.len(), 1);
+    assert_eq!(last.results[0].rid, ids[24]);
+    assert_eq!(last.coverage.candidate_count, 1);
+
+    let exhausted = refine(&ids);
+    assert!(exhausted.results.is_empty());
+    assert_eq!(
+        exhausted.coverage.outcome,
+        CoverageOutcome::NoMatchingRecord
+    );
+    assert_eq!(exhausted.coverage.candidate_count, 0);
+    assert_eq!(exhausted.retrieval_summary.top_similarity, 0.0);
+    assert!(exhausted.coverage.label_request.is_empty());
+    assert!(exhausted.confidence < first.confidence);
+}

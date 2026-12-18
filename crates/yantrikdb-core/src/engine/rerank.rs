@@ -406,6 +406,7 @@ impl YantrikDB {
             namespace,
             domain,
             source,
+            None,
         )?;
         response.results = results;
         let timeline = report.timeline.as_ref().filter(|t| t.moved > 0);
@@ -496,6 +497,7 @@ impl YantrikDB {
                 event_after,
                 event_before,
                 true,
+                None,
             )?;
             if let Some(reason) = &reason {
                 for row in &mut results {
@@ -543,6 +545,7 @@ impl YantrikDB {
             event_after,
             event_before,
             false,
+            None,
         )?;
         report.pool_ms = started.elapsed().as_secs_f64() * 1000.0;
 
