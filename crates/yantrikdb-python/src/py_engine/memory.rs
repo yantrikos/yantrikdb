@@ -482,15 +482,21 @@ impl PyYantrikDB {
     /// committed per record, live after one index rebuild at the end).
     /// Idempotent — an interrupted run continues where it stopped.
     /// Returns `(records_chunked, chunk_vectors_written)`.
-    fn rechunk_long_records(slf: &Bound<'_, Self>) -> PyResult<(usize, usize)> {
+    #[pyo3(signature = (chunk_window = None))]
+    fn rechunk_long_records(
+        slf: &Bound<'_, Self>,
+        chunk_window: Option<usize>,
+    ) -> PyResult<(usize, usize)> {
         let (db, embedder) = Self::engine_and_embedder(slf)?;
         // Same precedence as the probe: the caller's embedder embeds the
         // windows, not the engine's (issue #273). Without this the backfill
         // raised NoEmbedder on a store whose only embedder is Python-side.
         let embedder = embedder.as_ref();
-        run_detached(slf.py(), db, move |db| match embedder {
-            Some(emb) => db.rechunk_long_records_with_batch(py_embed_batch(emb)),
-            None => db.rechunk_long_records(),
+        run_detached(slf.py(), db, move |db| match (embedder, chunk_window) {
+            (Some(emb), Some(w)) => db.rechunk_long_records_with_batch_at(w, py_embed_batch(emb)),
+            (Some(emb), None) => db.rechunk_long_records_with_batch(py_embed_batch(emb)),
+            (None, Some(w)) => db.rechunk_long_records_at(w),
+            (None, None) => db.rechunk_long_records(),
         })
     }
 

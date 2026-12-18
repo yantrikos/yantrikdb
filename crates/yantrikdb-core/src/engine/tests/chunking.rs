@@ -1054,3 +1054,316 @@ fn a_store_from_a_newer_geometry_is_left_alone() {
     assert_eq!(chunk_rows(&db, &capped), rows);
     assert_eq!(geometry_meta(&db).as_deref(), Some("3"));
 }
+
+/// The native path only chunks text longer than the embedder's truncation
+/// window. A caller-chosen geometry gives short records window vectors through
+/// the SAME chunk infrastructure — clamped to the detected window, so a chunk
+/// can never exceed what the embedder sees.
+#[test]
+fn a_smaller_geometry_chunks_records_the_default_window_leaves_alone() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
+    let window = db.detect_embedder_window().unwrap().expect("truncation");
+    assert!(window >= 900, "probed window {window}");
+
+    // 600 chars: below the probed window, so the default path sees nothing.
+    db.record_text(
+        &"a".repeat(600),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+    let (records, vectors) = db.rechunk_long_records().unwrap();
+    assert_eq!(
+        (records, vectors),
+        (0, 0),
+        "nothing is long enough by default"
+    );
+
+    // The same record with a 200-char geometry does get windows.
+    let (records, vectors) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!(records, 1, "one record should be chunked");
+    // window 200, overlap window/5 = 40, stride 160: [0,200), [160,360), [320,520).
+    assert_eq!(vectors, 3, "600 chars at a 200 geometry is three windows");
+
+    // Idempotent: a second call finds nothing left to do.
+    let (records2, vectors2) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!((records2, vectors2), (0, 0));
+
+    // A geometry wider than the embedder's window is clamped, never obeyed. A
+    // clamp IS a geometry change: the rows minted at 200 are purged, and at the
+    // embedder window this 600-char record yields nothing (it fits) — so the
+    // record ends with no chunk vectors at all, which is the intended default
+    // geometry, not an accident.
+    let (re, rv) = db.rechunk_long_records_at(50_000).unwrap();
+    assert_eq!((re, rv), (0, 0), "nothing to mint at the embedder window");
+    assert_eq!(
+        db.chunk_geometry_window(),
+        Some(window),
+        "clamped, not obeyed"
+    );
+    let left: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(left, 0, "the rows of the previous geometry are gone");
+    // ... and zero is refused rather than silently doing nothing.
+    assert!(db.rechunk_long_records_at(0).is_err());
+}
+
+/// The geometry must be *persisted*, not just used once: `snippet.rs` locates a
+/// chunk ordinal by rebuilding the ranges from the text, so it needs the same
+/// window the chunks were minted with. And a store that switches geometry must
+/// drop the old rows — their ordinals stay in range while pointing at other text.
+#[test]
+fn the_chosen_geometry_is_persisted_and_purges_chunks_minted_under_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.db");
+    let p = path.to_str().unwrap().to_string();
+
+    let mut db = YantrikDB::new(&p, 32).unwrap();
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
+    db.detect_embedder_window().unwrap().expect("truncation");
+    db.record_text(
+        &"b".repeat(600),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+
+    // Mint at 200, then ask what the snippet path would use.
+    let (n, v) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!((n, v), (1, 3));
+    assert_eq!(
+        db.snippet_window(),
+        200,
+        "snippet must use the minted geometry"
+    );
+    assert_eq!(db.chunk_geometry_window(), Some(200));
+
+    // Switch geometry: the old rows go, the new ones are minted.
+    let (n2, v2) = db.rechunk_long_records_at(300).unwrap();
+    assert_eq!(n2, 1, "the record must be re-minted at the new geometry");
+    assert!(
+        v2 >= 2,
+        "600 chars at 300 is at least two windows, got {v2}"
+    );
+    assert_eq!(db.snippet_window(), 300);
+    let chunks: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        chunks as usize, v2,
+        "no row from the previous geometry may survive"
+    );
+}
+
+/// The write path must follow the chosen geometry too — otherwise a geometry
+/// switch is undone by the very next record, and the store mixes ordinals from
+/// two windows.
+#[test]
+fn new_records_are_chunked_at_the_stored_geometry_not_the_embedder_window() {
+    let db = YantrikDB::new(":memory:", 32).unwrap();
+    let mut db = db;
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
+    let window = db.detect_embedder_window().unwrap().expect("truncation");
+    assert!(window >= 900);
+
+    // Choose a geometry well below the embedder window.
+    assert_eq!(
+        db.rechunk_long_records_at(200).unwrap(),
+        (0, 0),
+        "nothing to chunk yet"
+    );
+
+    // A 400-char record is BELOW the embedder window, so the default path would
+    // leave it unchunked. It must still get windows at the stored 200.
+    db.record_text(
+        &"c".repeat(400),
+        "episodic",
+        0.5,
+        0.0,
+        604800.0,
+        &serde_json::json!({}),
+        "default",
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap();
+    let chunks: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(
+        chunks >= 2,
+        "the new record must carry windows, got {chunks}"
+    );
+    assert_eq!(db.snippet_window(), 200);
+
+    // A no-op call at the geometry the rows already carry must not purge them.
+    let (again, _) = db.rechunk_long_records_at(200).unwrap();
+    assert_eq!(again, 0, "idempotent at the stored geometry");
+    let kept: i64 = {
+        let conn = db.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        kept, chunks,
+        "rows survive a no-op call at their own geometry"
+    );
+}
+
+/// A **native** embedder without a fingerprint still restores the chunk geometry:
+/// `adopt_persisted_window` returns early on the digest check, so the geometry is
+/// restored before it.
+///
+/// Scope, stated because the first version of this test claimed more: this is the
+/// native path (`YantrikDB::set_embedder` -> `adopt_persisted_window`). A
+/// *Python-side* embedder reaches `adopt_persisted_window` only through a declared
+/// identity (`set_embedder_identity`), which is a different change — so this test
+/// does not cover that path and does not pretend to.
+#[test]
+fn the_chunk_geometry_is_restored_for_a_native_embedder_without_a_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nofp.db");
+    let p = path.to_str().unwrap().to_string();
+
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        db.detect_embedder_window().unwrap().expect("truncation");
+        db.record_text(
+            &"d".repeat(600),
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.rechunk_long_records_at(200).unwrap().0, 1);
+        assert_eq!(db.chunk_geometry_window(), Some(200));
+    }
+
+    {
+        // Reopen with the same fingerprint-less embedder: `adopt_persisted_window`
+        // runs on attach, finds no digest, and must still restore the geometry.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        assert_eq!(
+            db.chunk_geometry_window(),
+            Some(200),
+            "the geometry must survive a reopen without an embedder fingerprint"
+        );
+        assert_eq!(db.snippet_window(), 200);
+    }
+}
+
+/// The harm chain an independent review named: a process that never attaches an
+/// embedder never runs `adopt_persisted_window`, so the in-memory geometry stays 0.
+/// The rows, however, were minted at a chosen geometry by an earlier process —
+/// and `snippet.rs` locates their ordinals by recomputing window ranges. With the
+/// atom at 0 it used DEFAULT_SNIPPET_WINDOW (700) and pointed the snippet at other
+/// text, silently.
+///
+/// The read path holds no connection lock at either call site, so `snippet_window`
+/// may fall back to the stored key. This test pins that fallback — and pins that the
+/// *write* path does not take it (it must not silently chunk without an embedder
+/// window).
+#[test]
+fn snippets_locate_ordinals_with_the_stored_geometry_without_any_embedder_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("noreopen.db");
+    let p = path.to_str().unwrap().to_string();
+
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        db.detect_embedder_window().unwrap().expect("truncation");
+        db.record_text(
+            &"e".repeat(600),
+            "episodic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.rechunk_long_records_at(200).unwrap().0, 1);
+    }
+
+    {
+        // Reopen and attach NOTHING: adopt never runs.
+        let db = YantrikDB::new(&p, 32).unwrap();
+        assert_eq!(
+            db.snippet_window(),
+            200,
+            "snippets must use the geometry the rows were minted at, not the default"
+        );
+        // The write path stays honest: without an embedder window there is nothing
+        // to chunk against, so it must not invent one.
+        assert_eq!(
+            db.chunk_geometry_window(),
+            None,
+            "no embedder window, no write geometry"
+        );
+        assert!(db.rechunk_long_records_at(200).is_err(), "and it says so");
+    }
+}
