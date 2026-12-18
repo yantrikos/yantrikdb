@@ -100,6 +100,7 @@ impl YantrikDB {
                 None,  // event_after (#149)
                 None,  // event_before (#149)
                 false, // stamp only after the final pass
+                None,  // no refinement exclusions
             )
         };
         let (mut pool, limits) = search(false)?;

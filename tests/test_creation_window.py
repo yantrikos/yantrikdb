@@ -69,6 +69,27 @@ def test_creation_window_before_global_candidate_cap():
 
     assert rid not in ids()
     assert ids(**window) == [rid]
+    # A complete date-first search never hit the global candidate cap.
+    # A wider window still uses the bounded global search.
+    def limits(bounds):
+        return db.recall_with_response(
+            query_embedding=query, top_k=3, time_window=bounds,
+            skip_reinforce=True, expand_entities=False,
+        )["retrieval_limits"]
+
+    counter = "recall_candidate_cap_bound_since_boot"
+    before = db.stats()[counter]
+    for bounds, count in [((t, t), 1), ((t + 5, t + 10), 0)]:
+        exact = limits(bounds)
+        assert not exact["cap_bound"], exact
+        assert exact["requested_candidates"] == exact["fetch_k"] == count
+        assert exact["index_len"] > exact["candidate_cap"]
+    assert db.stats()[counter] == before
+    broad = limits((t, t + 86400))
+    assert broad["cap_bound"]
+    assert broad["fetch_k"] == broad["candidate_cap"] == 10_000
+    assert db.stats()[counter] == before + 1
+
     assert ids(**event) == [rid]
     assert ids(**window, **event) == [rid]
     assert not ids(time_window=(t + 5, t + 10))
