@@ -572,20 +572,38 @@ class TestGraphRecall:
         assert alice_result[0]["scores"]["graph_proximity"] > 0.0
 
     def test_entity_type_stored_after_relate(self, db):
-        """relate() should classify and store entity_type correctly."""
+        """relate() should classify and store entity_type correctly.
+
+        #434 contract: a work/project relation no longer forces its subject to
+        `person`; `person` needs a person-person relation plus a name-shaped
+        endpoint. Both sides are pinned here: first the non-person relation
+        leaves the subject `unknown`, then a person-person relation upgrades it.
+        """
         db.relate("Sarah", "data pipeline", rel_type="leads")
         db.relate("FAISS", "recommendation engine", rel_type="used_in")
 
-        # Check entity types via internal DB access (rows are dicts)
+        # A person-project verb alone must not type the subject `person`
+        # (on the production store 96-97% of shape-typed persons were wrong).
         sarah_type = db._conn.execute(
             "SELECT entity_type FROM entities WHERE name = 'Sarah'"
         ).fetchone()["entity_type"]
-        assert sarah_type == "person"
+        assert sarah_type == "unknown", (
+            f"#434: 'leads' must not mint person for Sarah, got {sarah_type!r}"
+        )
 
         faiss_type = db._conn.execute(
             "SELECT entity_type FROM entities WHERE name = 'FAISS'"
         ).fetchone()["entity_type"]
         assert faiss_type == "tech"
+
+        # A person-person relation is the path that still types `person`, and
+        # it upgrades the already-stored `unknown` row (forward-only schema).
+        db.relate("Sarah", "Mike", rel_type="knows")
+        for name in ("Sarah", "Mike"):
+            etype = db._conn.execute(
+                "SELECT entity_type FROM entities WHERE name = ?", (name,)
+            ).fetchone()["entity_type"]
+            assert etype == "person", f"{name} must type person through 'knows', got {etype!r}"
 
         # "data pipeline" was originally expected to fall through to
         # "unknown" because the classifier didn't recognize it. The
