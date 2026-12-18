@@ -30,6 +30,7 @@ mod dimensions;
 mod drafted_facts;
 mod encryption;
 mod fact_key_columns;
+mod fts_shortcuts;
 mod merge_idempotency;
 // 0.13.2: 'encrypted means encrypted', verified against the raw file
 // bytes rather than against the engine's own claim.

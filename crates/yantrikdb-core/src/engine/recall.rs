@@ -143,6 +143,154 @@ where
     }
 }
 
+/// The importance floor of the phase 2.5 anchor scan. One constant feeds the
+/// scan's SQL and the checks that skip the scan, so they cannot drift. It
+/// formats into SQL as `0.5`, the literal the scan always used.
+const ANCHOR_MIN_IMPORTANCE: f64 = 0.5;
+
+/// Whether `namespace` holds an active row. Every keyword-lane statement
+/// applies `consolidation_status = 'active' AND namespace = ?` only after the
+/// FTS join, so for a namespace without one each statement still walks the
+/// whole store's matches to return nothing: about 5 s for a 200-word query
+/// on 110k rows (#447). An error reads as "has rows", the old behaviour.
+fn namespace_has_active_rows(conn: &rusqlite::Connection, namespace: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories \
+         WHERE namespace = ?1 AND consolidation_status = 'active')",
+        params![namespace],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(true)
+}
+
+/// Whether any row passes the phase 2.5 anchor scan's filters other than
+/// MATCH: active, importance above the floor, and the recall's type and
+/// namespace. When none does, every anchor query returns nothing (#447).
+///
+/// This SQL is what decides a skip. Every row it visits costs a read of the
+/// row (about 9 us on a store of long records), so the caller picks the index
+/// that visits fewer: `by_namespace` walks the namespace's rows; otherwise
+/// the `+` prefixes leave SQLite only the importance index, which walks the
+/// rows above the floor. An error reads as "a row passes", the old
+/// behaviour.
+fn anchor_rows_exist(
+    conn: &rusqlite::Connection,
+    memory_type: Option<&str>,
+    namespace: Option<&str>,
+    by_namespace: bool,
+) -> bool {
+    let by_namespace = by_namespace && namespace.is_some();
+    let sql = if by_namespace {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM memories \
+             WHERE namespace = ?2 \
+             AND +importance > {ANCHOR_MIN_IMPORTANCE} \
+             AND +consolidation_status = 'active' \
+             AND (?1 IS NULL OR +type = ?1))"
+        )
+    } else {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM memories \
+             WHERE importance > {ANCHOR_MIN_IMPORTANCE} \
+             AND +consolidation_status = 'active' \
+             AND (?1 IS NULL OR +type = ?1) \
+             AND (?2 IS NULL OR +namespace = ?2))"
+        )
+    };
+    note_fts_statement(
+        if by_namespace {
+            "gate_by_namespace"
+        } else {
+            "gate_by_importance"
+        },
+        "",
+    );
+    conn.prepare_cached(&sql)
+        .and_then(|mut stmt| stmt.query_row(params![memory_type, namespace], |r| r.get(0)))
+        .unwrap_or(true)
+}
+
+/// The key under which phase 2.5 shares one anchor query among keyword
+/// occurrences. Repeats build the same MATCH string. ASCII case variants
+/// differ only in the case of the quoted word (the stem and verb forms come
+/// from the lowercased word), and `memories_fts` uses the default unicode61
+/// tokenizer, which folds ASCII case, so they match the same rows with the
+/// same bm25 rank. Outside ASCII the exact MATCH string is the key: Rust's
+/// lowercasing and the tokenizer's folding are not shown to agree there.
+fn anchor_query_key(keyword: &str, group: &str) -> String {
+    if keyword.is_ascii() {
+        fts_keyword_group(&keyword.to_ascii_lowercase()).1
+    } else {
+        group.to_string()
+    }
+}
+
+/// The #447 keyword-lane shortcuts. Each one only skips work whose result is
+/// already known, so production has them all on; tests turn them off on
+/// their own thread to compare a recall with and without them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FtsShortcuts {
+    /// Skip every FTS statement when the namespace has no active row.
+    pub empty_scope: bool,
+    /// Run each distinct phase 2.5 anchor query once.
+    pub anchor_dedup: bool,
+    /// Skip phase 2.5 when no row in scope can pass its importance floor.
+    pub anchor_gate: bool,
+}
+
+impl FtsShortcuts {
+    pub(crate) const ALL_ON: Self = Self {
+        empty_scope: true,
+        anchor_dedup: true,
+        anchor_gate: true,
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FTS_SHORTCUTS_IN_THIS_THREAD: std::cell::Cell<FtsShortcuts> =
+        const { std::cell::Cell::new(FtsShortcuts::ALL_ON) };
+    /// Every keyword-lane FTS statement this thread ran, as `(phase, MATCH)`.
+    pub(crate) static FTS_STATEMENTS: std::cell::RefCell<Vec<(&'static str, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn fts_shortcuts() -> FtsShortcuts {
+    #[cfg(test)]
+    {
+        FTS_SHORTCUTS_IN_THIS_THREAD.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        FtsShortcuts::ALL_ON
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A fixed scoring time for this thread's recalls. Recency makes two
+    /// recalls a moment apart differ in the last bits of every score, which
+    /// would hide whether a change left scores bit-identical.
+    pub(crate) static RECALL_NOW_IN_THIS_THREAD: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn recall_now() -> f64 {
+    #[cfg(test)]
+    if let Some(t) = RECALL_NOW_IN_THIS_THREAD.with(std::cell::Cell::get) {
+        return t;
+    }
+    now()
+}
+
+#[cfg(test)]
+fn note_fts_statement(phase: &'static str, fts_match: &str) {
+    FTS_STATEMENTS.with(|s| s.borrow_mut().push((phase, fts_match.to_string())));
+}
+
+#[cfg(not(test))]
+fn note_fts_statement(_phase: &'static str, _fts_match: &str) {}
+
 #[cfg(test)]
 thread_local! {
     /// The test stand-in for `YANTRIKDB_PHASE25_DEDUP`: the tuning is read
@@ -1359,6 +1507,39 @@ impl YantrikDB {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Whether the phase 2.5 anchor scan can admit a row (#447 skips it
+    /// when not). One pass over the scoring cache settles "yes" with no SQL
+    /// when it shows a row in scope above the floor. Otherwise the cache only
+    /// picks the cheaper index for [`anchor_rows_exist`], whose answer
+    /// decides: the cache is not the source of truth for these columns, so
+    /// it never skips the scan on its own.
+    fn anchor_scan_can_admit(&self, memory_type: Option<&str>, namespace: Option<&str>) -> bool {
+        let (namespace_rows, above_floor) = {
+            let cache = self.scoring_cache.read();
+            let (mut namespace_rows, mut above_floor) = (0usize, 0usize);
+            for row in cache.values() {
+                let in_namespace = namespace.is_none_or(|ns| row.namespace == ns);
+                namespace_rows += usize::from(in_namespace);
+                if row.importance > ANCHOR_MIN_IMPORTANCE {
+                    if in_namespace
+                        && row.consolidation_status == "active"
+                        && memory_type.is_none_or(|t| row.memory_type == t)
+                    {
+                        return true;
+                    }
+                    above_floor += 1;
+                }
+            }
+            (namespace_rows, above_floor)
+        };
+        anchor_rows_exist(
+            &self.read_conn(),
+            memory_type,
+            namespace,
+            namespace_rows < above_floor,
+        )
+    }
+
     fn recall_inner(
         &self,
         query_embedding: &[f32],
@@ -1463,7 +1644,7 @@ impl YantrikDB {
                 None
             };
         let event_allow = event_allow_owned.as_ref();
-        let ts = now();
+        let ts = recall_now();
 
         // Load per-database learned weights (falls back to defaults if none learned yet)
         let learned_weights = self.load_learned_weights()?;
@@ -2075,6 +2256,16 @@ impl YantrikDB {
         // at step 3.45 (engine/selective.rs). Default: FTS did not run.
         let mut selective_cap = crate::engine::selective::SelectiveCapture::default();
 
+        // #447: with no active row in the namespace, every FTS statement
+        // below (keyword lane and lexical rescue) is known to return zero
+        // rows, so each one returns that without running. The bookkeeping
+        // around them still runs, so explain and capture read as before.
+        let fts_shortcuts = fts_shortcuts();
+        let fts_scope_empty = fts_shortcuts.empty_scope
+            && query_text.is_some()
+            && !self.is_encrypted()
+            && namespace.is_some_and(|ns| !namespace_has_active_rows(&self.read_conn(), ns));
+
         // Step 1.5: FTS5 keyword fallback
         //
         // Catches queries where keywords appear in memory text but HNSW
@@ -2342,6 +2533,12 @@ impl YantrikDB {
                         // query ran and every row decoded. The rows are exactly
                         // what the legacy `filter_map(ok)` collected.
                         let run_fts_phase1 = |q: &str| -> (Vec<(String, f64)>, bool) {
+                            if fts_scope_empty {
+                                // What the statement returns over an empty
+                                // scope: no rows, ran to completion.
+                                return (vec![], true);
+                            }
+                            note_fts_statement("phase1", q);
                             let conn = self.read_conn();
                             let mut stmt = conn.prepare_cached(&fts_sql).ok();
                             if let Some(ref mut stmt) = stmt {
@@ -2509,6 +2706,10 @@ impl YantrikDB {
 
                             // Helper to run Phase 2 with a given FTS query string.
                             let run_fts_phase2 = |q: &str| -> Vec<(String, f64)> {
+                                if fts_scope_empty {
+                                    return vec![];
+                                }
+                                note_fts_statement("phase2", q);
                                 let conn = self.read_conn();
                                 let mut stmt = conn.prepare_cached(&imp_fts_sql).ok();
                                 if let Some(ref mut stmt) = stmt {
@@ -2582,14 +2783,24 @@ impl YantrikDB {
                         // rids join `fts_rids` and their ranks join `lex_ranked`, so
                         // they receive the keyword boost like every other FTS row
                         // (an earlier comment here said they did not).
-                        if keyword_groups.len() >= 2 {
+                        //
+                        // #447: the scan ran one query per word occurrence
+                        // (108 for one 200-word message, about 64% of its FTS
+                        // time). It is now skipped when no row in scope can
+                        // pass its filters other than MATCH, since it would
+                        // admit nothing, and each distinct query runs once.
+                        let run_anchor_scan = keyword_groups.len() >= 2
+                            && !fts_scope_empty
+                            && (!fts_shortcuts.anchor_gate
+                                || self.anchor_scan_can_admit(memory_type, namespace));
+                        if run_anchor_scan {
                             let anchor_fts_sql = if memory_type.is_some() {
                                 format!(
                                     "SELECT m.rid, memories_fts.rank FROM memories m \
                                      JOIN memories_fts ON memories_fts.rowid = m.rowid \
                                      WHERE memories_fts MATCH ?1 \
                                      AND m.consolidation_status = 'active' \
-                                     AND m.importance > 0.5 \
+                                     AND m.importance > {ANCHOR_MIN_IMPORTANCE} \
                                      AND m.type = ?2 \
                                      {} \
                                      ORDER BY m.importance DESC \
@@ -2606,7 +2817,7 @@ impl YantrikDB {
                                      JOIN memories_fts ON memories_fts.rowid = m.rowid \
                                      WHERE memories_fts MATCH ?1 \
                                      AND m.consolidation_status = 'active' \
-                                     AND m.importance > 0.5 \
+                                     AND m.importance > {ANCHOR_MIN_IMPORTANCE} \
                                      {} \
                                      ORDER BY m.importance DESC \
                                      LIMIT 10",
@@ -2626,40 +2837,54 @@ impl YantrikDB {
                             let mut existing_fts: std::collections::HashSet<String> =
                                 fts_rids.iter().cloned().collect();
 
-                            for group in &keyword_groups {
-                                let anchor_hits: Vec<(String, f64)> = {
-                                    let conn = self.read_conn();
-                                    let mut stmt = conn.prepare_cached(&anchor_fts_sql).ok();
-                                    if let Some(ref mut stmt) = stmt {
-                                        let result: std::result::Result<Vec<(String, f64)>, _> =
-                                            if let Some(mt) = memory_type {
-                                                if let Some(ns) = namespace {
-                                                    stmt.query_map(
-                                                        params![group, mt, ns],
-                                                        rid_rank_row,
-                                                    )
-                                                    .map(|rows| {
-                                                        rows.filter_map(|r| r.ok()).collect()
-                                                    })
-                                                } else {
-                                                    stmt.query_map(params![group, mt], rid_rank_row)
-                                                        .map(|rows| {
-                                                            rows.filter_map(|r| r.ok()).collect()
-                                                        })
-                                                }
-                                            } else if let Some(ns) = namespace {
-                                                stmt.query_map(params![group, ns], rid_rank_row)
+                            let run_anchor = |group: &str| -> Vec<(String, f64)> {
+                                note_fts_statement("anchor", group);
+                                let conn = self.read_conn();
+                                let mut stmt = conn.prepare_cached(&anchor_fts_sql).ok();
+                                if let Some(ref mut stmt) = stmt {
+                                    let result: std::result::Result<Vec<(String, f64)>, _> =
+                                        if let Some(mt) = memory_type {
+                                            if let Some(ns) = namespace {
+                                                stmt.query_map(params![group, mt, ns], rid_rank_row)
                                                     .map(|rows| {
                                                         rows.filter_map(|r| r.ok()).collect()
                                                     })
                                             } else {
-                                                stmt.query_map(params![group], rid_rank_row).map(
-                                                    |rows| rows.filter_map(|r| r.ok()).collect(),
-                                                )
-                                            };
-                                        result.unwrap_or_default()
-                                    } else {
-                                        vec![]
+                                                stmt.query_map(params![group, mt], rid_rank_row)
+                                                    .map(|rows| {
+                                                        rows.filter_map(|r| r.ok()).collect()
+                                                    })
+                                            }
+                                        } else if let Some(ns) = namespace {
+                                            stmt.query_map(params![group, ns], rid_rank_row)
+                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                                        } else {
+                                            stmt.query_map(params![group], rid_rank_row)
+                                                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                                        };
+                                    result.unwrap_or_default()
+                                } else {
+                                    vec![]
+                                }
+                            };
+
+                            // Results are replayed once per occurrence, not
+                            // per distinct query: each occurrence still
+                            // appends its rows to `lex_ranked` and offers its
+                            // rids to `fts_rids`, so the pool is what one
+                            // query per occurrence built, including the
+                            // duplicate a repeat pushes with
+                            // YANTRIKDB_PHASE25_DEDUP=off.
+                            let mut anchor_results: HashMap<String, Vec<(String, f64)>> =
+                                HashMap::new();
+                            for (kw, group) in keywords.iter().zip(&keyword_groups) {
+                                let key = anchor_query_key(kw, group);
+                                let anchor_hits = match anchor_results.get(&key) {
+                                    Some(hits) if fts_shortcuts.anchor_dedup => hits.clone(),
+                                    _ => {
+                                        let hits = run_anchor(group);
+                                        anchor_results.insert(key, hits.clone());
+                                        hits
                                     }
                                 };
 
@@ -3148,7 +3373,14 @@ impl YantrikDB {
 
                         let cold_rids: Vec<String> = {
                             let conn = self.read_conn();
-                            let mut stmt = conn.prepare_cached(&cold_sql).ok();
+                            // No statement over an empty scope (#447): the
+                            // `None` arm below returns its zero rows.
+                            let mut stmt = if fts_scope_empty {
+                                None
+                            } else {
+                                note_fts_statement("rescue", &cold_fts);
+                                conn.prepare_cached(&cold_sql).ok()
+                            };
                             if let Some(ref mut stmt) = stmt {
                                 let result: std::result::Result<Vec<String>, _> = if let Some(mt) =
                                     memory_type
