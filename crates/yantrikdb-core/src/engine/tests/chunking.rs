@@ -1054,3 +1054,56 @@ fn a_store_from_a_newer_geometry_is_left_alone() {
     assert_eq!(chunk_rows(&db, &capped), rows);
     assert_eq!(geometry_meta(&db).as_deref(), Some("3"));
 }
+
+/// #317 / #406: a Python-side embedder has no fingerprint, so the detected
+/// window was a no-op on write and chunking deactivated on the next restart.
+/// A caller-declared identity must survive the reopen — and must not leak to a
+/// different declared model.
+#[test]
+fn a_caller_declared_identity_persists_the_window_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.db");
+    let p = path.to_str().unwrap().to_string();
+
+    let found;
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        // No fingerprint on this embedder — the declared identity is what
+        // makes the probe result persistable.
+        db.set_embedder_identity(Some("test/truncating-v1"));
+        found = db.detect_embedder_window().unwrap().expect("truncation");
+        assert_eq!(db.embedder_window(), Some(found));
+    }
+    {
+        // Reopen: without a declared identity nothing may be adopted.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        assert_eq!(db.embedder_window(), None, "no identity, no adoption");
+        db.set_embedder_identity(Some("test/truncating-v1"));
+        assert_eq!(
+            db.embedder_window(),
+            Some(found),
+            "the window must survive the reopen under the same identity"
+        );
+    }
+    {
+        // A different declared model must not inherit the window.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        db.set_embedder(Box::new(TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        }))
+        .unwrap();
+        db.set_embedder_identity(Some("other/model-v2"));
+        assert_eq!(db.embedder_window(), None, "a different identity re-probes");
+    }
+}

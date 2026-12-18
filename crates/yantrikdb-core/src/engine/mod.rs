@@ -177,6 +177,20 @@ pub struct YantrikDB {
     pub(crate) db_path: String,
     pub(crate) hlc: Mutex<HLC>,
     pub(crate) actor_id: String,
+    /// Caller-declared identity of the attached embedder.
+    ///
+    /// A Python-side embedder (a callable handed to `set_embedder`) has no
+    /// fingerprint, so nothing engine-side can key the persisted window to it
+    /// and chunking silently deactivates after a restart (#317, #406). The
+    /// caller is the only party that knows which model it attached, so it may
+    /// declare an id here; `persist_embedder_window` / `adopt_persisted_window`
+    /// use it when no fingerprint exists.
+    ///
+    /// It is a declaration, not a measurement — the same trade
+    /// `adopt_embedder_identity` already makes. A caller who swaps models
+    /// without changing the id is no worse off than today (the window would
+    /// simply be re-probed).
+    pub(crate) runtime_embedder_identity: Mutex<Option<String>>,
     pub(crate) scoring_cache: RwLock<HashMap<String, ScoringRow>>,
     // Issue #41 brainstorm-4 §1: standalone `vec_index` field retired.
     // The vector index now lives ONLY inside `search_state` as
@@ -737,6 +751,18 @@ impl YantrikDB {
     }
 
     /// Create a new YantrikDB instance with an explicit actor_id (for sync tests).
+    /// Declare which embedder is attached, so its detected window can be
+    /// persisted without an engine fingerprint.
+    ///
+    /// Python-side embedders handed to `set_embedder` have no digest, so the
+    /// window probe is a no-op on write and chunking silently deactivates after
+    /// a restart (#317, #406). The caller knows which model it attached; this
+    /// records that declaration and adopts a window already stored under it.
+    pub fn set_embedder_identity(&self, identity: Option<&str>) {
+        *self.runtime_embedder_identity.lock() = identity.map(|s| s.to_string());
+        self.adopt_persisted_window();
+    }
+
     pub fn new_with_actor(db_path: &str, embedding_dim: usize, actor_id: &str) -> Result<Self> {
         let mut db = Self::open(db_path, embedding_dim, Some(actor_id.to_string()), None)?;
         Self::finish_construction(&mut db);
@@ -1829,6 +1855,7 @@ impl YantrikDB {
             db_path: db_path.to_string(),
             hlc: Mutex::new(HLC::new(node_id)),
             actor_id,
+            runtime_embedder_identity: Mutex::new(None),
             scoring_cache: RwLock::new(scoring_cache),
             vec_seq: std::sync::atomic::AtomicU64::new(0),
             pending_op_count: std::sync::atomic::AtomicI64::new(initial_pending),
