@@ -43,6 +43,21 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Added
 
+- Experimental ranking for current plan questions. Set
+  `YANTRIKDB_PLAN_UPDATES=on` before starting the engine to try it. For
+  “What is the current plan for the Orion launch?”, an explicit later
+  statement like “We postponed the Orion launch to Monday” can outrank
+  an earlier schedule. A promoted result carries `plan_update` in
+  `why_retrieved`. The switch defaults to off.
+  The rule checks up to eight leading host candidates for matching,
+  short English statements with a repeated subject of two to six words.
+  The update must score at least 80% of the first result and have at
+  least its certainty. The rule changes no links or stored text. A
+  promoted score is excluded from ranking training. History, dated
+  queries, reranker candidate pools and explicit presentation orders
+  keep their existing behavior. Use explicit links for authoritative
+  replacements, especially for ambiguous references like “we moved it”.
+
 - `YANTRIKDB_PERSON_FILTER` (default `on`, today's behaviour). `off` keeps
   the user's full FTS keyword list instead of dropping words of entities
   typed `person`. Measured and kept on: turning it off cost literal lookups

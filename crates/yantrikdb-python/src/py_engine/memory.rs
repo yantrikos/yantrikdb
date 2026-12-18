@@ -415,7 +415,7 @@ impl PyYantrikDB {
                 // scores are non-negative (the practical case); if the
                 // floor would somehow orphan everything, trim nothing.
                 //
-                // The floor is set by rows WITHOUT the selective-match tag
+                // The floor is set by rows without a selective or plan update tag
                 // (engine/selective.rs). The tag marks only rows whose score
                 // the rule raised; such a score can sit above anything the
                 // composite gives the rest, so letting it set the floor
@@ -425,7 +425,9 @@ impl PyYantrikDB {
                 // rule off no row carries the tag and this is the
                 // historical floor.
                 let tagged = |r: &yantrikdb_core::RecallResult| {
-                    r.why_retrieved.iter().any(|w| w == "selective_and_match")
+                    r.why_retrieved
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "selective_and_match" | "plan_update"))
                 };
                 if results.iter().any(|r| !tagged(r)) {
                     let max_score = results

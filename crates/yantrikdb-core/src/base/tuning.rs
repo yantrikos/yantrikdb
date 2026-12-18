@@ -167,6 +167,9 @@ pub struct Tuning {
     /// top of the cross-encoder it fixed 4 questions and broke none (17
     /// fired); on plain recall it changes nothing. See `engine::rerank`.
     pub rerank_timeline: bool,
+    /// Experimental ranking for explicit changes to named plans.
+    /// YANTRIKDB_PLAN_UPDATES=on enables it for present-day questions.
+    pub plan_updates: bool,
 
     /// Override for the lexical lane's ADDITIVE boost, or negative to defer to
     /// the learned weight (the default).
@@ -358,6 +361,7 @@ impl Default for Tuning {
             rerank_pool: 50,
             rerank_doc_chars: 2000,
             rerank_timeline: true,
+            plan_updates: false,
             keyword_boost_override: -1.0,
             quota_vector: 1.0,
             quota_lexical: 1.0,
@@ -430,6 +434,10 @@ impl Tuning {
                 as usize,
             rerank_doc_chars: env_f64("YANTRIKDB_RERANK_DOC_CHARS", d.rerank_doc_chars as f64)
                 .clamp(200.0, 20000.0) as usize,
+            plan_updates: parse_switch(
+                std::env::var("YANTRIKDB_PLAN_UPDATES").ok().as_deref(),
+                d.plan_updates,
+            ),
             rerank_timeline: parse_switch(
                 std::env::var("YANTRIKDB_RERANK_TIMELINE").ok().as_deref(),
                 d.rerank_timeline,
@@ -507,7 +515,7 @@ impl Tuning {
         let (f, i, g, a, u) = self.normalized_weights();
         format!(
             "budget={:.3} w=[f{:.3},i{:.3},g{:.3},a{:.3},u{:.3}] gate=({:.3},{:.1}) \
-             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={} selective=({},{:.3}) pfilter={}",
+             lane={:.3} floors=[fts{:.3},cold{:.3},val{:.3}] mmr={:.2} nov={:.3}              rerank=(pool{},chars{},timeline{}) fallback=(cap{},strict{}) nslane={}              kb={} quota=[v{:.3},l{:.3},c{:.3},g{:.3},e{:.3}] p25dedup={} selective=({},{:.3}) pfilter={}{}",
             self.policy_budget,
             f,
             i,
@@ -545,6 +553,7 @@ impl Tuning {
             self.selective_match.as_str(),
             self.selective_match_rho,
             if self.person_filter { "on" } else { "off" },
+            if self.plan_updates { " plan_updates=on" } else { "" },
         )
     }
 }
@@ -712,6 +721,10 @@ mod tests {
     fn every_result_changing_knob_moves_the_fingerprint() {
         let base = Tuning::default().fingerprint();
         let variants = [
+            Tuning {
+                plan_updates: true,
+                ..Tuning::default()
+            },
             Tuning {
                 keyword_boost_override: 0.6,
                 ..Tuning::default()

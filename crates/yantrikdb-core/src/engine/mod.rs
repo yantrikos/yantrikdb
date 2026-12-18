@@ -54,6 +54,7 @@ pub(crate) mod op_types;
 pub mod pack;
 mod personality_bias;
 mod perspective_engine;
+mod plan_updates;
 mod planner;
 mod policy;
 mod procedural;

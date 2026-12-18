@@ -689,7 +689,7 @@ impl YantrikDB {
              WHERE i.created_at >= ?1 AND i.weight_generation != ?2 \
              ORDER BY i.episode_id, i.rank",
         )?;
-        // Impressions of rows the selective-match rule raised carry the
+        // Rows raised by selective matching or a plan update carry the
         // marker generation: labels bind there, but the served score is not
         // a function of these features, so they never train or validate.
         let rows = stmt

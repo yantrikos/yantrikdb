@@ -37,8 +37,8 @@ pub(crate) const WEIGHT_REJECTED_REFINE: f64 = 0.5;
 /// (the outcome anchor). Weak positive by design.
 pub(crate) const WEIGHT_CALLER_USED: f64 = 0.3;
 
-/// `weight_generation` of an impression whose row the selective-match rule
-/// raised (`engine/selective.rs`). Real generations start at 0 and only
+/// `weight_generation` of an impression whose row a selective match or plan
+/// update raised. Real generations start at 0 and only
 /// grow, so -1 never names one. The impression exists so that a label on
 /// that row binds to the recall that served it, not to an older recall of
 /// another query; the learner skips it (`load_preference_episodes`)
@@ -94,15 +94,16 @@ impl YantrikDB {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for (rank, r) in results.iter().enumerate() {
-            // A row the selective-match rule raised is recorded like any
+            // A row raised by either ranking rule is recorded like any
             // other, so labels bind to this episode, but under the marker
             // generation the learner excludes: its score is not a function
             // of the features stored here.
-            let generation = if crate::engine::selective::is_tagged(r) {
-                SELECTIVE_MATCH_GENERATION
-            } else {
-                weight_generation
-            };
+            let generation =
+                if crate::engine::selective::is_tagged(r) || super::plan_updates::tagged(r) {
+                    SELECTIVE_MATCH_GENERATION
+                } else {
+                    weight_generation
+                };
             let keyword_boosted = r
                 .why_retrieved
                 .iter()

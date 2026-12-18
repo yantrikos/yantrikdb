@@ -4179,6 +4179,22 @@ impl YantrikDB {
         // each result adds new information by penalizing candidates too similar
         // to already-selected results.
         scored.sort_by(crate::engine::lexical::rank_cmp);
+        // Current plan questions only. Leave explicit historical reads,
+        // reranking candidate pools and presentation orders untouched.
+        if crate::base::tuning::tuning().plan_updates
+            && matches!(view, SupersessionView::Current)
+            && self.status_read_policy()
+            && stamp
+            && top_k > 0
+            && recall_order == RecallOrder::Relevance
+            && time_window.is_none()
+            && event_after.is_none()
+            && event_before.is_none()
+        {
+            if let Some(query) = query_text {
+                self.prefer_plan_update(query, &mut scored, &pack_rids)?;
+            }
+        }
         // Quotas run AFTER the sort, not before: the sort re-orders the
         // whole pool by score, so a quota pass placed above it was silently
         // undone by the very next statement. The function was correct and
@@ -4260,6 +4276,9 @@ impl YantrikDB {
                     }
                     if crate::engine::selective::is_tagged(r) {
                         lanes.push("selective_match".into());
+                    }
+                    if super::plan_updates::tagged(r) {
+                        lanes.push("plan_update".into());
                     }
                     crate::types::ExplainPoolRow {
                         rid: r.rid.clone(),
