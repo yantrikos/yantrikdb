@@ -1,0 +1,11 @@
+# Can one topic query recover evidence from distant sessions?
+
+Keep the initial search and its first timestamp probe. Replace the second timestamp probe with one search over the original time range for the content words of the question. Drop speaker names and stop words. A second variant keeps the speaker names. If there are no content words, use the original policy. This costs at most three searches and two local embeddings per request versus three searches and one embedding. Reuse each unique search within a replay for paired comparisons.
+
+Keep all 40 initial hits, then direct neighbors from the first timestamp, then new topic results in rank order. Cap the pool at 80. Compare using that pool alone with adding a second rank contribution of 2 / (1 + topic rank / 8) for turns that already qualify for selection. Preserve the original three leading results, eight slots and text budget. Use the original question for scoring.
+
+Compare all four variants on the two development histories. Prefer greater cross-session completion among policies matching or improving total completion, then higher total completion, then fewer losses. If none qualifies, take the best by total completion for diagnosis. Freeze one choice before comparison on the other eight histories and all 470 eligible LongMemEval S questions. Count complete coverage in the pool and the final selection, any evidence, cases with evidence over 90 days old, the 240-token check and gains and losses. Report how often the pool recovers missing sessions or distant evidence. Use evidence labels only to measure outcomes. Keep this exploratory given prior use of the data. Require improved cross-session completion and no loss of overall completion on both datasets before considering an opt-in path.
+
+## Development choice
+
+All four policies matched the five complete cross-session cases out of 41. The baseline completed 140 of 230. In order, topic, topic_rank, named and named_rank completed 141, 142, 140 and 141. Advance topic_rank, which gained six and lost four. It recovered four distant cases into the pool while missing two previously reachable cases. It also lost a cross-session case at 240 tokens. Check both weaknesses during comparison.

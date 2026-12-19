@@ -98,13 +98,18 @@ def score_turns(q, rows, *, context=True, voice=True):
     return scores, allowed
 
 
-def select(q, rows, lengths, *, context=True, voice=True):
+def select(q, rows, lengths, *, context=True, voice=True, topic_ranks=None):
     """Protect the first three positions and use the original eight-turn budget."""
     if len(rows) <= 8:
         return rows[:8]
     scores, allowed = score_turns(q, rows, context=context, voice=voice)
     if not scores:
         return rows[:8]
+    if topic_ranks:
+        for i, row in enumerate(rows):
+            rank = topic_ranks.get(row["rid"])
+            if allowed[i] and rank is not None:
+                scores[i] += 2 / (1 + rank / 8)
     chosen = list(range(8))
     credit = 0
     cost = [lengths[r["rid"]] for r in rows]
