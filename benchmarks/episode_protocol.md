@@ -9,3 +9,7 @@ Use the pinned LoCoMo conversations from temporal_expansion.py. The first two ar
 5. Check a store with a corrected decision, distractors and a namespace boundary. Every candidate must come from filtered engine recall. Check that no path can reintroduce a superseded or foreign record.
 
 Keep these policies experimental. Look for more complete results overall and on multi-session questions without losing any-reference coverage in aggregate. Additional searches must improve on the same selector over a single call to justify their cost. Report regressions even when the net count improves.
+
+## Development decision before the eight-history comparison
+
+The first two histories favored disabling the extra reward for new sessions and uncovered terms. Run all three pools with and without that reward. The primary comparison is the single-call, speaker-aware selector without the reward (plain_single) against the original order. Compare plain_split and plain_depth against plain_single to measure the value of extra searches. Check the same single-call selector without the named-author bonus. Keep the other variants as secondary comparisons. No further fitting on the other eight histories.
