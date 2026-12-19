@@ -1700,9 +1700,12 @@ impl YantrikDB {
         learned_weights: &crate::types::LearnedWeights,
         query_sentiment: f64,
         filters: &PackFilters<'_>,
-    ) -> Result<Vec<crate::types::RecallResult>> {
+    ) -> Result<(
+        Vec<crate::types::RecallResult>,
+        std::collections::HashMap<String, f64>,
+    )> {
         let packs = self.pack_snapshot();
-        Ok(Self::collect_pack_candidates_from(
+        let staged = Self::collect_pack_candidates_from(
             &packs,
             query_embedding,
             top_k,
@@ -1711,10 +1714,22 @@ impl YantrikDB {
             query_sentiment,
             filters,
             PackFloor::Off,
-        )?
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect())
+        )?;
+        // #430: the trust tier each row's composite was multiplied by,
+        // read from the same pack snapshot the collector read it from,
+        // keyed by the mount index the collector tagged the row with.
+        // The explain snapshot cannot recover it from the score, and
+        // re-deriving it from the provenance trust word would be a
+        // second copy of the tier table waiting to drift.
+        let tiers = staged
+            .iter()
+            .filter_map(|(idx, r)| {
+                packs
+                    .get(*idx)
+                    .map(|p| (r.rid.clone(), p.trust.tier_multiplier()))
+            })
+            .collect();
+        Ok((staged.into_iter().map(|(_, r)| r).collect(), tiers))
     }
 
     /// Candidate generation over an explicit set of packs (0.18). Each result is tagged with the

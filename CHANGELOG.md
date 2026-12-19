@@ -103,11 +103,22 @@ this file up to date; contributors are welcome to add an entry under
   score read as absent under its own name and nothing said why a
   candidate sat at its pool position. Each row now also carries
   `score` (the final composite at full precision), `contributions`
-  (the same `ScoreContributions` the row's returned hit reports —
-  one object, so the two cannot disagree), and the factors that
-  produced the score: `keyword_boost`, `policy_multiplier`,
-  `agreement_multiplier`, `graph_multiplier` and
-  `valence_multiplier`, stamped where the pipeline applied them.
+  (the same `ScoreContributions` the row's returned hit reports, one
+  object, so the two cannot disagree), and every factor that produced
+  the score, stamped where the pipeline applied it: the policy and
+  query-valence factors inside the composite, the valence, rescue or
+  pack trust factor the row was admitted with, the additive keyword
+  boost, the graph and agreement multipliers, what the selective-match
+  rule and keyword slot reservation each added, and the synthesis
+  representation preference. Composing those factors in pipeline order
+  lands on `score`, and the row says whether it does:
+  `contributions_complete` is computed at the snapshot rather than
+  asserted, with `unitemized_lanes` naming a lane that moved the score
+  without a factor when the snapshot knows it. That flag exists
+  because the first cut of this surface missed the reserve, the rescue
+  lift and the selective rule, which between them moved about a fifth
+  of returned hits on a LongMemEval check while the breakdown still
+  read as complete.
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not

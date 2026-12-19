@@ -370,10 +370,58 @@ pub struct ExplainPoolRow {
     /// for a graph-admitted row; 1.0 when the graph lane never
     /// lifted the row.
     pub graph_multiplier: f64,
-    /// The row's valence multiplier, mirrored from its score
-    /// breakdown so the pool row names every factor of the algebra
-    /// the snapshot can itemize.
-    pub valence_multiplier: f64,
+    /// `query_valence_boost(row valence, query sentiment)`: the
+    /// directional boost inside the adaptive composite itself, mirrored
+    /// from the row's score breakdown (`scores.valence_multiplier` on a
+    /// returned hit). It is NOT the valence lane's admission lift; that
+    /// is [`Self::valence_lane_lift`], and the two multiply
+    /// independently on a valence-admitted row.
+    pub query_valence_boost: f64,
+    /// The bounded `lane_lift_mult(|valence| * importance)` the valence
+    /// scan applied when it admitted this row (`composite * lift`).
+    /// 1.0 when the valence lane did not admit the row.
+    pub valence_lane_lift: f64,
+    /// The bounded `lane_lift_mult(importance)` the lexical-rescue
+    /// (cold) lane applied when it admitted this row
+    /// (`composite * lift`). 1.0 when that lane did not admit the row.
+    pub lexical_rescue_lift: f64,
+    /// The trust-tier multiplier a mounted pack's collector applied to
+    /// this row's composite (signed 0.85, unsigned 0.75, unverified
+    /// 0.60 at the time of writing). 1.0 for host rows. The one factor
+    /// below 1.0: deferring less to an outside source is a discount,
+    /// not a lift.
+    pub pack_trust_multiplier: f64,
+    /// What the selective-match rule added to this row's score at its
+    /// insertion point (`after - before` from the rule's own report,
+    /// so the floor form's replacement score is captured as the net
+    /// change it actually made). 0.0 when the rule did not raise the
+    /// row. Applied after the graph multiplier and before lane
+    /// agreement, which is where the pipeline runs it.
+    pub selective_match_delta: f64,
+    /// What keyword slot reservation added to this row's score. The
+    /// reserve does not add a boost; it overwrites the score with
+    /// `cutoff + epsilon`, so this is that overwrite minus the score
+    /// the row carried into the reserve. 0.0 when the row was not
+    /// reserved.
+    pub keyword_reserve_delta: f64,
+    /// The match-only synthesis representation preference actually
+    /// applied after the reserve (granularity 1.06 and axis 1.04,
+    /// combined when both matched). 1.0 for raw memories and for
+    /// queries that carry no representation intent.
+    pub representation_multiplier: f64,
+    /// Whether the stamped factors recompose `score` exactly (within
+    /// float rounding), computed at the snapshot by actually
+    /// recomposing them, never assumed from which lanes ran. A reader
+    /// may treat a `true` row's breakdown as the whole score. `false`
+    /// means something moved the score without leaving a stamp, and
+    /// [`Self::unitemized_lanes`] names it when the snapshot knows the
+    /// lane; `false` with an empty list is a pipeline bug, not a
+    /// category, because it means a lane changed a score and this
+    /// surface cannot say which one.
+    pub contributions_complete: bool,
+    /// Lanes known to have moved this row's score without an itemized
+    /// factor above. Empty whenever `contributions_complete` is true.
+    pub unitemized_lanes: Vec<String>,
     /// Per-query bm25 lexical strength in (0, 1]. `None` is
     /// CONDITIONAL and the lane block disambiguates it (finding-1
     /// rule: a bare null never stands alone): if
@@ -394,6 +442,53 @@ pub struct ExplainPoolRow {
     pub rank_post_fusion: usize,
     /// Whether this candidate survived MMR/truncation into the results.
     pub selected: bool,
+}
+
+impl ExplainPoolRow {
+    /// The score the stamped factors add up to, composed in the order
+    /// the pipeline applied them:
+    ///
+    /// ```text
+    /// (((((contributions.similarity * policy_multiplier
+    ///       * query_valence_boost * valence_lane_lift
+    ///       * lexical_rescue_lift * pack_trust_multiplier)
+    ///      + keyword_boost) * graph_multiplier
+    ///     + selective_match_delta) * agreement_multiplier
+    ///    + keyword_reserve_delta) * representation_multiplier
+    /// ```
+    ///
+    /// `contributions.similarity` is `w_sim * similarity`, so the first
+    /// line is the row's adaptive composite with its admission lift (at
+    /// most one of the three admission factors differs from 1.0 on any
+    /// row, because at most one lane admitted it). The order matters:
+    /// the keyword boost is additive before the graph multiplier, the
+    /// selective delta lands before lane agreement multiplies it, and
+    /// the reserve overwrite comes after agreement, so no flatter
+    /// formula recomposes every row. Compare against `score` with a
+    /// rounding tolerance, or read `contributions_complete`, which the
+    /// snapshot computed from exactly this function.
+    pub fn recomposed_score(&self) -> f64 {
+        let admitted = self.contributions.similarity
+            * self.policy_multiplier
+            * self.query_valence_boost
+            * self.valence_lane_lift
+            * self.lexical_rescue_lift
+            * self.pack_trust_multiplier;
+        let after_graph = (admitted + self.keyword_boost) * self.graph_multiplier;
+        let after_agreement =
+            (after_graph + self.selective_match_delta) * self.agreement_multiplier;
+        (after_agreement + self.keyword_reserve_delta) * self.representation_multiplier
+    }
+
+    /// Whether [`Self::recomposed_score`] lands on `score`. The
+    /// tolerance covers float rounding only (a stamped delta is an
+    /// `after - before`, and adding it back can move the last bit); it
+    /// sits three orders of magnitude below the 1e-6 ranking
+    /// resolution, so a row that passes here recomposes at every
+    /// precision the engine itself compares.
+    pub fn score_recomposes(&self) -> bool {
+        (self.recomposed_score() - self.score).abs() <= 1e-9 * self.score.abs().max(1.0)
+    }
 }
 
 /// Per-call retrieval-limit diagnostics. This distinguishes a small result

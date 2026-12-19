@@ -183,11 +183,16 @@ pub(crate) fn keyword_lane_boost_with(kb: f64, sim: f64, lex: f64) -> f64 {
 /// candidates are ranked by strength first, cosine as tie-break —
 /// an exact-phrase match with a diluted embedding beats a paraphrase
 /// with a middling one for the rescue slots.
+/// Returns what the overwrite added per reserved rid
+/// (`(cutoff + epsilon) - score before`), because the reserve replaces
+/// a score rather than boosting it and the explain snapshot (#430)
+/// cannot recover the old value from the new one. Rows the reserve did
+/// not touch are absent and mean exactly 0.0.
 pub(crate) fn apply_keyword_reserve(
     scored: &mut [RecallResult],
     lex_by_rid: &HashMap<String, f64>,
     top_k: usize,
-) {
+) -> HashMap<String, f64> {
     // Fix (g), 2026-08-06: sort AND band-edge membership run on
     // QUANTIZED scores. A benign ~1e-6 float-summation jitter exists
     // across engine opens on every build including released; it never
@@ -212,7 +217,7 @@ pub(crate) fn apply_keyword_reserve(
     // trade a slot that would otherwise go to a weaker candidate; when there
     // is no weaker candidate to trade, it must do nothing.
     if cutoff_idx == 0 {
-        return;
+        return HashMap::new();
     }
 
     let mut kw_below: Vec<(usize, f64, f64)> = scored
@@ -253,12 +258,16 @@ pub(crate) fn apply_keyword_reserve(
 
     // Distinct, descending epsilons — reserve rank becomes score rank,
     // so downstream sorting never faces a tie inside the band.
+    let mut added: HashMap<String, f64> = HashMap::new();
     for (pos, (idx, _, _)) in kw_below.into_iter().take(KEYWORD_RESERVE_SLOTS).enumerate() {
+        let before = scored[idx].score;
         scored[idx].score = cutoff_score + 0.001 * (KEYWORD_RESERVE_SLOTS - pos) as f64;
+        added.insert(scored[idx].rid.clone(), scored[idx].score - before);
         scored[idx]
             .why_retrieved
             .push("keyword_reserved".to_string());
     }
+    added
 }
 
 #[cfg(test)]
