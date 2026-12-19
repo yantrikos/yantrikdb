@@ -494,3 +494,87 @@ fn recall_as_of_respects_supersede_edge_time() {
     assert!(today_rids.contains(&new.as_str()));
     assert!(!today_rids.contains(&old.as_str()));
 }
+
+#[test]
+fn recall_as_of_excludes_later_and_replaced_choices_before_selecting_a_winner() {
+    use crate::types::{LinkType, RecordLink};
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let at = 1_780_000_000.0;
+    let mut query = vec![0.0f32; 8];
+    query[0] = 1.0;
+    let write = |text: &str, date: f64, angle: f32| {
+        let mut v = vec![0.0f32; 8];
+        v[0] = angle.cos();
+        v[1] = angle.sin();
+        db.record_with_idempotency(
+            text,
+            "episodic",
+            0.4,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &v,
+            "work",
+            0.8,
+            "general",
+            "user",
+            None,
+            None,
+            Some(date),
+        )
+        .unwrap()
+    };
+    let original = write("approved room", at, 1.3);
+    let mut choices = vec![original.clone()];
+    // At k=1, four ranking slots request 80 vector candidates. Force
+    // the first pass to be entirely ineligible for both cutoffs.
+    for i in 1..=100 {
+        choices.push(write(
+            &format!("alternative {i}"),
+            at + 1.0,
+            i as f32 * 0.006,
+        ));
+    }
+    let read = |time| {
+        db.recall_as_of(&query, 1, time, Some("work"), None)
+            .unwrap()
+    };
+    let earlier = read(at);
+    assert_eq!(
+        earlier.len(),
+        1,
+        "later rows occupied the entire historical pool"
+    );
+    assert_eq!(earlier[0].rid, original);
+
+    let cancelled = write("event cancelled", at + 2.0, 1.4);
+    for old in choices {
+        db.link(
+            &cancelled,
+            &RecordLink {
+                target_rid: old,
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+    }
+    let latest = read(crate::engine::now() + 1.0);
+    assert_eq!(
+        latest.len(),
+        1,
+        "superseded rows occupied the entire historical pool"
+    );
+    assert_eq!(latest[0].rid, cancelled);
+    let then = read(at);
+    assert_eq!(then[0].rid, original);
+    assert_eq!(then[0].superseded_by.as_deref(), Some(cancelled.as_str()));
+    assert!(read(at - 1.0).is_empty());
+    assert!(db
+        .recall_as_of(&query, 0, at, None, None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(read(f64::INFINITY)[0].rid, cancelled);
+    for invalid in [f64::NAN, f64::NEG_INFINITY] {
+        assert!(db.recall_as_of(&query, 1, invalid, None, None).is_err());
+    }
+}

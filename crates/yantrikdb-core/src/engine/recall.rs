@@ -9,6 +9,29 @@ use crate::types::*;
 use super::stage_timer::RecallStage;
 use super::{now, TextMetadataRow, YantrikDB};
 
+/// Which supersession edges may disqualify a candidate before selection.
+/// The public history flag retains its existing current-day semantics.
+#[derive(Clone, Copy)]
+pub(super) enum SupersessionView {
+    Current,
+    IncludeAll,
+    AsOf {
+        cutoff: f64,
+        /// Widen the vector search only after a short first pass.
+        widen: bool,
+    },
+}
+
+impl From<bool> for SupersessionView {
+    fn from(include_superseded: bool) -> Self {
+        if include_superseded {
+            Self::IncludeAll
+        } else {
+            Self::Current
+        }
+    }
+}
+
 /// Issue #46: how the final `recall()` top_k is ordered after MMR.
 ///
 /// - `Relevance` (default): the existing behaviour — sort by composite
@@ -1224,7 +1247,7 @@ impl YantrikDB {
             source,
             certainty_min,
             order,
-            include_superseded,
+            include_superseded.into(),
             event_after,
             event_before,
             true,
@@ -1249,13 +1272,12 @@ impl YantrikDB {
         source: Option<&str>,
         certainty_min: Option<f64>,
         order: Option<&str>,
-        include_superseded: bool,
+        view: SupersessionView,
         event_after: Option<f64>,
         event_before: Option<f64>,
         // Stamp conflict and trust signals on the results (and count served
-        // superseded rows). False only for the rerank stage's candidate
-        // pool, which stamps the rows it finally returns, after their
-        // reinforcement, so the stamps match plain recall's.
+        // superseded rows). False for rerank and as-of candidate pools.
+        // Both stamp only the rows they finally return.
         stamp: bool,
         excluded: Option<&HashSet<&str>>,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
@@ -1284,7 +1306,7 @@ impl YantrikDB {
                 source,
                 certainty_min,
                 order,
-                include_superseded,
+                view,
                 event_after,
                 event_before,
                 attempt == 0,
@@ -1351,7 +1373,7 @@ impl YantrikDB {
                 source,
                 certainty_min,
                 order,
-                include_superseded,
+                include_superseded.into(),
                 event_after,
                 event_before,
                 attempt == 0,
@@ -1393,15 +1415,11 @@ impl YantrikDB {
         // `confidence` order if it wants the user-facing rename.
         certainty_min: Option<f64>,
         order: Option<&str>,
-        // v0.10 Item 1: positive-named re-admission switch (per nuron's
-        // consumer review). When the status read policy is active,
-        // superseded records are EXCLUDED from result eligibility by
-        // default; `include_superseded = true` re-admits them — stamped
-        // with `current_status = Superseded` + `superseded_by` — for
-        // history/archaeology queries ("show me what I used to believe").
-        // On legacy-policy databases this flag is a no-op (everything is
-        // already included).
-        include_superseded: bool,
+        // Under the status read policy, current recall excludes superseded
+        // records by default. include_superseded=true selects IncludeAll
+        // for history, retaining current_status and superseded_by. Legacy
+        // reads already include them. AsOf checks the link at the cutoff.
+        view: SupersessionView,
         // #149 phase 2: valid-time bounds. FILTER-FIRST — when either is
         // set the eligible universe is fetched from the indexed v48
         // columns up front, every lane is constrained to it (via
@@ -1495,7 +1513,12 @@ impl YantrikDB {
         // underfill top_k. Namespace is the ordinary partition key, so making
         // it exhaustive would turn the common scoped-recall path into a near
         // full traversal; namespace-aware indexes are the durable fix there.
-        let has_post_filters = time_window.is_some()
+        // An as-of query often includes nearly the entire store. On its
+        // first pass keep ordinary search depth, still applying the cutoff
+        // in every lane. Its caller retries with the full filtered plan
+        // when too few eligible results survive.
+        let has_post_filters = (time_window.is_some()
+            && !matches!(view, SupersessionView::AsOf { widen: false, .. }))
             || memory_type.is_some()
             || domain.is_some()
             || source.is_some()
@@ -3723,9 +3746,19 @@ impl YantrikDB {
         // Batched against the pool in one IN-clause query; databases
         // with no supersedes edges pay one indexed probe per candidate
         // and filter nothing.
-        if self.status_read_policy() && !include_superseded && !scored.is_empty() {
+        let filter_superseded = match view {
+            SupersessionView::Current => self.status_read_policy(),
+            SupersessionView::IncludeAll => false,
+            SupersessionView::AsOf { .. } => true,
+        };
+        if filter_superseded && !scored.is_empty() {
             let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let superseded = self.superseded_rids_among(&pool_rids)?;
+            let superseded = match view {
+                SupersessionView::AsOf { cutoff, .. } => {
+                    self.superseded_rids_through(&pool_rids, Some(cutoff))?
+                }
+                _ => self.superseded_rids_among(&pool_rids)?,
+            };
             if !superseded.is_empty() {
                 scored.retain(|r| !superseded.contains(&r.rid));
             }
@@ -4681,7 +4714,7 @@ impl YantrikDB {
             source,
             None, // certainty_min (#46) — recall_with_response defers to caller-side filtering
             None, // order (#46) — default relevance
-            include_superseded, // #109: parity with recall — history view keeps the envelope
+            include_superseded.into(), // #109: parity with recall — history view keeps the envelope
             None, // event_after (#149) — no valid-time bound
             None, // event_before (#149)
             true, // stamp
@@ -5149,9 +5182,22 @@ impl YantrikDB {
         let seen: HashSet<&str> = original_rids.iter().map(String::as_str).collect();
         let excluded = (!seen.is_empty()).then_some(&seen);
         let (results, limits) = self.recall_with_limits(
-            &combined, top_k, None, None, false, false, None,
+            &combined,
+            top_k,
+            None,
+            None,
+            false,
+            false,
+            None,
             true, // Refinement must not reinforce memories.
-            namespace, domain, source, None, None, false, None, None,
+            namespace,
+            domain,
+            source,
+            None,
+            None,
+            SupersessionView::Current,
+            None,
+            None,
             true, // Stamp the final unseen results.
             excluded,
         )?;
@@ -5170,6 +5216,14 @@ impl YantrikDB {
         &self,
         rids: &[&str],
     ) -> Result<std::collections::HashSet<String>> {
+        self.superseded_rids_through(rids, None)
+    }
+
+    fn superseded_rids_through(
+        &self,
+        rids: &[&str],
+        as_of: Option<f64>,
+    ) -> Result<std::collections::HashSet<String>> {
         let mut found = std::collections::HashSet::new();
         if rids.is_empty() {
             return Ok(found);
@@ -5182,20 +5236,26 @@ impl YantrikDB {
                 .map(|i| format!("?{}", i + 1))
                 .collect::<Vec<_>>()
                 .join(",");
+            let cutoff = if as_of.is_some() {
+                " AND created_at <= ?"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT DISTINCT target_rid FROM record_links \
                  WHERE link_type = 'supersedes' \
                  AND status = 'active' AND selection_state = 'selected' \
-                 AND target_rid IN ({placeholders})"
+                 AND target_rid IN ({placeholders}){cutoff}"
             );
-            let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-            for r in chunk {
-                param_values.push(Box::new(r.to_string()));
+            let mut bind: Vec<&dyn rusqlite::ToSql> = chunk
+                .iter()
+                .map(|rid| rid as &dyn rusqlite::ToSql)
+                .collect();
+            if let Some(t) = &as_of {
+                bind.push(t);
             }
-            let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                param_values.iter().map(|p| p.as_ref()).collect();
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_ref.as_slice(), |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(bind.as_slice(), |row| row.get::<_, String>(0))?;
             for r in rows {
                 found.insert(r?);
             }
