@@ -1,7 +1,9 @@
 import unittest
 
 from window_fusion import HASHES, WEEK, choose, tune
+from window_fusion_score import TAGS, paired
 from window_histories import answer, corpus, fingerprint
+from window_transfer import recent
 
 
 def hit(i, score):
@@ -40,6 +42,34 @@ class TestFusion(unittest.TestCase):
             self.assertEqual(tune(rows), 2.0)
             rows.append({"gate": win, "fusion": win, "best": 0.8})
             self.assertEqual(tune(rows), 0.6)
+
+    def test_latest_answer_can_be_correct_without_latest_evidence(self):
+        rows = [
+            (30, "For Maple House, our venue is Lima."),
+            (6, "For Maple House, our venue is Paris."),
+            (1, "For Maple House, our venue is Lima."),
+        ]
+        q = {"projects": ["Maple House"], "field": "venue", "first": False}
+        self.assertEqual(answer(rows, [0], q), ["Lima"])
+        self.assertEqual(answer(rows, [1, 0], q), ["Paris"])
+        self.assertEqual(answer(rows, [2, 0, 1], q), ["Lima"])
+
+    def test_sign_test_counts_histories_not_queries(self):
+        rows = [
+            {"seed": s, "a": {"exact": a}, "b": {"exact": not a}}
+            for s, a in [(1, True), (1, False), (2, True), (2, True), (3, True)]
+        ]
+        self.assertEqual(paired(rows, "a", "b", "exact"), (4, 1, 2, 0, 0.5))
+
+    def test_recent_replacements(self):
+        samples = recent()
+        self.assertEqual(fingerprint(samples), TAGS["recent"])
+        for sample in samples:
+            for q in sample["queries"]:
+                if q["group"] == "change":
+                    (i,) = q["gold"]
+                    self.assertEqual(int(sample["rows"][i][0]), 1)
+                    self.assertEqual(int(sample["rows"][i - 1][0]), 6)
 
     def test_frozen_inputs_and_reader(self):
         for split, tag in HASHES.items():
