@@ -43,6 +43,11 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Added
 
+- Python callers can use the experimental [episode helpers](benchmarks/turn_results.md)
+  to import timestamped conversations and retrieve replies from surrounding
+  turns. The helpers use optional NLTK stemming and a caller-supplied token
+  counter. Ordinary recall and the storage schema are unchanged by these helpers.
+
 - `YANTRIKDB_PERSON_FILTER` (default `on`, today's behaviour). `off` keeps
   the user's full FTS keyword list instead of dropping words of entities
   typed `person`. Measured and kept on: turning it off cost literal lookups

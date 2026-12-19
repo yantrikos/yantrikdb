@@ -37,6 +37,137 @@ def _topic(query, speakers, stem):
     return named, {stem(t) for t in re.findall(r"[^\W_]{3,}", body) if t not in _STOP}
 
 
+def session_records(
+    session_id: str,
+    turns: Sequence[tuple[str, str]],
+    *,
+    namespace: str,
+    created_at: float,
+    start_index: int = 0,
+) -> list[dict]:
+    """Prepare one timestamped conversation for record_batch, without writing.
+
+    Use an immutable session ID unique within the namespace. For chunked
+    imports continue the original zero-based positions with start_index.
+    Supply a real session timestamp shared by the turns. Keep distinct turn
+    timestamps when known by setting them on individual items before storage.
+    """
+    if not all(isinstance(s, str) and s.strip() for s in (session_id, namespace)):
+        raise ValueError("session_id and namespace must be nonempty strings")
+    if type(start_index) is not int or start_index < 0 or not math.isfinite(created_at):
+        raise ValueError("invalid start index or timestamp")
+    items = []
+    for n, (author, body) in enumerate(turns, start_index):
+        if not all(isinstance(s, str) and s.strip() for s in (author, body)):
+            raise ValueError("expected a speaker and nonempty turn text")
+        items.append(dict(text=f"{author}: {body}", namespace=namespace, created_at=created_at,
+                          metadata=dict(session_id=session_id, turn_index=n, speaker=author)))
+    return items
+
+
+def _position(row):
+    meta = row.get("metadata")
+    if isinstance(meta, dict):
+        key, n = meta.get("session_id"), meta.get("turn_index")
+        if isinstance(key, str) and key.strip() and type(n) is int and n >= 0:
+            return key, n
+    return None
+
+
+def _neighbors(rows):
+    slots = {}
+    for i, row in enumerate(rows):
+        key = _position(row)
+        if key is not None:
+            slots[key] = i if key not in slots else None
+    result = {}
+    for (session, n), i in slots.items():
+        j = slots.get((session, n + 1))
+        if i is None or j is None:
+            continue
+        a, b = (rows[k]["metadata"].get("speaker") for k in (i, j))
+        if (isinstance(a, str) and a.strip() and isinstance(b, str) and b.strip()
+                and a.strip().casefold() != b.strip().casefold()):
+            result[i, 1] = j
+            result[j, -1] = i
+    return result
+
+
+def _expand_turns(base, search):
+    combined = {r["rid"]: r for r in base}
+    times = dict.fromkeys(r["created_at"] for r in base if _position(r) is not None)
+    for stamp in list(times)[:2]:
+        for row in search((stamp, stamp)):
+            combined.setdefault(row["rid"], row)
+    rows = list(combined.values())
+    links = _neighbors(rows)
+    keep = dict.fromkeys(range(len(base)))
+    for i in range(len(base)):
+        for side in (-1, 1):
+            j = links.get((i, side))
+            if j is not None:
+                keep[j] = None
+    # Preserve ambiguity detected across all searches. Recomputing links
+    # after truncation could make a duplicated position look unique.
+    retained = {j: n for n, j in enumerate(list(keep)[:80])}
+    edges = {(retained[i], side): retained[j] for (i, side), j in links.items()
+             if i in retained and j in retained}
+    return [rows[j] for j in retained], edges
+
+
+def recall_episode(
+    db,
+    query: str,
+    *,
+    namespace: str,
+    count_tokens: Callable[[str], int],
+    use_context: bool = True,
+    search_session_times: bool = False,
+    time_window: tuple[float, float] | None = None,
+    domain: str | None = None,
+    source: str | None = None,
+    memory_type: str | None = None,
+    certainty_min: float | None = None,
+    event_after: float | None = None,
+    event_before: float | None = None,
+) -> list[dict]:
+    """Opt-in English conversation recall. Return at most eight current hits.
+
+    Use trusted speaker, session_id and turn_index metadata. Only adjacent
+    turns by different speakers can supply context. Set use_context=False
+    to use speaker cues alone. Literal user/assistant roles assume that
+    first-person questions come from the user.
+
+    With search_session_times, also search up to two session timestamps for
+    immediate neighbors. This is useful when importing transcripts dated per
+    session. Searches share filters and disable reinforcement. Multiple reads
+    are not a transaction. Use a stable store for multi-read comparisons.
+    """
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise ValueError("supply one namespace")
+    vector = db.embed(query)
+
+    def search(window):
+        hits = db.recall(query=query, query_embedding=vector, top_k=40, namespace=namespace,
+                         time_window=window, domain=domain, source=source, memory_type=memory_type,
+                         certainty_min=certainty_min, event_after=event_after, event_before=event_before,
+                         expand_entities=False, skip_reinforce=True)
+        if len(hits) > 40 or len({r["rid"] for r in hits}) != len(hits):
+            raise ValueError("invalid candidate pool")
+        if any(r["namespace"] != namespace or
+               (window is not None and not window[0] <= r["created_at"] <= window[1])
+               for r in hits):
+            raise ValueError("recall returned a hit outside the requested scope")
+        return [r for r in hits if r["current_status"] == "active" and not r.get("superseded_by")]
+
+    rows = search(time_window)
+    if search_session_times and len(rows) == 40:
+        rows, links = _expand_turns(rows, search)
+    else:
+        links = _neighbors(rows) if use_context else {}
+    return _select(rows, query, count_tokens, voice=True, links=links if use_context else {})
+
+
 def select_episode_hits(
     query: str,
     hits: Sequence[dict],
@@ -64,6 +195,10 @@ def select_episode_hits(
     if len({h["rid"] for h in hits}) != len(hits):
         raise ValueError("duplicate record IDs")
     rows = [h for h in hits if h["current_status"] == "active" and not h.get("superseded_by")]
+    return _select(rows, query, count_tokens, voice=False, links={})
+
+
+def _select(rows, query, count_tokens, *, voice, links):
     if len(rows) <= 8:
         return rows
     names = []
@@ -83,19 +218,38 @@ def select_episode_hits(
     bodies = [row["text"].removeprefix(name + ": ") for row, name in zip(rows, names)]
     matches = [topic.intersection(stem(t) for t in re.findall(r"[^\W_]{2,}", body.lower()))
                for body in bodies]
-    freq = Counter(word for words in matches for word in words)
-    weight = {t: 1 + math.log((len(rows) + 1) / (n + 1)) for t, n in freq.items()}
-    scores = []
+    # Adding a neighbor must not rescale original terms.
+    freq = Counter(word for words in matches[:40] for word in words)
+    weight = {t: 1 + math.log((min(len(rows), 40) + 1) / (freq[t] + 1)) for t in topic}
+    if voice and not named and "user" in speakers and "assistant" in speakers:
+        if re.search(r"\b(i|my|me|mine)\b", query, re.I):
+            named.add("user")
+    questions = [s.rstrip().endswith("?") for s in bodies]
+    scores, allowed = [], []
     for rank, words in enumerate(matches):
+        borrowed = {}
+        if not named or speakers[rank] in named:
+            for side in (-1, 1):
+                j = links.get((rank, side))
+                if j is None:
+                    continue
+                # A preceding question or following statement is stronger
+                # context than the opposite direction. Count each cue once.
+                factor = 0.85 if questions[j] == (side == -1) else 0.4
+                for t in matches[j] - words:
+                    borrowed[t] = max(borrowed.get(t, 0), factor)
         score = 2.0 / (1 + rank / 8)
-        if words:
+        allowed.append(bool(words or borrowed))
+        if allowed[-1]:
             score += math.fsum(weight[t] for t in sorted(words))
+            score += math.fsum(borrowed[t] * weight[t] for t in sorted(borrowed))
             if speakers[rank] in named:
                 score += 2
-            if bodies[rank].rstrip().endswith("?"):
+                if voice and re.search(r"\b(i|i'm|my|we|our|me)\b", bodies[rank].lower()):
+                    score += 1.5
+            if questions[rank]:
                 score -= 1
         scores.append(score)
-
     lengths = [count_tokens(h["text"]) for h in rows]
     if any(type(n) is not int or n < 0 for n in lengths):
         raise ValueError("expected nonnegative integer token counts")
@@ -109,8 +263,8 @@ def select_episode_hits(
         for slot in range(3, 8):
             old = chosen[slot]
             available = min(256, lengths[old]) + credit
-            for i, words in enumerate(matches):
-                if not words or i in chosen or lengths[i] > min(256, available):
+            for i, can_add in enumerate(allowed):
+                if not can_add or i in chosen or lengths[i] > min(256, available):
                     continue
                 delta = scores[i] - scores[old]
                 if delta > gain:
