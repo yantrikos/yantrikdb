@@ -65,6 +65,48 @@ def session_records(
     return items
 
 
+def record_session(
+    db,
+    session_id: str,
+    turns: Sequence[tuple[str, str]],
+    *,
+    namespace: str,
+    created_at: float,
+    start_index: int = 0,
+    embeddings: Sequence[Sequence[float]] | None = None,
+) -> list[str]:
+    """Import immutable turns with durable per-position retry keys.
+
+    Reuse the same writer, namespace, session ID, original positions and
+    timestamp on retry. A changed payload conflicts. Retrying a forgotten
+    turn returns its old ID without restoring it. This does not deduplicate
+    earlier unkeyed writes. Use a new session ID for a different transcript.
+
+    Without embeddings, use a native embedder and one keyed record per turn.
+    These writes are not atomic. Retry the same chunk after interruption.
+    With explicit vectors, use record_batch and preserve the exact vectors
+    on retry. Keep the same embedding mode for a given position.
+    """
+    import hashlib
+
+    items = session_records(session_id, turns, namespace=namespace, created_at=created_at,
+                            start_index=start_index)
+    if embeddings is not None and len(embeddings) != len(items):
+        raise ValueError("expected one embedding per turn")
+    if not items:
+        return []
+    # Claims can outlive the text. Exclude the payload and raw session ID.
+    # The engine scopes these keys to the origin actor and namespace.
+    prefix = "episode:v1:" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    for i, item in enumerate(items):
+        item["idempotency_key"] = f"{prefix}:{start_index + i}"
+        if embeddings is not None:
+            item["embedding"] = embeddings[i]
+    if embeddings is not None:
+        return db.record_batch(items)
+    return [db.record(**item) for item in items]
+
+
 def _speaker(row):
     meta = row.get("metadata")
     name = meta.get("speaker") if isinstance(meta, dict) else None

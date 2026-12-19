@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from yantrikdb.episode import (_STOP, _expand_turns, _pack_turns, _select,
+from yantrikdb.episode import (_STOP, _expand_turns, _pack_turns, _position, _speaker,
                               _stemmer, _topic, recall_episode)
 
 from coverage_replay import score
@@ -20,6 +20,40 @@ from turn_transfer import history, read
 from turn_verify import Trace
 
 POLICIES = ["overlap", "statement", "both"]
+
+
+def _same_turn(a, b):
+    """Require an exact positioned replay. Repeated words alone are not enough."""
+    if _position(a) is None or _position(b) is None or not _speaker(a) or a.get("created_at") is None:
+        return False
+    return all(a.get(k) == b.get(k) for k in (
+        "namespace", "created_at", "text", "metadata", "source", "domain", "type", "memory_type",
+    ))
+
+
+def _replace_copies(rows, selected, scores, allowed, lengths):
+    # Work after packing. Replacing a long duplicate before packing could
+    # let a skipped row push out another selected turn. Keep all original
+    # position conflicts intact while computing neighbor links and scores.
+    result = list(selected)
+    for slot in range(3, len(result)):
+        old = result[slot]
+        if not any(_same_turn(old, prev) for prev in result[:slot]):
+            continue
+        old_index = next(i for i, row in enumerate(rows) if row["rid"] == old["rid"])
+        cap = min(256, lengths[old_index])
+        texts = {r["text"] for r in result}
+        best = None
+        for i, row in enumerate(rows):
+            if not allowed[i] or lengths[i] > cap or row["text"] in texts:
+                continue
+            if _position(row) is None:
+                continue
+            if best is None or scores[i] > scores[best]:
+                best = i
+        if best is not None:
+            result[slot] = rows[best]
+    return result
 
 
 def adjusted(q, rows, lengths, policies):
@@ -98,16 +132,21 @@ def replay(db, q, now, costs, lengths, policies):
     traced = Trace(db)
     args = dict(namespace="default", time_window=(0., now), count_tokens=costs.__getitem__,
                 search_session_times=True)
-    selected = recall_episode(traced, q, **args)
+    prior = recall_episode(traced, q, **args)
     windows = set(traced.by_window)
-    capped = recall_episode(traced, q, max_text_tokens=240, **args)
+    packed_prior = recall_episode(traced, q, max_text_tokens=240, **args)
     if len(windows) > 3 or set(traced.by_window) != windows:
         raise ValueError("search budget changed")
     base = traced.by_window[(0., now)]
     if len(base) != 40:
         raise ValueError("expected full pool")
-    pool, links = _expand_turns(base, traced.by_window.__getitem__)
-    prior = _select(pool, q, costs.__getitem__, voice=True, links=links)
+    pool, _ = _expand_turns(base, traced.by_window.__getitem__)
+    scores, allowed = score_turns(q, pool)
+    sizes = [lengths[row["rid"]] for row in pool]
+    selected, capped = prior, packed_prior
+    if scores:
+        selected = _replace_copies(pool, prior, scores, allowed, sizes)
+        capped = _replace_copies(pool, packed_prior, scores, allowed, sizes)
     variants = {"prior": prior, "copies": selected}
     if policies:
         variants.update(adjusted(q, pool, lengths, policies))
