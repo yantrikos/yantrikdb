@@ -113,21 +113,21 @@ def public(path):
     raise ValueError("insufficient public histories")
 
 
-def public_trial(sample, root):
+def public_trial(sample, root, embed):
     from yantrikdb import Backpressure, YantrikDB
 
     rows, query = sample["rows"], sample["question"]
     now = int(time.time())
     path = root / "source.db"
-    db = YantrikDB.with_default(str(path))
+    db = YantrikDB(str(path), embedding_dim=64)
     ids = []
     try:
-        vector = db.embed(query)
+        vector = embed([query])[0]
         if len(vector) != 64:
             raise ValueError("unexpected dimension")
         for start in range(0, len(rows), 100):
             batch = [
-                {"created_at": now - age, "text": text}
+                {"created_at": now - age, "text": text, "embedding": embed([text])[0]}
                 for age, text in rows[start : start + 100]
             ]
             deadline = time.monotonic() + 45
@@ -152,7 +152,7 @@ def public_trial(sample, root):
             raise ValueError("uncheckpointed database")
         for arm in ARMS:
             clone = shutil.copyfile(path, root / f"{arm}.db")
-            dbs[arm] = YantrikDB.with_default(str(clone))
+            dbs[arm] = YantrikDB(str(clone), embedding_dim=64)
             if dbs[arm].stats()["active_memories"] != len(rows):
                 raise ValueError("incomplete snapshot")
         times = {k: [] for k in ARMS}
@@ -233,7 +233,7 @@ def main():
             for sample in samples:
                 with tempfile.TemporaryDirectory() as tmp:
                     records = (
-                        [public_trial(sample, Path(tmp))]
+                        [public_trial(sample, Path(tmp), embed)]
                         if args.run == "public"
                         else trial(sample, dim, embed, cutoffs[str(dim)], Path(tmp))
                     )
