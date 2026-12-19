@@ -1415,6 +1415,10 @@ impl YantrikDB {
         // `confidence` order if it wants the user-facing rename.
         certainty_min: Option<f64>,
         order: Option<&str>,
+        // Under the status read policy, current recall excludes superseded
+        // records by default. include_superseded=true selects IncludeAll
+        // for history, retaining current_status and superseded_by. Legacy
+        // reads already include them. AsOf checks the link at the cutoff.
         view: SupersessionView,
         // #149 phase 2: valid-time bounds. FILTER-FIRST — when either is
         // set the eligible universe is fetched from the indexed v48

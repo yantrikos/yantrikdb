@@ -55,6 +55,7 @@ const AS_OF_POOL_CAP: usize = 100;
 impl YantrikDB {
     /// Recall against the state of belief at `as_of` (epoch seconds).
     ///
+    /// Positive infinity means now. NaN and negative infinity are invalid.
     /// See the module docs for exact semantics and honest limits.
     pub fn recall_as_of(
         &self,
@@ -64,9 +65,14 @@ impl YantrikDB {
         namespace: Option<&str>,
         memory_type: Option<&str>,
     ) -> Result<Vec<RecallResult>> {
+        let as_of = if as_of == f64::INFINITY {
+            super::now()
+        } else {
+            as_of
+        };
         if !as_of.is_finite() {
             return Err(crate::error::YantrikDbError::InvalidInput(
-                "recall_as_of requires a finite timestamp".into(),
+                "recall_as_of requires a finite timestamp or positive infinity".into(),
             ));
         }
         let fetch_k = top_k

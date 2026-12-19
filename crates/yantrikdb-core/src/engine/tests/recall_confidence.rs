@@ -573,5 +573,8 @@ fn recall_as_of_excludes_later_and_replaced_choices_before_selecting_a_winner() 
         .recall_as_of(&query, 0, at, None, None)
         .unwrap()
         .is_empty());
-    assert!(db.recall_as_of(&query, 1, f64::NAN, None, None).is_err());
+    assert_eq!(read(f64::INFINITY)[0].rid, cancelled);
+    for invalid in [f64::NAN, f64::NEG_INFINITY] {
+        assert!(db.recall_as_of(&query, 1, invalid, None, None).is_err());
+    }
 }
