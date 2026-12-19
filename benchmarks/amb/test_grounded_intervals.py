@@ -30,6 +30,25 @@ class GroundedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_sources(result, user_memories(HISTORY.replace("March 1", "March 2")))
 
+    def test_mixed_speaker_block_does_not_borrow_a_user_label(self):
+        history = """## Memory 1
+[Turn 1] User: The harbor inspection was on February 28, 2024.
+[Turn 2] Assistant: The lighthouse reopening was March 1, 2024.
+[Turn 3] (cont.) The lighthouse reopening was March 2, 2024.
+"""
+        self.assertIsNone(resolve(QUERY, user_memories(history)))
+        history += "[Turn 4] User: The lighthouse reopening was March 3, 2024."
+        rows = user_memories(history)
+        self.assertEqual([m.turn for m in rows], [1, 4])
+        result = resolve(QUERY, rows)
+        self.assertEqual(result.right.turn, 4)
+        self.assertEqual(result.days, 4)
+        check_sources(result, rows)
+        block = history.split("\n", 1)[1]
+        self.assertEqual(block[result.right.start:result.right.end], "March 3, 2024")
+        with self.assertRaises(ValueError):
+            check_sources(result, rows[:1])
+
     def test_missing_support_never_uses_suggestion(self):
         self.assertIsNone(resolve(QUERY, self.messages[:1]))
         self.assertIsNone(remove_endpoint(QUERY, self.messages, date(2024, 2, 28)))

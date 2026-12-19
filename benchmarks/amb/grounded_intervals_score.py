@@ -35,15 +35,19 @@ def reference(text):
 
 
 def check_sources(interval, memories):
-    by_id = {m.number: m for m in memories}
     for c in (interval.left, interval.right):
-        m = by_id[c.memory]
-        if c.turn != m.turn or list(mentions(m.text[c.start:c.end])) != [c.day]:
+        matches = [m for m in memories if m.number == c.memory and m.turn == c.turn
+                   and m.offset <= c.start < c.end <= m.offset + len(m.text)]
+        if len(matches) != 1:
+            raise ValueError("citation outside its source turn")
+        m = matches[0]
+        if list(mentions(m.text[c.start - m.offset:c.end - m.offset])) != [c.day]:
             raise ValueError("citation does not match its memory")
 
 
 def remove_endpoint(query, memories, day):
-    stripped = [m for m in memories if day not in set(mentions(m.text))]
+    blocked = {m.number for m in memories if day in set(mentions(m.text))}
+    stripped = [m for m in memories if m.number not in blocked]
     return resolve(query, stripped, default_year=2024)
 
 

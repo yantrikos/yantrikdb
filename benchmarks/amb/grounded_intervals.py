@@ -17,6 +17,7 @@ would could should what during get go into as up can you your please we they if 
 """.split())
 TOKEN = re.compile(r"[a-z]+|\d+(?:,\d{3})*", re.I)
 BARE = re.compile(r"\s*(\d+(?:\.\d+)?)\s+(days?|weeks?)\.?\s*", re.I)
+TURN = re.compile(r"(?m)^\[Turn \d+\]")
 USER = re.compile(r"^\[Turn (\d+)\] User:\s*")
 UNSURE = re.compile(
     r"\b(?:maybe|possibly|tentative(?:ly)?|instead|either|cancelled|canceled|"
@@ -29,6 +30,7 @@ class Memory:
     number: int
     turn: int
     text: str
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -77,9 +79,14 @@ def user_memories(section):
         if int(number) in seen:
             raise ValueError("duplicate memory number")
         seen.add(int(number))
-        match = USER.match(text)
-        if match:
-            memories.append(Memory(int(number), int(match[1]), text))
+        # A single retrieved block may contain several speakers. Terminate
+        # attribution at each marker, including unknown continuations.
+        starts = [m.start() for m in TURN.finditer(text)] + [len(text)]
+        for start, end in zip(starts, starts[1:]):
+            part = text[start:end]
+            match = USER.match(part)
+            if match:
+                memories.append(Memory(int(number), int(match[1]), part, start))
     return memories
 
 
@@ -143,7 +150,7 @@ def candidates(memory, default_year):
             day = next(mentions(literal), None)
             if not day:
                 continue
-            offset = sentence.start() + clause.start()
+            offset = memory.offset + sentence.start() + clause.start()
             source = Citation(day, memory.number, memory.turn, offset + m.start(),
                               offset + m.end(), implied)
             before = fragment[:m.start()].split()[-16:]
