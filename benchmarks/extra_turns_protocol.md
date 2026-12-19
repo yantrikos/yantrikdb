@@ -1,0 +1,9 @@
+# Extra turns after the original eight
+
+Keep the existing three reads, one local embedding, candidate pool and first eight results. After selection, try up to four more eligible messages by descending conversation score, breaking ties by original pool position. Require a trusted speaker, positive cost and at most 256 tokens per added message. Skip messages too large for the remaining extra allowance. Compare with the next unseen messages in engine order from the same pool at the same limits. Measure the first two additions separately.
+
+On the two LoCoMo development histories, using only leftover display credit added zero complete cases to 140 of 230. Giving the additions 128 text tokens reached 161 versus 147 for pool order. Prioritizing previously absent sessions reached 148. Restricting to an estimated author reached 160. A 512-token allowance reached 163 for conversation score. Carry 128 and 512 with conversation score and the pool order controls to the comparison. Count complete, any, cross-session, cross-day, extra text, messages appended and those cited. Verify preservation of original results and a separate 240-token whole-message cap.
+
+As a secondary comparison, keep eight results and try spending 32 extra tokens on exchanges after regular selection. On development this reached 155 with no complete losses. Larger increases of 64, 128 and 512 all lost at least one complete result. Do not promote this variant if it drops complete results on individual questions.
+
+Require positive complete gains on both comparison datasets and both cross-session subsets to offer an opt-in extension. Require a gain over simply appending in pool order for each dataset overall at the chosen allowance. Keep existing defaults and explicitly report the added text. These are previously used histories and evidence labels. No answer model participates.
