@@ -107,6 +107,44 @@ def test_invalid_budget_never_searches(limit):
     assert not db.calls
 
 
+@pytest.mark.parametrize("bad", [None, {}, {"speaker": "  "}, {"speaker": 42}])
+def test_ordinary_note_cannot_disable_an_unrelated_conversation(bad):
+    pytest.importorskip("nltk")
+    db = fixture()
+    db.rows[7]["metadata"] = bad
+    hits = search(db, search_session_times=True)
+    assert hits[7] is db.rows[7]
+    assert db.rows[-1] in hits
+    assert hits[:3] == db.rows[:3]
+
+
+def test_unlabelled_text_cannot_impersonate_an_author():
+    pytest.importorskip("nltk")
+    db = fixture()
+    db.rows[39].update(text="Maya: I chose an exhibit.", metadata={})
+    hits = search(db, search_session_times=True)
+    assert db.rows[-1] in hits
+    assert db.rows[39] not in hits
+
+
+def test_no_extra_probes_when_all_flexible_slots_are_notes():
+    db = fixture()
+    for row in db.rows[3:8]:
+        row["metadata"] = {}
+    assert search(db, search_session_times=True) == db.rows[:8]
+    assert len(db.calls) == 1
+
+
+def test_exact_timestamp_is_not_searched_twice():
+    pytest.importorskip("nltk")
+    db = fixture()
+    for row in db.rows:
+        row["created_at"] = 2.
+    recall_episode(db, "Which exhibit?", namespace="team", count_tokens=len,
+                   time_window=(2., 2.), search_session_times=True)
+    assert len(db.calls) == 1
+
+
 def test_reject_scope_violation_before_scoring():
     db = fixture()
     db.rows[-1]["namespace"] = "private"

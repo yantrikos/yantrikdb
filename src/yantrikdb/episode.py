@@ -65,6 +65,12 @@ def session_records(
     return items
 
 
+def _speaker(row):
+    meta = row.get("metadata")
+    name = meta.get("speaker") if isinstance(meta, dict) else None
+    return name if isinstance(name, str) and name.strip() else ""
+
+
 def _position(row):
     meta = row.get("metadata")
     if isinstance(meta, dict):
@@ -85,9 +91,8 @@ def _neighbors(rows):
         j = slots.get((session, n + 1))
         if i is None or j is None:
             continue
-        a, b = (rows[k]["metadata"].get("speaker") for k in (i, j))
-        if (isinstance(a, str) and a.strip() and isinstance(b, str) and b.strip()
-                and a.strip().casefold() != b.strip().casefold()):
+        a, b = (_speaker(rows[k]).strip().casefold() for k in (i, j))
+        if a and b and a != b:
             result[i, 1] = j
             result[j, -1] = i
     return result
@@ -137,7 +142,8 @@ def recall_episode(
     Use trusted speaker, session_id and turn_index metadata. Only adjacent
     turns by different speakers can supply context. Set use_context=False
     to use speaker cues alone. Literal user/assistant roles assume that
-    first-person questions come from the user.
+    first-person questions come from the user. Results without speaker
+    labels keep their original positions and cannot supply context.
 
     With search_session_times, also search up to two session timestamps for
     immediate neighbors. This is useful when importing transcripts dated per
@@ -168,7 +174,11 @@ def recall_episode(
         return [r for r in hits if r["current_status"] == "active" and not r.get("superseded_by")]
 
     rows = search(time_window)
-    if search_session_times and len(rows) == 40:
+    exact_time = time_window is not None and time_window[0] == time_window[1]
+    # There is no room for additional turns if every flexible position
+    # is an unlabelled note. Exact-time requests already ran the probe.
+    if (search_session_times and not exact_time and len(rows) == 40
+            and any(_speaker(row) for row in rows[3:8])):
         rows, links = _expand_turns(rows, search)
     else:
         links = _neighbors(rows) if use_context else {}
@@ -217,27 +227,28 @@ def select_episode_hits(
     if len({h["rid"] for h in hits}) != len(hits):
         raise ValueError("duplicate record IDs")
     rows = [h for h in hits if h["current_status"] == "active" and not h.get("superseded_by")]
-    return _select(rows, query, count_tokens, voice=False, links={})
+    return _select(rows, query, count_tokens, voice=False, links={}, preserve_unlabelled=False)
 
 
-def _select(rows, query, count_tokens, *, voice, links):
+def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True):
     if len(rows) <= 8:
         return rows
-    names = []
-    for row in rows:
-        meta = row.get("metadata")
-        name = meta.get("speaker") if isinstance(meta, dict) else None
-        if not isinstance(name, str) or not name.strip():
-            return rows[:8]
-        names.append(name)
+    names = [_speaker(row) for row in rows]
+    if not all(names) and not preserve_unlabelled:
+        return rows[:8]
+    # A mixed namespace may also contain notes. Do not infer authorship
+    # from their text, move them or promote them as part of an exchange.
+    if not any(names[3:8]) or not any(names[8:]):
+        return rows[:8]
     speakers = [name.strip().casefold() for name in names]
     # Cache stems only within this request. Never cache a user's message text.
     stem = lru_cache(maxsize=2048)(_stemmer().stem)
-    named, topic = _topic(query, speakers, stem)
+    named, topic = _topic(query, filter(None, speakers), stem)
     if not topic:
         return rows[:8]
 
-    bodies = [row["text"].removeprefix(name + ": ") for row, name in zip(rows, names)]
+    bodies = [row["text"].removeprefix(name + ": ") if name else ""
+              for row, name in zip(rows, names)]
     matches = [topic.intersection(stem(t) for t in re.findall(r"[^\W_]{2,}", body.lower()))
                for body in bodies]
     # Adding a neighbor must not rescale original terms.
@@ -284,6 +295,8 @@ def _select(rows, query, count_tokens, *, voice, links):
         gain = 0.0
         for slot in range(3, 8):
             old = chosen[slot]
+            if not names[old]:
+                continue
             available = min(256, lengths[old]) + credit
             for i, can_add in enumerate(allowed):
                 if not can_add or i in chosen or lengths[i] > min(256, available):
