@@ -1,0 +1,9 @@
+# Follow-up after the association test
+
+The LoCoMo comparison found 39 additional complete pools with expansion but no complete results attributable to that missing evidence in eight slots. Treat this follow-up as exploratory. Keep the 304-token total ceiling. Use the original candidate pool and no additional reads.
+
+Compare ordinary adaptive selection, extended selection packed at 304, and four ways to use up to twelve slots after the unchanged adaptive prefix. Each can append at most four messages. Test continuing at the 80% score threshold, continuing in eligible score order without the threshold, continuing in eligible score order outside the strongest visible matched session, and alternating conversation scores and speaker order as in extended mode. For additions, skip messages over 256 tokens or outside the remaining total budget.
+
+Report complete and any evidence overall and across source days, average text cost, expanded counts, and evidence cited among extra messages. Measure completion truncated at ten turns too. Use development to choose among variants improving overall and multi-day completion over adaptive. Prefer the most complete results, then more multi-day completions, then lower cost. Require higher overall and multi-day completion over adaptive on both comparison sets with its prefix intact. Compare against extended at the same ceiling before considering implementation. The comparison uses the same histories, model, tokenizer and inclusion rules as the association test.
+
+Select eligible score order. On development it reached 152 complete results and seven across days versus 137 and five on adaptive. The strong cutoff reached 143 and five, restricting to other sessions reached 141 and six, and alternating reached 151 and seven. Extended packed at 304 reached 152 and seven, recovering three different cases and losing three relative to score order.
