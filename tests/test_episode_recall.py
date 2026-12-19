@@ -370,3 +370,61 @@ def test_keep_cap_works_with_session_probes_and_extended_selection():
     assert wider[:len(before)] == before
     assert sum(len(r["text"]) for r in wider) <= 180
     assert db.calls == calls
+
+
+def test_adaptive_threshold_counts_already_visible_top_match_and_skips_long_turns():
+    from yantrikdb.episode import _adaptive_turns
+
+    scores = [10., 3., 9., 8., 8., 7.99, 11., 8.]
+    allowed = [True] * 8
+    allowed[6] = False
+    # The leading score sets the threshold even though it is already visible.
+    # Two equal scores retain their original order. The 9-point turn cannot fit.
+    lengths = [4, 6, 30, 2, 3, 1, 1, 0]
+    assert _adaptive_turns([0, 1], scores, allowed, lengths, 10, 20) == [0, 1, 3, 4]
+    assert _adaptive_turns([0, 1], scores, allowed, lengths, 10, 12) == [0, 1, 3]
+    assert _adaptive_turns([0, 1], scores, [False] * 8, lengths, 10, 20) == [0, 1]
+
+
+def test_adaptive_packs_only_relevant_labelled_turns_and_preserves_original_prefix():
+    pytest.importorskip("nltk")
+    db = extension_fixture()
+    db.rows = db.rows[:4]
+    for row, text in zip(db.rows, ["Maya: exhibit", "Maya: exhibit B", "Maya: exhibit C", "Maya: books"]):
+        row["text"] = text
+    db.rows[2]["metadata"] = {}
+    assert search(db, max_text_tokens=13) == [db.rows[0]]
+    db.calls.clear()
+    assert search(db, adaptive=True, keep_text_tokens=13, max_text_tokens=65) == db.rows[:2]
+    assert len(db.calls) == 1
+    db.calls.clear()
+    assert search(db, adaptive=True, max_text_tokens=10) == []
+    assert len(db.calls) == 1
+
+
+def test_adaptive_matches_session_prefix_does_not_expand_weak_evidence_or_add_reads():
+    pytest.importorskip("nltk")
+    db = fixture()
+    opts = dict(search_session_times=True)
+    prior = search(db, max_text_tokens=240, **opts)
+    calls = db.calls.copy()
+    db.calls.clear()
+    result = search(db, adaptive=True, **opts)
+    assert result[:len(prior)] == prior
+    assert len(result) <= 8 and sum(len(row["text"]) for row in result) <= 304
+    assert db.calls == calls
+    db = extension_fixture()
+    for row in db.rows:
+        row["text"] = "Maya: A completely unrelated packing list."
+    prior = search(db, max_text_tokens=240)
+    db.calls.clear()
+    assert search(db, adaptive=True) == prior
+
+
+@pytest.mark.parametrize("options", [{"adaptive": 1}, {"adaptive": "true"},
+                                     {"adaptive": True, "extended": True}])
+def test_adaptive_rejects_ambiguous_requests_before_search(options):
+    db = fixture()
+    with pytest.raises(ValueError, match="adaptive"):
+        search(db, **options)
+    assert not db.calls

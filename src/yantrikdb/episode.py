@@ -177,6 +177,7 @@ def recall_episode(
     use_context: bool = True,
     search_session_times: bool = False,
     extended: bool = False,
+    adaptive: bool = False,
     max_text_tokens: int | None = None,
     keep_text_tokens: int | None = None,
     time_window: tuple[float, float] | None = None,
@@ -206,6 +207,12 @@ def recall_episode(
     Alternate between conversational relevance and engine order for the
     requested speaker. Leave the original selection in place.
 
+    With adaptive=True, keep the ordinary selection at keep_text_tokens
+    (default 240, clamped to the total limit) and fill empty slots with
+    strong topic matches up to max_text_tokens (default 304). This may
+    include candidates outside the original eight. Do not combine with
+    extended. Explicit keep_text_tokens requires an explicit total cap.
+
     max_text_tokens optionally bounds the sum of message text tokens. Skip
     a selected turn if it will not fit and try later turns, without clipping.
     The limit covers both sets of turns. Metadata and wrappers are extra.
@@ -213,8 +220,12 @@ def recall_episode(
     first, then append skipped turns that fit the new cap. This preserves
     the ordinary smaller-cap result for the same ordered candidates.
     """
+    if type(adaptive) is not bool:
+        raise ValueError("adaptive must be a boolean")
     if type(extended) is not bool:
         raise ValueError("extended must be a boolean")
+    if adaptive and extended:
+        raise ValueError("adaptive and extended cannot be combined")
     if not isinstance(namespace, str) or not namespace.strip():
         raise ValueError("supply one namespace")
     if max_text_tokens is not None and (type(max_text_tokens) is not int or max_text_tokens < 1):
@@ -247,6 +258,11 @@ def recall_episode(
         rows, links = _expand_turns(rows, search)
     else:
         links = _neighbors(rows) if use_context else {}
+    if adaptive:
+        ceiling = max_text_tokens if max_text_tokens is not None else 304
+        base = keep_text_tokens if keep_text_tokens is not None else min(240, ceiling)
+        return _select(rows, query, count_tokens, voice=True, links=links if use_context else {},
+                       adaptive_limits=(base, ceiling))
     selected = _select(rows, query, count_tokens, voice=True, links=links if use_context else {},
                        extended=extended)
     if max_text_tokens is None:
@@ -326,22 +342,52 @@ def _extra_turns(chosen, scores, allowed, speakers, named, lengths, limit=512):
     return extra
 
 
-def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True, extended=False):
-    if len(rows) <= 8:
+def _adaptive_turns(chosen, scores, allowed, lengths, base, ceiling):
+    """Pack the ordinary prefix first. Score against the entire eligible pool."""
+    result = []
+    used = 0
+    for i in chosen:
+        if used + lengths[i] <= base:
+            result.append(i)
+            used += lengths[i]
+    if len(result) == 8:
+        return result
+    ranked = sorted((i for i, ok in enumerate(allowed) if ok), key=lambda i: -scores[i])
+    if not ranked or scores[ranked[0]] <= 0:
+        return result
+    threshold = 0.8 * scores[ranked[0]]
+    for i in ranked:
+        if len(result) == 8 or scores[i] < threshold:
+            break
+        if i not in result and 0 < lengths[i] <= ceiling - used:
+            result.append(i)
+            used += lengths[i]
+    return result
+
+
+def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True, extended=False,
+            adaptive_limits=None):
+    def fallback():
+        if adaptive_limits is None:
+            return rows[:8]
+        return _pack_turns(rows[:8], count_tokens, adaptive_limits[0])
+
+    if len(rows) <= 8 and adaptive_limits is None:
         return rows
     names = [_speaker(row) for row in rows]
     if not all(names) and not preserve_unlabelled:
-        return rows[:8]
+        return fallback()
     # A mixed namespace may also contain notes. Do not infer authorship
     # from their text, move them or promote them as part of an exchange.
-    if not any(names[3:8]) or not any(names[8:]):
-        return rows[:8]
+    can_swap = any(names[3:8]) and any(names[8:])
+    if not can_swap and (adaptive_limits is None or not any(names)):
+        return fallback()
     speakers = [name.strip().casefold() for name in names]
     # Cache stems only within this request. Never cache a user's message text.
     stem = lru_cache(maxsize=2048)(_stemmer().stem)
     named, topic = _topic(query, filter(None, speakers), stem)
     if not topic:
-        return rows[:8]
+        return fallback()
 
     bodies = [row["text"].removeprefix(name + ": ") if name else ""
               for row, name in zip(rows, names)]
@@ -384,9 +430,9 @@ def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True
         raise ValueError("expected nonnegative integer token counts")
     # Cap the credit for removing a long row to the benchmark's display limit.
     # Each insertion is whole and spends no more than the freed credit.
-    chosen = list(range(8))
+    chosen = list(range(min(8, len(rows))))
     credit = 0
-    for _ in range(5):
+    for _ in range(5 if can_swap else 0):
         best = None
         gain = 0.0
         for slot in range(3, 8):
@@ -405,6 +451,8 @@ def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True
         slot, i = best
         credit += min(256, lengths[chosen[slot]]) - lengths[i]
         chosen[slot] = i
+    if adaptive_limits is not None:
+        chosen = _adaptive_turns(chosen, scores, allowed, lengths, *adaptive_limits)
     if extended:
         chosen.extend(_extra_turns(chosen, scores, allowed, speakers, named, lengths))
     return [rows[i] for i in chosen]
