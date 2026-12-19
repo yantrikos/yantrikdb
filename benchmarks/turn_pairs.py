@@ -110,6 +110,11 @@ def select(q, rows, lengths, *, context=True, voice=True, topic_ranks=None):
             rank = topic_ranks.get(row["rid"])
             if allowed[i] and rank is not None:
                 scores[i] += 2 / (1 + rank / 8)
+    return choose_scored(rows, lengths, scores, allowed)
+
+
+def choose_scored(rows, lengths, scores, allowed):
+    """Share the selection constraints across scoring experiments."""
     chosen = list(range(8))
     credit = 0
     cost = [lengths[r["rid"]] for r in rows]
