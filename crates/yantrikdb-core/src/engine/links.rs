@@ -946,6 +946,41 @@ impl YantrikDB {
         Ok(affected > 0)
     }
 
+    /// Resolve a linked neighbor under the same current-status policy as recall.
+    /// A replacement consumes a hop. A short budget, fork or malformed chain
+    /// cannot turn an obsolete fact back into a current one.
+    fn linked_neighbor(
+        &self,
+        rid: &str,
+        namespace: Option<&str>,
+        current_only: bool,
+        hops: usize,
+    ) -> Result<Option<(crate::types::Memory, usize)>> {
+        let mut next = rid.to_owned();
+        let mut visited = std::collections::HashSet::new();
+        for depth in 1..=hops.min(LINK_EXPANSION_BUDGET) {
+            let Some(mem) = self.get_untracked(&next)? else {
+                return Ok(None);
+            };
+            if mem.consolidation_status != "active"
+                || namespace.is_some_and(|ns| ns != mem.namespace)
+            {
+                return Ok(None);
+            }
+            if !current_only {
+                return Ok(Some((mem, depth)));
+            }
+            let successors =
+                self.linked_records(&next, LinkDirection::Inbound, Some(&LinkType::Supersedes))?;
+            match successors.as_slice() {
+                [] => return Ok(Some((mem, depth))),
+                [one] if visited.insert(next.clone()) => next = one.rid.clone(),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// Issue #48 — one-shot reification of the legacy
     /// `metadata.supersedes = "<rid>"` string convention into proper
     /// `Supersedes` record links. Returns the number of links created.
@@ -1018,17 +1053,13 @@ impl YantrikDB {
     /// **Design — isolated post-pass, not a weave into the recall core.**
     /// Runs the standard `recall()` for a slightly larger base pool, then
     /// applies two link-aware transforms:
-    /// 1. **Supersedes demotion** — any base result that is the TARGET of
-    ///    an active `supersedes` link is multiplied by its
-    ///    `demote_self_as_target` factor (0.5). This is the half of the
-    ///    fix that stops a stale, superseded record from dominating.
-    /// 2. **Neighbor surfacing** — for each base result, active outbound
-    ///    links (and symmetric `contradicts`) surface the linked record
-    ///    (if active + not already present), scored at
-    ///    `seed.score * neighbor_factor / 4` (1-hop decay mirroring the
-    ///    entity graph's `4^hops`). This is the half that pulls the
-    ///    superseder/contradictor in even when it isn't semantically near
-    ///    the query. Budget-capped at [`LINK_EXPANSION_BUDGET`].
+    /// 1. Legacy stores demote superseded base records. Current-only
+    ///    stores already exclude these in the base search.
+    /// 2. One hop follows an active outbound link or symmetric contradiction.
+    ///    In current-only stores, extra hops may follow unique selected
+    ///    replacements of that neighbor, up to the link expansion budget.
+    ///    Each hop discounts the score by a factor of four. An unresolved
+    ///    predecessor is omitted. Other relationships are not transitive.
     ///
     /// Then re-sort by score and truncate to `top_k`.
     ///
@@ -1064,7 +1095,7 @@ impl YantrikDB {
             top_k.saturating_add(LINK_EXPANSION_BUDGET)
         };
 
-        let mut base = self.recall(
+        let (mut base, _) = self.recall_with_limits(
             query_embedding,
             base_k,
             time_window,
@@ -1078,9 +1109,11 @@ impl YantrikDB {
             source,
             certainty_min,
             order,
-            false,
-            None, // event_after (#149)
-            None, // event_before (#149)
+            false.into(),
+            None,              // event_after (#149)
+            None,              // event_before (#149)
+            expand_links == 0, // otherwise stamp only the final set, including neighbors
+            None,              // no seen-ID exclusions on this path
         )?;
 
         if expand_links == 0 {
@@ -1088,23 +1121,30 @@ impl YantrikDB {
             return Ok(base);
         }
 
-        let mut present: std::collections::HashSet<String> =
+        let present: std::collections::HashSet<String> =
             base.iter().map(|r| r.rid.clone()).collect();
 
-        // Phase 1: supersedes demotion.
-        let demote = LinkType::Supersedes.recall_polarity().demote_self_as_target;
-        for r in base.iter_mut() {
-            let superseded_by =
-                self.linked_records(&r.rid, LinkDirection::Inbound, Some(&LinkType::Supersedes))?;
-            if !superseded_by.is_empty() {
-                r.score *= demote;
-                r.why_retrieved
-                    .push("demoted: superseded by a newer record".to_string());
+        let current_only = self.status_read_policy();
+        // Only legacy stores can have a superseded seed.
+        if !current_only {
+            let demote = LinkType::Supersedes.recall_polarity().demote_self_as_target;
+            for r in base.iter_mut() {
+                let superseded_by = self.linked_records(
+                    &r.rid,
+                    LinkDirection::Inbound,
+                    Some(&LinkType::Supersedes),
+                )?;
+                if !superseded_by.is_empty() {
+                    r.score *= demote;
+                    r.why_retrieved
+                        .push("demoted: superseded by a newer record".to_string());
+                }
             }
         }
 
         // Phase 2: neighbor surfacing (budget-capped).
         let mut added: Vec<RecallResult> = Vec::new();
+        let mut positions = std::collections::HashMap::<String, usize>::new();
         let mut budget = LINK_EXPANSION_BUDGET;
         let seeds: Vec<(String, f64)> = base.iter().map(|r| (r.rid.clone(), r.score)).collect();
         'seeds: for (seed_rid, seed_score) in &seeds {
@@ -1124,34 +1164,38 @@ impl YantrikDB {
                 if pol.neighbor_factor <= 0.0 {
                     continue;
                 }
-                let Some(mem) = self.get_untracked(&l.rid)? else {
+                // Only the namespace constrains every hop. Linked context
+                // deliberately crosses relevance filters such as domain.
+                let Some((mem, depth)) =
+                    self.linked_neighbor(&l.rid, namespace, current_only, expand_links)?
+                else {
                     continue;
                 };
-                if mem.consolidation_status != "active" {
+                if present.contains(&mem.rid) {
                     continue;
                 }
-                // NAMESPACE is enforced on neighbors; the soft filters are
-                // not — and both halves are deliberate. Namespace is the
-                // ISOLATION boundary (tenancy/privacy): before 2026-08-15
-                // this admission checked status alone, so a
-                // namespace="work" recall could return a "private" record
-                // one link away — the filter-bypass class the 08-13 lane
-                // fix closed inside recall(), missed on this surface.
-                // Domain/source/type/time, by contrast, are RELEVANCE
-                // filters that link expansion exists to cross: surfacing a
-                // linked supporting record the base filters excluded is
-                // this feature's documented purpose (pinned by
-                // expand_links_surfaces_neighbor_excluded_from_base_pool),
-                // and every surfaced neighbor is labeled "linked via …" so
-                // the crossing is visible, never silent.
-                if let Some(ns) = namespace {
-                    if mem.namespace != ns {
-                        continue;
-                    }
+                let nscore = seed_score * pol.neighbor_factor / 4.0_f64.powi(depth as i32);
+                let mut reason = format!("linked via {} from {}", l.link_type, seed_rid);
+                if depth > 1 {
+                    reason.push_str(&format!(
+                        " then {} supersedes link(s) from {}",
+                        depth - 1,
+                        l.rid
+                    ));
                 }
-                // 1-hop proximity decay mirrors the entity graph's 4^hops.
-                let nscore = seed_score * pol.neighbor_factor / 4.0;
-                present.insert(l.rid.clone());
+                // Multiple paths can reach one head. Retain the strongest
+                // contribution and its provenance without charging twice.
+                if let Some(&index) = positions.get(&mem.rid) {
+                    let prior = &mut added[index];
+                    if nscore > prior.score {
+                        prior.score = nscore;
+                        prior.scores.graph_proximity = nscore;
+                        prior.scores.contributions.graph_proximity = nscore;
+                        prior.why_retrieved = vec![reason];
+                    }
+                    continue;
+                }
+                positions.insert(mem.rid.clone(), added.len());
                 budget -= 1;
                 // #181: neighbors never reach Step 5 hydration, and `Memory`
                 // carries the JSON but not the columns — so read the pair
@@ -1181,7 +1225,7 @@ impl YantrikDB {
                         },
                         valence_multiplier: 1.0,
                     },
-                    why_retrieved: vec![format!("linked via {} from {}", l.link_type, seed_rid)],
+                    why_retrieved: vec![reason],
                     metadata: mem.metadata,
                     namespace: mem.namespace,
                     certainty: mem.certainty,
@@ -1203,6 +1247,7 @@ impl YantrikDB {
         base.extend(added);
         base.sort_by(|a, b| b.score.total_cmp(&a.score));
         base.truncate(top_k);
+        self.stamp_recall_results(&mut base)?;
         Ok(base)
     }
 
@@ -2603,6 +2648,123 @@ mod tests {
             direct.iter().map(|r| &r.rid).collect::<Vec<_>>(),
             "expand_links=0 must match recall() exactly"
         );
+    }
+
+    fn associated(db: &YantrikDB, text: &str, namespace: &str, domain: &str) -> String {
+        db.record(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &serde_json::json!({}),
+            &vec_seed(3.0, 8),
+            namespace,
+            0.8,
+            domain,
+            "user",
+            None,
+        )
+        .unwrap()
+    }
+
+    fn expanded_clue(db: &YantrikDB, hops: usize) -> Vec<RecallResult> {
+        db.recall_with_links(
+            &vec_seed(3.0, 8),
+            4,
+            None,
+            None,
+            false,
+            false,
+            None,
+            true,
+            Some("trip"),
+            Some("clue"),
+            None,
+            None,
+            None,
+            hops,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn expand_links_obeys_current_status_and_replacement_hops() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let clue = associated(&db, "blue badge", "trip", "clue");
+        let old = associated(&db, "hall A", "trip", "plan");
+        let next = associated(&db, "hall B", "trip", "plan");
+        let current = associated(&db, "hall C", "trip", "plan");
+        for (from, to, kind) in [
+            (&clue, &old, LinkType::Supports),
+            (&next, &old, LinkType::Supersedes),
+            (&current, &next, LinkType::Supersedes),
+        ] {
+            db.link(
+                from,
+                &RecordLink {
+                    target_rid: to.clone(),
+                    link_type: kind,
+                },
+            )
+            .unwrap();
+        }
+        for hops in 0..=2 {
+            let hits = expanded_clue(&db, hops);
+            assert_eq!(hits.len(), 1, "a stale plan appeared at {hops} hops");
+            assert_eq!(hits[0].rid, clue);
+        }
+        let hits = expanded_clue(&db, 3);
+        assert_eq!(hits.len(), 2);
+        let last = hits.iter().find(|h| h.rid == current).unwrap();
+        assert!(last.why_retrieved.iter().any(|s| s.contains("supersedes")));
+        assert!(last.superseded_by.is_none());
+        assert_eq!(db.get_untracked(&current).unwrap().unwrap().access_count, 0);
+
+        // A direct link to the same head wins over the longer path.
+        db.link(
+            &clue,
+            &RecordLink {
+                target_rid: current.clone(),
+                link_type: LinkType::Supports,
+            },
+        )
+        .unwrap();
+        let direct = expanded_clue(&db, 1);
+        let both = expanded_clue(&db, 3);
+        assert_eq!(both.len(), 2);
+        let direct_score = direct.iter().find(|h| h.rid == current).unwrap().score;
+        let best = both.iter().find(|h| h.rid == current).unwrap();
+        assert!((best.score - direct_score).abs() < 1e-5);
+    }
+
+    #[test]
+    fn expand_links_legacy_neighbor_names_its_replacement() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.set_status_read_policy(false).unwrap();
+        let clue = associated(&db, "blue badge", "trip", "clue");
+        let old = associated(&db, "hall A", "trip", "plan");
+        let current = associated(&db, "hall C", "trip", "plan");
+        db.link(
+            &clue,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supports,
+            },
+        )
+        .unwrap();
+        db.link(
+            &current,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+        let hits = expanded_clue(&db, 1);
+        let prior = hits.iter().find(|h| h.rid == old).unwrap();
+        assert_eq!(prior.current_status, crate::types::RecordStatus::Superseded);
+        assert_eq!(prior.superseded_by.as_deref(), Some(current.as_str()));
     }
 
     #[test]

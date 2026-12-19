@@ -160,18 +160,23 @@ def visible(ids, lengths, limit=2048):
     return shown, spend
 
 
-def assess(qa, picks, lengths, ages):
+def eligibility(qa, turns):
     refs = set(qa.get("evidence", []))
     if qa["category"] == 5:
         group = "adversarial"
     elif not refs:
         group = "empty"
-    elif not refs.issubset(lengths):
+    elif not refs.issubset(turns):
         group = "unresolved"
     elif len(refs) > 8:
         group = "over_budget"
     else:
         group = "eligible"
+    return group, refs
+
+
+def assess(qa, picks, lengths, ages):
+    group, refs = eligibility(qa, lengths)
     old = group == "eligible" and any(ages[i] > 90 * DAY for i in refs)
     budget = visible(picks["global"], lengths)[1]
     scores = {}
