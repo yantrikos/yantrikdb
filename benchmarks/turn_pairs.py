@@ -53,16 +53,14 @@ def extend(db, q, vec, base, namespace):
     return [extended[j] for j in list(ids)[:80]]
 
 
-def select(q, rows, lengths, *, context=True, voice=True):
-    """Protect the first three positions and use the original eight-turn budget."""
-    if len(rows) <= 8:
-        return rows[:8]
+def score_turns(q, rows, *, context=True, voice=True):
+    """Return label-free scores and admission flags shared by both selectors."""
     stem = lru_cache(maxsize=2048)(_stemmer().stem)
     authors = [r["metadata"]["speaker"] for r in rows]
     speakers = [s.casefold() for s in authors]
     named, topic = _topic(q, speakers, stem)
     if not topic:
-        return rows[:8]
+        return [], []
     body = [row["text"].removeprefix(author + ": ").lower() for row, author in zip(rows, authors)]
     words = [topic.intersection(stem(t) for t in re.findall(r"[^\W_]{2,}", t)) for t in body]
     # A larger pool should not rescale scores of original candidates.
@@ -97,6 +95,16 @@ def select(q, rows, lengths, *, context=True, voice=True):
                 score -= 1
         scores.append(score)
         allowed.append(bool(hit or borrowed))
+    return scores, allowed
+
+
+def select(q, rows, lengths, *, context=True, voice=True):
+    """Protect the first three positions and use the original eight-turn budget."""
+    if len(rows) <= 8:
+        return rows[:8]
+    scores, allowed = score_turns(q, rows, context=context, voice=voice)
+    if not scores:
+        return rows[:8]
     chosen = list(range(8))
     credit = 0
     cost = [lengths[r["rid"]] for r in rows]
