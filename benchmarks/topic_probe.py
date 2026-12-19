@@ -12,7 +12,7 @@ from yantrikdb.episode import _STOP, _expand_turns, _pack_turns, _select
 from model_episode import factory
 from session_depth import diagnose
 from temporal_expansion import assess, dataset, eligibility, populate
-from turn_pairs import eligible, select
+from turn_pairs import eligible, score_turns, select
 from turn_replay import histories
 from turn_transfer import history, read
 
@@ -80,8 +80,31 @@ def compare(db, q, now, index, lengths, token_counts, policies):
     return base, results
 
 
+def record_refill(totals, question, pool, chosen, lengths, costs, refs, multi):
+    """Check whole-message backfill on the same two-probe results."""
+    scores, allowed = score_turns(question, pool)
+    taken = {r["rid"] for r in chosen}
+    order = sorted(range(len(scores)), key=lambda i: -scores[i])
+    extra = [pool[i] for i in order if allowed[i] and pool[i]["rid"] not in taken]
+    for cap in (120, 240, 480):
+        before = _pack_turns(chosen, costs.__getitem__, cap)
+        after = _pack_turns(chosen + extra, costs.__getitem__, cap)[:8]
+        old = {r["rid"] for r in before}
+        new = {r["rid"] for r in after}
+        spend = sum(lengths[i] for i in new)
+        if after[:len(before)] != before or spend > cap or len(new) != len(after):
+            raise ValueError("invalid refill")
+        for group in (("all", "multi") if multi else ("all",)):
+            c = totals[group][cap]
+            c.update(n=1, before=int(refs <= old), after=int(refs <= new),
+                     any_before=int(bool(refs & old)), any_after=int(bool(refs & new)),
+                     added=len(new - old), cited=len((new - old) & refs),
+                     changed=int(old != new), tokens=sum(lengths[i] for i in new - old))
+
+
 def evaluate(data, make_db, enc, policies):
     totals = defaultdict(lambda: defaultdict(Counter))
+    totals["refill"] = defaultdict(lambda: defaultdict(Counter))
     for texts, ages, meta, questions in data:
         lengths = {i: len(enc.encode_ordinary(t)) for i, t in texts.items()}
         costs = {texts[i]: n for i, n in lengths.items()}
@@ -107,6 +130,8 @@ def evaluate(data, make_db, enc, policies):
                     continue
                 _, old, stats = assess(qa, picks, lengths, ages)
                 multi = len({meta[i]["session_id"] for i in refs}) > 1
+                pool, chosen, _, _ = results["two"]
+                record_refill(totals["refill"], qa["question"], pool, chosen, lengths, costs, refs, multi)
                 groups = ["all"]
                 if multi:
                     groups.extend(["multi", diagnose(base, refs, meta, positions)])
