@@ -1,6 +1,6 @@
 # Does widening the calendar recover missing messages?
 
-Freeze before ranking. Use the [LoCoMo public file](https://github.com/snap-research/locomo/blob/main/data/locomo10.json), SHA-256 `79fa87e90f04081343b8c8debceb80a9a6842b76a7aa537dc9fdf651ea698ff4`. Reserve the first two histories in file order for development and the remaining eight for a single held-out run. Pin the selector and tests before scoring the latter. Never include corpus text in the repository.
+Freeze before ranking. Use the [LoCoMo public file](https://github.com/snap-research/locomo/blob/main/data/locomo10.json), SHA-256 `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`. Reserve the first two histories in file order for development and the remaining eight for a single held-out run. Pin the selector and tests before scoring the latter. Never include corpus text in the repository.
 
 ## Setup
 
