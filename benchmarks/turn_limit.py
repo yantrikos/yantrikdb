@@ -44,6 +44,10 @@ def assess(totals, q, rows, costs, refs, meta, days):
     picks = dict(adaptive=base, strong=append(strong), score=append(ranked), distant=append(distant),
                  alternate=base + _extra_turns(base, scores, allowed, speakers, named, sizes, space),
                  extended=[index[r["rid"]] for r in _pack_turns(extended, costs.__getitem__, 304)])
+    actual = _select(rows, q, costs.__getitem__, voice=True, links=links,
+                     adaptive_limits=(240, 304), extended=True)
+    if [index[r["rid"]] for r in actual] != picks["score"]:
+        raise ValueError("engine differs from score-order replay")
     groups = ["all"]
     if len({days[i] for i in refs}) > 1:
         groups.append("days")

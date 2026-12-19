@@ -210,8 +210,11 @@ def recall_episode(
     With adaptive=True, keep the ordinary selection at keep_text_tokens
     (default 240, clamped to the total limit) and fill empty slots with
     strong topic matches up to max_text_tokens (default 304). This may
-    include candidates outside the original eight. Do not combine with
-    extended. Explicit keep_text_tokens requires an explicit total cap.
+    include candidates outside the original eight. Explicit keep_text_tokens
+    requires an explicit total cap. Combining adaptive and extended keeps
+    the adaptive result first, then adds up to four more topic matches
+    in score order within the same total cap, at most 256 tokens each.
+    This combination does not use extended's separate 512-token allowance.
 
     max_text_tokens optionally bounds the sum of message text tokens. Skip
     a selected turn if it will not fit and try later turns, without clipping.
@@ -224,8 +227,6 @@ def recall_episode(
         raise ValueError("adaptive must be a boolean")
     if type(extended) is not bool:
         raise ValueError("extended must be a boolean")
-    if adaptive and extended:
-        raise ValueError("adaptive and extended cannot be combined")
     if not isinstance(namespace, str) or not namespace.strip():
         raise ValueError("supply one namespace")
     if max_text_tokens is not None and (type(max_text_tokens) is not int or max_text_tokens < 1):
@@ -262,7 +263,7 @@ def recall_episode(
         ceiling = max_text_tokens if max_text_tokens is not None else 304
         base = keep_text_tokens if keep_text_tokens is not None else min(240, ceiling)
         return _select(rows, query, count_tokens, voice=True, links=links if use_context else {},
-                       adaptive_limits=(base, ceiling))
+                       adaptive_limits=(base, ceiling), extended=extended)
     selected = _select(rows, query, count_tokens, voice=True, links=links if use_context else {},
                        extended=extended)
     if max_text_tokens is None:
@@ -342,7 +343,7 @@ def _extra_turns(chosen, scores, allowed, speakers, named, lengths, limit=512):
     return extra
 
 
-def _adaptive_turns(chosen, scores, allowed, lengths, base, ceiling):
+def _adaptive_turns(chosen, scores, allowed, lengths, base, ceiling, *, extended=False):
     """Pack the ordinary prefix first. Score against the entire eligible pool."""
     result = []
     used = 0
@@ -350,7 +351,7 @@ def _adaptive_turns(chosen, scores, allowed, lengths, base, ceiling):
         if used + lengths[i] <= base:
             result.append(i)
             used += lengths[i]
-    if len(result) == 8:
+    if len(result) == 8 and not extended:
         return result
     ranked = sorted((i for i, ok in enumerate(allowed) if ok), key=lambda i: -scores[i])
     if not ranked or scores[ranked[0]] <= 0:
@@ -362,6 +363,15 @@ def _adaptive_turns(chosen, scores, allowed, lengths, base, ceiling):
         if i not in result and 0 < lengths[i] <= ceiling - used:
             result.append(i)
             used += lengths[i]
+    if extended:
+        # Keep the complete adaptive prefix even when fewer than eight fit.
+        stop = len(result) + 4
+        for i in ranked:
+            if len(result) == stop or used == ceiling:
+                break
+            if i not in result and 0 < lengths[i] <= min(256, ceiling - used):
+                result.append(i)
+                used += lengths[i]
     return result
 
 
@@ -452,7 +462,7 @@ def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True
         credit += min(256, lengths[chosen[slot]]) - lengths[i]
         chosen[slot] = i
     if adaptive_limits is not None:
-        chosen = _adaptive_turns(chosen, scores, allowed, lengths, *adaptive_limits)
-    if extended:
+        chosen = _adaptive_turns(chosen, scores, allowed, lengths, *adaptive_limits, extended=extended)
+    elif extended:
         chosen.extend(_extra_turns(chosen, scores, allowed, speakers, named, lengths))
     return [rows[i] for i in chosen]

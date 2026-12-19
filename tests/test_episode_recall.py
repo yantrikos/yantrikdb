@@ -422,9 +422,46 @@ def test_adaptive_matches_session_prefix_does_not_expand_weak_evidence_or_add_re
 
 
 @pytest.mark.parametrize("options", [{"adaptive": 1}, {"adaptive": "true"},
-                                     {"adaptive": True, "extended": True}])
+                                     {"adaptive": "true", "extended": True}])
 def test_adaptive_rejects_ambiguous_requests_before_search(options):
     db = fixture()
     with pytest.raises(ValueError, match="adaptive"):
         search(db, **options)
     assert not db.calls
+
+
+def test_combined_preserves_eight_then_fills_by_topic_within_same_cap():
+    pytest.importorskip("nltk")
+    db = extension_fixture()
+    prior = search(db, adaptive=True)
+    db.calls.clear()
+    db.rows[8]["metadata"] = {}
+    db.rows[9]["text"] = "Maya: A packing list"
+    db.rows[10]["text"] = "Maya: exhibit" + " " * 260
+    result = search(db, adaptive=True, extended=True)
+    assert len(db.calls) == 1
+    assert result[:8] == prior
+    assert result[8:] == db.rows[11:15]
+    assert sum(len(r["text"]) for r in result) <= 304
+
+
+def test_combined_skips_oversize_turns_and_preserves_short_prefix():
+    from yantrikdb.episode import _adaptive_turns
+
+    sizes = [30, 40, 12, 9, 8, 7, 6, 257]
+    scores = [10., 6., 7., 5., 4., 3., 2., 7.5]
+    allowed = [True, True, True, True, False, True, True, True]
+    assert _adaptive_turns([0, 1], scores, allowed, sizes, 30, 51) == [0]
+    assert _adaptive_turns([0, 1], scores, allowed, sizes, 30, 51, extended=True) == [0, 2, 3]
+    assert _adaptive_turns([0, 1], scores, allowed, sizes, 30, 600, extended=True) == [0, 2, 1, 3, 5]
+
+
+def test_combined_uses_the_same_session_reads_and_does_not_add_unmatched_notes():
+    pytest.importorskip("nltk")
+    db = fixture()
+    baseline = search(db, search_session_times=True, adaptive=True)
+    calls = db.calls.copy()
+    db.calls.clear()
+    result = search(db, search_session_times=True, adaptive=True, extended=True)
+    assert db.calls == calls
+    assert result == baseline
