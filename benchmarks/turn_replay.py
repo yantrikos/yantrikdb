@@ -25,10 +25,10 @@ def histories(samples):
         yield texts, ages, meta, sample["qa"]
 
 
-def evaluate(history, enc):
+def evaluate(history, enc, make_db=None):
     texts, ages, meta, questions = history
     now = float(int(time.time()))
-    db = YantrikDB.with_default(":memory:")
+    db = make_db() if make_db else YantrikDB.with_default(":memory:")
     try:
         index = populate(db, texts, {i: now - a for i, a in ages.items()}, metadata=meta)
         lengths = {i: len(enc.encode_ordinary(t)) for i, t in texts.items()}
@@ -71,13 +71,13 @@ def evaluate(history, enc):
         db.close()
 
 
-def summarize(data, enc):
+def summarize(data, enc, make_db=None):
     totals = defaultdict(lambda: defaultdict(Counter))
     timing = []
     runs = []
     for history in data:
         counts = Counter()
-        for scores, multi, old, base_ms, extra_ms in evaluate(history, enc):
+        for scores, multi, old, base_ms, extra_ms in evaluate(history, enc, make_db):
             timing.append((base_ms, extra_ms))
             counts["questions"] += 1
             for name, row in scores.items():

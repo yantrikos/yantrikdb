@@ -90,6 +90,23 @@ def test_probe_can_reveal_a_duplicate_of_a_base_position():
     assert search(db, search_session_times=True) == db.rows[:8]
 
 
+@pytest.mark.parametrize(("limit", "start"), [(6, 1), (3, 2), (1, 3), (None, 0)])
+def test_text_limit_skips_an_oversized_early_turn_without_clipping(limit, start):
+    db = fixture()
+    db.rows = db.rows[:3]
+    for row, text in zip(db.rows, ["too long", "tiny", "ok"]):
+        row["text"] = text
+    assert search(db, max_text_tokens=limit) == db.rows[start:]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+def test_invalid_budget_never_searches(limit):
+    db = fixture()
+    with pytest.raises(ValueError, match="max_text_tokens"):
+        search(db, max_text_tokens=limit)
+    assert not db.calls
+
+
 def test_reject_scope_violation_before_scoring():
     db = fixture()
     db.rows[-1]["namespace"] = "private"

@@ -123,6 +123,7 @@ def recall_episode(
     count_tokens: Callable[[str], int],
     use_context: bool = True,
     search_session_times: bool = False,
+    max_text_tokens: int | None = None,
     time_window: tuple[float, float] | None = None,
     domain: str | None = None,
     source: str | None = None,
@@ -142,9 +143,15 @@ def recall_episode(
     immediate neighbors. This is useful when importing transcripts dated per
     session. Searches share filters and disable reinforcement. Multiple reads
     are not a transaction. Use a stable store for multi-read comparisons.
+
+    max_text_tokens optionally bounds the sum of message text tokens. Skip
+    a selected turn if it will not fit and try later turns, without clipping.
+    Returned rows may be fewer than eight. Metadata and wrappers are extra.
     """
     if not isinstance(namespace, str) or not namespace.strip():
         raise ValueError("supply one namespace")
+    if max_text_tokens is not None and (type(max_text_tokens) is not int or max_text_tokens < 1):
+        raise ValueError("max_text_tokens must be a positive integer")
     vector = db.embed(query)
 
     def search(window):
@@ -165,7 +172,22 @@ def recall_episode(
         rows, links = _expand_turns(rows, search)
     else:
         links = _neighbors(rows) if use_context else {}
-    return _select(rows, query, count_tokens, voice=True, links=links if use_context else {})
+    selected = _select(rows, query, count_tokens, voice=True, links=links if use_context else {})
+    if max_text_tokens is None:
+        return selected
+    return _pack_turns(selected, count_tokens, max_text_tokens)
+
+
+def _pack_turns(rows, count_tokens, remaining):
+    packed = []
+    for row in rows:
+        n = count_tokens(row["text"])
+        if type(n) is not int or n < 0:
+            raise ValueError("expected nonnegative integer token counts")
+        if n <= remaining:
+            packed.append(row)
+            remaining -= n
+    return packed
 
 
 def select_episode_hits(
