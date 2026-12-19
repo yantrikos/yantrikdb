@@ -97,7 +97,10 @@ pub(super) fn recall_fetch_plan(
     }
     let ceiling = MAX_OVERSAMPLED_RECALL_CANDIDATES.max(top_k);
     // A refinement can have more seen records than the normal pool.
-    // Reserve room for them without forcing a full scan for small lists.
+    // Reserve room without forcing a full scan for small lists. Count
+    // distinct supplied IDs, including stale or unknown ones. This may
+    // over-fetch by one per missing ID (within the cap), but avoids a
+    // lookup per ID before candidate generation.
     let mut requested_candidates = top_k.saturating_mul(20).saturating_add(excluded_count);
     if has_post_filters {
         // Filtering happens after HNSW candidate generation. Exhaust small
@@ -1504,11 +1507,7 @@ impl YantrikDB {
             has_post_filters,
             excluded_count,
         );
-        let retrieval_limits = fetch_plan.report(
-            top_k,
-            state.vec_index.len(),
-            has_post_filters || excluded_count > 0,
-        );
+        let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
         if fetch_plan.cap_bound {
             if observe_limit_binding {
                 self.note_recall_candidate_cap_bound(namespace);

@@ -448,6 +448,9 @@ fn recall_refine_fills_unseen_slots_and_reports_only_eligible_records() {
         second.results[0].scores.similarity
     );
     assert_eq!(second.retrieval_limits.requested_top_k, 1);
+    // The reserve counts both distinct IDs, but is not an exhaustive filter.
+    assert_eq!(second.retrieval_limits.requested_candidates, 22);
+    assert!(!second.retrieval_limits.has_post_filters);
 
     // More original IDs than the ordinary 20x candidate pool for top_k=1.
     let last = refine(&ids[..24]);
