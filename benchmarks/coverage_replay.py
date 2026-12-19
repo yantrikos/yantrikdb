@@ -6,6 +6,7 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from temporal_expansion import DAY, dataset, eligibility, populate, visible
 from topic_probe import compare
 from turn_pairs import score_turns
 from turn_replay import histories
-from turn_transfer import history, read
+from turn_transfer import date, history, read
 
 POLICIES = [p + "_" + f for p in ("two", "topic") for f in ("words", "sessions", "both")]
 
@@ -99,10 +100,31 @@ def score(c, ids, baseline, refs, lengths, meta):
         c[key + "_lost"] += before and not after
 
 
-def hinted(db, q, stamp, now, index, costs):
+def dated_histories(samples, locomo):
+    """Keep the dataset's clock when shifting the histories to the present."""
+    for sample in samples:
+        if locomo:
+            conv = sample["conversation"]
+            latest = max(datetime.strptime(t, "%I:%M %p on %d %B, %Y")
+                         for k, t in conv.items() if re.fullmatch(r"session_\d+_date_time", k))
+            data = next(histories([sample]))
+        else:
+            latest = max(map(date, sample["haystack_dates"]))
+            data = history(sample)
+        yield (*data, latest.hour * 3600 + latest.minute * 60)
+
+
+def calendar_window(stamp, now, latest_clock):
+    # Compute midnight in the source clock, before rebasing. Upper bound is inclusive.
+    start = stamp - ((latest_clock - (now - stamp)) % DAY)
+    return start, min(now, math.nextafter(start + DAY, -math.inf))
+
+
+def hinted(db, q, stamp, now, index, costs, latest_clock):
     half = DAY * 3.5
     results = {}
     for label, bounds in (("stamp", (stamp, stamp)),
+                          ("day", calendar_window(stamp, now, latest_clock)),
                           ("week", (stamp - half, min(now, math.nextafter(stamp + half, -math.inf))))):
         hits = recall_episode(db, q, count_tokens=costs.__getitem__, namespace="default",
                               time_window=bounds, search_session_times=True)
@@ -112,7 +134,7 @@ def hinted(db, q, stamp, now, index, costs):
 
 def evaluate(data, make_db, enc, policies):
     totals = defaultdict(lambda: defaultdict(Counter))
-    for texts, ages, meta, questions in data:
+    for texts, ages, meta, questions, latest_clock in data:
         lengths = {i: len(enc.encode_ordinary(t)) for i, t in texts.items()}
         costs = {texts[i]: n for i, n in lengths.items()}
         db = make_db()
@@ -147,7 +169,7 @@ def evaluate(data, make_db, enc, policies):
                             score(totals[g][name], ids, baseline, refs, lengths, meta)
                 stamps = {created[i] for i in refs}
                 if len(stamps) == 1:
-                    hints = hinted(db, q, next(iter(stamps)), now, index, costs)
+                    hints = hinted(db, q, next(iter(stamps)), now, index, costs, latest_clock)
                     for name, ids in {"blind": baseline, **hints}.items():
                         score(totals["hint"][name], ids, baseline, refs, lengths, meta)
         finally:
@@ -170,8 +192,8 @@ if __name__ == "__main__":
         parser.error("invalid shard")
     part = slice(args.index, None, args.shards)
     if args.split in ("dev", "held"):
-        data = histories(dataset(args.source, args.split)[part])
+        data = dated_histories(dataset(args.source, args.split)[part], True)
     else:
-        data = map(history, read(args.source, args.split == "remainder")[part])
+        data = dated_histories(read(args.source, args.split == "remainder")[part], False)
     print(json.dumps(evaluate(data, factory(args.cache, "base"),
                               tiktoken.get_encoding("cl100k_base"), args.policies)))

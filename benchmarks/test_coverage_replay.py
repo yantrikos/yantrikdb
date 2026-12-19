@@ -1,9 +1,18 @@
+import math
 import unittest
 
-from coverage_replay import classify, replace_one
+from coverage_replay import calendar_window, classify, replace_one
 
 
 class CoverageTests(unittest.TestCase):
+    def test_day_uses_source_clock_and_excludes_next_midnight(self):
+        # The latest transcript is at 01:00, rebased to a different local hour.
+        now = 1_000_000.
+        midnight = now - 3600
+        self.assertEqual(calendar_window(midnight, now, 3600), (midnight, now))
+        self.assertEqual(calendar_window(midnight - 60, now, 3600),
+                         (midnight - 86400, math.nextafter(midnight, -math.inf)))
+
     def test_partition(self):
         meta = {i: {"session_id": i // 2} for i in range(12)}
         costs = dict.fromkeys(meta, 5)
