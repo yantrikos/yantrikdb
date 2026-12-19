@@ -1,0 +1,5 @@
+# Joint selection under a fixed text budget
+
+Keep the session searches and evidence scores from the turn-pair experiment. Compare the five greedy replacements with the best total score obtainable for the five flexible slots. Preserve the first three results, exact slot count and per-question original eight-turn budget. Each new turn must fit in full and be at most 256 tokens. A control protects only the first slot, measuring the cost of relaxing prefix stability. Never pass answer labels to the selector.
+
+Run the two development histories and all eight previously used comparison histories. Keep their numbers separate. Score complete and any fully visible reference coverage, multi-session completion, gains and losses against greedy, displayed text and selection time. Use the same frozen rules on all 470 non-abstention LongMemEval S questions. Treat all as exploratory. Do not enable joint selection if it worsens complete coverage overall or across sessions, or if changes only shift performance between corpora.
