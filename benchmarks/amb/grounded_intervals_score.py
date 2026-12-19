@@ -4,9 +4,10 @@ import argparse
 import gzip
 import json
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 
-from grounded_intervals import quantity, resolve, split_question, user_memories
+from grounded_intervals import Memory, quantity, resolve, split_question, user_memories
 from interval_review import (
     AUDIT_SHA, READER_SHA, check_reader, cross_check, delivered_dates, mentions, parse, pinned,
 )
@@ -51,6 +52,20 @@ def remove_endpoint(query, memories, day):
     return resolve(query, stripped, default_year=2024)
 
 
+def conflicting_copy(memories, citation):
+    """Post-hoc stress test. Repeat a source turn with the cited date one day later."""
+    source = next(m for m in memories if m.number == citation.memory and m.turn == citation.turn
+                  and m.offset <= citation.start < citation.end <= m.offset + len(m.text))
+    start = citation.start - source.offset
+    end = citation.end - source.offset
+    number = max(m.number for m in memories) + 1
+    turn = max(m.turn for m in memories) + 1
+    changed = (citation.day + timedelta(days=1)).isoformat()
+    text = source.text[:start] + changed + source.text[end:]
+    text = text.replace(f"[Turn {source.turn}]", f"[Turn {turn}]", 1)
+    return memories + [Memory(number, turn, text)]
+
+
 def measure(before, after, selected, pair):
     full = lambda a: a.pair == pair and a.compare(pair) == "elapsed"
     old, new = parse(before), parse(after)
@@ -81,11 +96,18 @@ def replay(records, directory, answers, gold, reviewed):
         row = dict(qid=qid, draw=draw, reviewed=qid in reviewed,
                    split=bool(split_question(query)), selected=bool(selected),
                    bare=quantity(before) is not None, added=after != before)
+        explicit = resolve(query, memories)
+        row["explicit_added"] = explicit is not None and explicit.complete(before) != before
+        row["explicit_changed"] = row["explicit_added"] and explicit.complete(before) != after
         if row["added"]:
             row["assumed_year"] = selected.left.assumed_year or selected.right.assumed_year
             controls = [remove_endpoint(query, memories, d) for d in selected.dates]
             row["alternative"] = sum(bool(hit) for hit in controls)
             row["replacement"] = sum(bool(hit) and hit.complete(before) != before for hit in controls)
+            conflicts = [resolve(query, conflicting_copy(memories, c), default_year=2024)
+                         for c in (selected.left, selected.right)]
+            row["conflict_added"] = sum(bool(hit) and hit.complete(before) != before
+                                        for hit in conflicts)
         if query.strip() != gold[qid]["query"].strip():
             raise ValueError("saved prompt and reference questions differ")
         row["group"], target = reference(" ".join(gold[qid]["gold_answers"]))
@@ -99,7 +121,8 @@ def replay(records, directory, answers, gold, reviewed):
 def summary(rows):
     def stats(group, key=None):
         subset = [r for r in group if key is None or key in r]
-        fields = ("split", "selected", "bare", "added", "assumed_year", "alternative", "replacement")
+        fields = ("split", "selected", "bare", "added", "assumed_year", "alternative", "replacement",
+                  "explicit_added", "explicit_changed", "conflict_added")
         values = [r[key] if key else {f: r.get(f, 0) for f in fields} for r in subset]
         counts = Counter()
         for v in values:

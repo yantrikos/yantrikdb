@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 
 from grounded_intervals import Memory, quantity, resolve, user_memories
-from grounded_intervals_score import check_sources, measure, reference, remove_endpoint
+from grounded_intervals_score import check_sources, conflicting_copy, measure, reference, remove_endpoint
 
 QUERY = "How many days between the harbor inspection and the lighthouse reopening?"
 HISTORY = """## Memory 1
@@ -59,6 +59,12 @@ class GroundedTests(unittest.TestCase):
         for phrase in ("maybe February 27", "February 28-29", "February 28 or March 1"):
             changed = HISTORY.replace("February 28", phrase)
             self.assertIsNone(resolve(QUERY, user_memories(changed), default_year=2024))
+
+    def test_equally_good_different_date_blocks_the_addition(self):
+        result = resolve(QUERY, self.messages)
+        for citation in (result.left, result.right):
+            noisy = conflicting_copy(self.messages, citation)
+            self.assertIsNone(resolve(QUERY, noisy))
 
     def test_direction_and_units(self):
         for q in (QUERY.replace("days", "business days"), QUERY.replace("days", "days inclusive"),
