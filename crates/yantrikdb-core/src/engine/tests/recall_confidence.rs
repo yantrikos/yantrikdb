@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn creation_window_precedes_global_cap_in_recall_with_response() {
+    use crate::engine::recall::MAX_OVERSAMPLED_RECALL_CANDIDATES as CAP;
+    use crate::engine::reembed::SearchState;
+    use crate::vector::delta_index::DeltaIndex;
+    use std::sync::Arc;
+
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rid = seed_for_certainty_test(&db, 1).pop().unwrap();
+    // Only the eligible row needs SQL data. Fill an isolated index with
+    // stronger vectors so this test exercises the real cap without 10k
+    // writes or waiting for background compaction.
+    let index = Arc::new(DeltaIndex::with_capacity(8, CAP + 2));
+    let query = vec_seed(2.0, 8);
+    index.append(rid.clone(), vec_seed(1.0, 8), 1).unwrap();
+    for i in 0..CAP {
+        index
+            .append(format!("decoy-{i}"), query.clone(), i as u64 + 2)
+            .unwrap();
+    }
+    db.search_state
+        .store(Arc::new(SearchState::initial(8, 16, 100, 50, index)));
+    let recall = |window| {
+        db.recall_with_response(
+            &query,
+            1,
+            Some(window),
+            None,
+            false,
+            false,
+            None,
+            true,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let hit = recall((0.0, crate::engine::now() + 1.0));
+    assert_eq!(hit.results.len(), 1);
+    assert_eq!(hit.results[0].rid, rid);
+    assert_eq!(hit.retrieval_limits.requested_candidates, CAP);
+    assert_eq!(hit.retrieval_limits.fetch_k, 1);
+    assert!(!hit.retrieval_limits.cap_bound);
+
+    let empty = recall((0.0, 1.0));
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.retrieval_limits.requested_candidates, CAP);
+    assert_eq!(empty.retrieval_limits.fetch_k, 0);
+    assert!(!empty.retrieval_limits.cap_bound);
+}
+
+#[test]
 fn recall_fetch_plan_reports_only_effective_cap_binding() {
     let ordinary = crate::engine::recall::recall_fetch_plan(20, 5_000, false, 0);
     assert_eq!(ordinary.fetch_k, 400);

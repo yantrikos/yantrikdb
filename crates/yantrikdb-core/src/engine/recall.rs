@@ -104,6 +104,50 @@ impl RecallFetchPlan {
     }
 }
 
+/// The time predicate is inclusive, exactly like the scoring-cache filter.
+/// None means this window is too broad for exact search. Check the index
+/// alone first so a wide window never hydrates thousands of record IDs.
+fn creation_window_keys(
+    conn: &rusqlite::Connection,
+    (start, end): (f64, f64),
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    let too_many: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE created_at BETWEEN ?1 AND ?2 \
+             LIMIT 1 OFFSET ?3)",
+        )?
+        .query_row(params![start, end, limit], |r| r.get(0))?;
+    if too_many {
+        return Ok(None);
+    }
+
+    // Limit parents, not chunk vectors. A write can land after the first
+    // probe, so check the bound again in this statement's snapshot.
+    let mut stmt = conn.prepare_cached(
+        "WITH eligible AS MATERIALIZED (SELECT rid FROM memories \
+         WHERE created_at BETWEEN ?1 AND ?2 LIMIT ?3) \
+         SELECT rid,NULL FROM eligible UNION ALL \
+         SELECT e.rid,c.chunk_idx FROM eligible e CROSS JOIN memory_chunks c \
+         WHERE c.rid=e.rid",
+    )?;
+    let mut rows = stmt.query(params![start, end, limit + 1])?;
+    let mut keys = Vec::new();
+    let mut parents = 0;
+    while let Some(row) = rows.next()? {
+        let rid: String = row.get(0)?;
+        match row.get::<_, Option<usize>>(1)? {
+            None if parents == limit => return Ok(None),
+            None => {
+                parents += 1;
+                keys.push(rid);
+            }
+            Some(idx) => keys.push(crate::vector::chunk::chunk_key(&rid, idx)),
+        }
+    }
+    Ok(Some(keys))
+}
+
 pub(super) fn recall_fetch_plan(
     top_k: usize,
     index_len: usize,
@@ -1530,6 +1574,56 @@ impl YantrikDB {
             has_post_filters,
             excluded_count,
         );
+        let fetch_k = fetch_plan.fetch_k;
+        // v0.9.3 contract gate: a caller-supplied NaN/wrong-dim QUERY vector
+        // poisons every distance in the search. Typed rejection instead.
+        // (recall_with_seq / recall_with_response / recall_refine all
+        // delegate here, so this single gate covers them.)
+        crate::validate::validate_embedding("recall", query_embedding, state.dim())?;
+        // A capped global search can miss the only match in a narrow
+        // saved-time window. Namespace and event-time recalls already have
+        // dedicated candidate paths. Keep their behavior unchanged.
+        let window_keys = match (namespace, event_allow, time_window) {
+            (None, None, Some(bounds)) if fetch_plan.cap_bound => {
+                creation_window_keys(&self.read_conn(), bounds, fetch_k)?
+            }
+            _ => None,
+        };
+        let vec_results = if let Some(keys) = &window_keys {
+            let _span = tracing::debug_span!("created_at_search", keys = keys.len()).entered();
+            let qnorm = crate::vector::hnsw::norm_f64(query_embedding);
+            let mut matches = Vec::with_capacity(keys.len());
+            state.vec_index.for_each_live_vector(
+                keys.iter().map(String::as_str),
+                |key, v, norm| {
+                    let dot = crate::vector::hnsw::dot_f64(query_embedding, v);
+                    let dist = crate::vector::hnsw::dist_from(dot, qnorm, norm);
+                    matches.push((key.to_owned(), dist));
+                },
+            );
+            matches.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            crate::vector::chunk::collapse_to_parents_indexed(matches)
+        } else {
+            let _span = tracing::debug_span!("hnsw_search", fetch_k).entered();
+            state
+                .vec_index
+                .search_with_windows(query_embedding, fetch_k)?
+        };
+        // Report the plan actually used. The date-first path examined
+        // every live parent in the window, including when there were none.
+        // Count parents after collapsing chunks, just like the result pool.
+        let fetch_plan = if window_keys.is_some() {
+            RecallFetchPlan {
+                // The window lookup requested up to fetch_k parents.
+                // Only the live parents it returned count as fetched.
+                requested_candidates: fetch_k,
+                fetch_k: vec_results.len(),
+                cap_bound: false,
+                ..fetch_plan
+            }
+        } else {
+            fetch_plan
+        };
         let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
         if fetch_plan.cap_bound {
             if observe_limit_binding {
@@ -1547,18 +1641,6 @@ impl YantrikDB {
                 "recall candidate cap bound"
             );
         }
-        let fetch_k = fetch_plan.fetch_k;
-        // v0.9.3 contract gate: a caller-supplied NaN/wrong-dim QUERY vector
-        // poisons every distance in the search. Typed rejection instead.
-        // (recall_with_seq / recall_with_response / recall_refine all
-        // delegate here, so this single gate covers them.)
-        crate::validate::validate_embedding("recall", query_embedding, state.dim())?;
-        let vec_results = {
-            let _span = tracing::debug_span!("hnsw_search", fetch_k).entered();
-            state
-                .vec_index
-                .search_with_windows(query_embedding, fetch_k)?
-        };
         // Winning chunk window per candidate — consumed by snippet-span
         // stamping after hydration (engine/snippet.rs). Only trusted for
         // records that actually have chunk vectors (filtered there).
@@ -1593,7 +1675,11 @@ impl YantrikDB {
         if crate::engine::capture::enabled() {
             crate::engine::capture::emit(
                 capture_inst,
-                "hnsw_pool",
+                if window_keys.is_some() {
+                    "created_at_pool"
+                } else {
+                    "hnsw_pool"
+                },
                 serde_json::json!(vec_results
                     .iter()
                     .map(|(rid, d)| (rid.as_str(), crate::engine::capture::bits(*d)))
@@ -1610,7 +1696,13 @@ impl YantrikDB {
         // sources candidates from SQL over the v48 columns, so an empty
         // vector pool (e.g. a freshly applied replication follower) must
         // still fall through to the universe lane.
-        if vec_results.is_empty() && self.packs.read().is_empty() && event_allow.is_none() {
+        // An empty window vector set does not imply an empty store. The
+        // keyword lane can still supply in-window records without vectors.
+        if vec_results.is_empty()
+            && window_keys.is_none()
+            && self.packs.read().is_empty()
+            && event_allow.is_none()
+        {
             // No candidates → no vector/text pairing to protect. Still
             // validate the epoch (sol r6): a successful recall must never be
             // returned during an unvalidated correction interval, even when
@@ -4027,7 +4119,16 @@ impl YantrikDB {
                     reason,
                 }
             };
-            lanes.insert("vector".to_string(), lane("ran", win_by_rid.len(), None));
+            lanes.insert(
+                "vector".to_string(),
+                lane(
+                    "ran",
+                    win_by_rid.len(),
+                    window_keys
+                        .as_ref()
+                        .map(|keys| format!("created_at_window: {} vector keys", keys.len())),
+                ),
+            );
             lanes.insert(
                 "fts".to_string(),
                 if !explain_fts_ran {
@@ -5829,5 +5930,39 @@ mod mmr_select_tests {
             vec![(0, f64::NEG_INFINITY)]
         );
         assert!(mmr_select(&[], &[], 5, 0.9, 0.98).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod saved_time_tests {
+    use super::*;
+
+    #[test]
+    fn creation_window_is_inclusive_and_never_returns_a_partial_prefix() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT INTO memories(rid,text,created_at,updated_at,last_access)
+             VALUES ('a','one',1,1,1),('b','two',2,2,2),('c','three',3,3,3);",
+        )
+        .unwrap();
+        let mut ids = creation_window_keys(&conn, (1.0, 2.0), 2).unwrap().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        conn.execute_batch(
+            "INSERT INTO memory_chunks(rid, chunk_idx, embedding)
+             VALUES ('a',1,x'00'),('a',3,x'00'),('c',1,x'00');",
+        )
+        .unwrap();
+        let mut keys = creation_window_keys(&conn, (1.0, 2.0), 2).unwrap().unwrap();
+        keys.sort();
+        assert_eq!(keys, ["a", "a#c1", "a#c3", "b"]);
+        assert!(creation_window_keys(&conn, (1.0, 3.0), 2)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            creation_window_keys(&conn, (4.0, 5.0), 2).unwrap(),
+            Some(vec![])
+        );
     }
 }
