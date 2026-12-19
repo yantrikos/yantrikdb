@@ -135,6 +135,41 @@ def test_no_extra_probes_when_all_flexible_slots_are_notes():
     assert len(db.calls) == 1
 
 
+def test_unlabelled_timestamps_cannot_crowd_out_a_real_exchange():
+    pytest.importorskip("nltk")
+    db = fixture()
+    for i, stamp in enumerate((4., 5.)):
+        note = dict(db.rows[1], metadata=dict(session_id=f"notes-{i}", turn_index=0),
+                    rid=f"note-{i}", created_at=stamp)
+        db.rows.insert(0, note)
+    hits = search(db, search_session_times=True)
+    assert hits[:3] == db.rows[:3]
+    assert db.rows[-1] in hits
+    assert [k["time_window"] for k in db.calls] == [(1., 5.), (2., 2.), (3., 3.)]
+
+
+def test_keep_timestamp_priority_if_a_later_seed_can_use_it():
+    pytest.importorskip("nltk")
+    db = fixture()
+    db.rows[0], db.rows[3] = db.rows[3], db.rows[0]
+    db.rows[0].update(created_at=2., metadata=dict(session_id="notes", turn_index=0))
+    db.rows[2].update(created_at=4.)
+    search(db, search_session_times=True)
+    assert [k["time_window"] for k in db.calls] == [(1., 5.), (2., 2.), (3., 3.)]
+
+
+def test_no_probes_when_only_notes_have_positions():
+    pytest.importorskip("nltk")
+    db = fixture()
+    for i, row in enumerate(db.rows[:40]):
+        if i < 3:
+            row["metadata"].pop("speaker")
+        else:
+            row["metadata"] = {"speaker": "Maya"}
+    search(db, search_session_times=True)
+    assert len(db.calls) == 1
+
+
 def test_exact_timestamp_is_not_searched_twice():
     pytest.importorskip("nltk")
     db = fixture()
@@ -150,6 +185,43 @@ def test_reject_scope_violation_before_scoring():
     db.rows[-1]["namespace"] = "private"
     with pytest.raises(ValueError, match="scope"):
         search(db, search_session_times=True)
+
+
+def test_dated_notes_and_distant_reply_in_native_store():
+    pytest.importorskip("nltk")
+    db = YantrikDB(":memory:", embedding_dim=8)
+    try:
+        class FixedEmbedder:
+            def encode(self, text):
+                return [1.] + [0.] * 7
+
+        db.set_embedder(FixedEmbedder(), allow_unverified_embedder=True)
+        now = time.time()
+        q = "Where is the exhibit?"
+        notes = [dict(text=f"{q} Note {n}", namespace="team", created_at=now - n,
+                      metadata=dict(session_id=f"notes-{n}", turn_index=0),
+                      embedding=[1.] + [0.] * 7) for n in (1, 2)]
+        question, reply = session_records("trip", [("Rin", "Which exhibit?"), ("Maya", "Hall C.")],
+                                          namespace="team", created_at=now - 3)
+        question["embedding"] = [0.8, 0.6] + [0.] * 6
+        reply["embedding"] = [0., 1.] + [0.] * 6
+        others = session_records("other", [("Rin", f"Packing supplies and stock number {i}")
+                                            for i in range(45)],
+                                 namespace="team", created_at=now - 4)
+        for row in others:
+            row["embedding"] = [0.6, 0.8] + [0.] * 6
+        ids = db.record_batch([*notes, question, *others, reply])
+        base = db.recall(query=q, query_embedding=db.embed(q), namespace="team", top_k=40,
+                         skip_reinforce=True, expand_entities=False, time_window=(0., now))
+        assert {r["rid"] for r in base[:2]} == set(ids[:2])
+        assert ids[2] in {r["rid"] for r in base}
+        assert ids[-1] not in {r["rid"] for r in base}
+        result = recall_episode(db, q, namespace="team", count_tokens=len,
+                                time_window=(0., now), search_session_times=True)
+        assert {r["rid"] for r in result[:2]} == set(ids[:2])
+        assert ids[-1] in {r["rid"] for r in result}
+    finally:
+        db.close()
 
 
 def test_chunked_import_and_current_only_reads():

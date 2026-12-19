@@ -100,8 +100,14 @@ def _neighbors(rows):
 
 def _expand_turns(base, search):
     combined = {r["rid"]: r for r in base}
-    times = dict.fromkeys(r["created_at"] for r in base if _position(r) is not None)
-    for stamp in list(times)[:2]:
+    # Only a labelled seed can have an edge in _neighbors. Keep the first
+    # occurrence of each timestamp if any positioned seed there can use it.
+    times = {}
+    for row in base:
+        if _position(row) is not None:
+            stamp = row["created_at"]
+            times[stamp] = times.get(stamp, False) or bool(_speaker(row))
+    for stamp in [t for t, useful in times.items() if useful][:2]:
         for row in search((stamp, stamp)):
             combined.setdefault(row["rid"], row)
     rows = list(combined.values())
@@ -145,10 +151,11 @@ def recall_episode(
     first-person questions come from the user. Results without speaker
     labels keep their original positions and cannot supply context.
 
-    With search_session_times, also search up to two session timestamps for
-    immediate neighbors. This is useful when importing transcripts dated per
-    session. Searches share filters and disable reinforcement. Multiple reads
-    are not a transaction. Use a stable store for multi-read comparisons.
+    With search_session_times, search up to two timestamps from labelled
+    turns with session positions for immediate neighbors. This is useful
+    for transcripts dated per session. Searches share filters and disable
+    reinforcement. Multiple reads are not a transaction. Use a stable store
+    for multi-read comparisons.
 
     max_text_tokens optionally bounds the sum of message text tokens. Skip
     a selected turn if it will not fit and try later turns, without clipping.

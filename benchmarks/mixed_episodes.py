@@ -6,16 +6,17 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from yantrikdb.episode import _expand_turns, _select, recall_episode
+from yantrikdb.episode import _expand_turns, _neighbors, _select, recall_episode
 
 from model_episode import factory
+from session_depth import expand
 from temporal_expansion import assess, dataset, eligibility, populate
 from turn_replay import histories
 from turn_transfer import history, read
 from turn_verify import Trace
 
 
-def evaluate(data, make_db, enc, *, clean=False):
+def evaluate(data, make_db, enc, *, clean=False, compare_probes=False):
     totals = {"all": Counter(), "multi": Counter()}
     for texts, ages, original, questions in data:
         # Leave ordering, bodies and session positions intact. Do not infer an
@@ -46,9 +47,16 @@ def evaluate(data, make_db, enc, *, clean=False):
                                              expand_entities=False)
                     return traced.by_window[window]
 
-                rows, links = _expand_turns(base, fetch)
+                if compare_probes:
+                    # Original scheduling let notes with session positions take
+                    # either probe. These fixtures have unique positions.
+                    stamps = list(dict.fromkeys(r["created_at"] for r in base))[:2]
+                    rows = expand(base, stamps, fetch)
+                    links = _neighbors(rows)
+                else:
+                    rows, links = _expand_turns(base, fetch)
                 prior = _select(rows, q, cost.__getitem__, voice=True, links=links,
-                                preserve_unlabelled=False)
+                                preserve_unlabelled=compare_probes)
                 if clean and prior != mixed:
                     raise ValueError("fully labelled selection changed")
                 for j, item in enumerate(mixed):
@@ -87,6 +95,7 @@ if __name__ == "__main__":
     parser.add_argument("split", choices=["dev", "held", "transfer", "remainder"])
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/huggingface/hub")
     parser.add_argument("--clean", action="store_true")
+    parser.add_argument("--compare-probes", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--index", type=int, default=0)
     args = parser.parse_args()
@@ -98,4 +107,5 @@ if __name__ == "__main__":
     else:
         data = map(history, read(args.source, args.split == "remainder")[part])
     print(json.dumps(evaluate(data, factory(args.cache, "base"),
-                              tiktoken.get_encoding("cl100k_base"), clean=args.clean)))
+                              tiktoken.get_encoding("cl100k_base"), clean=args.clean,
+                              compare_probes=args.compare_probes)))
