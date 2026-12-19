@@ -1,0 +1,14 @@
+# Can a spare copy make room for missing evidence?
+
+Compare against the deployed selector logic on the experimental episode branch at f2d15f10. Use the current two timestamp searches, original pool of up to 80, three protected positions, eight outputs and original text allowance. Use the pinned local 256-dimensional model and histories from the clue study. Never use labels to rank candidates.
+
+## Two interventions
+
+1. Repeated imports. Add one exact copy of the first and every fifth source message thereafter in each history. Give each a separate native record ID. Preserve the same session position, author, time, text and provenance. Either ID counts for the same evidence, at most once. Use the same search results for the baseline and challenger. Only replace a selected extra copy in the five flexible positions if a qualifying distinct labelled turn fits within that copy's cost. Never infer new neighbor links from ambiguous positions. Do not collapse distinct sessions or positions. Verify identical clean selections and no loss of previously visible source turns on the stress test. Also compare after packing to 240 tokens.
+2. Ordinary histories. Compare penalties for overlap between a message and already selected messages by the same speaker. Measure overlap on non-query content so discussion of the requested subject alone is not penalized. Compare a second signal favoring statements with firsthand details over questions or bare reactions. Test each alone and together on the two development histories. Keep the same two-probe pool and original admission rules. Choose the variant with the most complete cross-session cases among those matching or improving total completion, then total complete, then any evidence. If none qualifies, take the best total for diagnosis.
+
+Freeze the ranking choice before running the other eight LoCoMo histories and LongMemEval S. Require cross-session gains and no overall complete or any evidence loss on both comparisons for broader reranking. Treat the copy fix separately and require no evidence losses and a recovery on both stress comparisons before keeping it. Report the clean and synthetic results separately. Reused datasets make the results exploratory. No answer model or private data.
+
+## Development result and choice
+
+All three alternatives completed five of 41 cross-session questions. Overlap tied the baseline at 140 of 230, gaining and losing one. Statement and the combined approach returned 135 and 136. Advance overlap. On the repeated-import replay the old selector completed 129 and the swap rule made no changes. The native engine already suppresses near-duplicate vectors during diverse selection. Check the remaining splits before making a decision. A decline from clean to repeated histories is not automatically recoverable at the final selection stage.
