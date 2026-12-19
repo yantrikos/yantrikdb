@@ -39,6 +39,16 @@ def prefer(pool, lengths, scores, allowed, days, guess):
     return choose_scored(pool, lengths, values, allowed)
 
 
+def preserve_sessions(original, proposed, *, single=False):
+    """Keep the original if any represented session would disappear."""
+    if single and len({r["rid"] for r in proposed} - {r["rid"] for r in original}) > 1:
+        return original
+    retained = {r["metadata"]["session_id"] for r in proposed}
+    if any(r["metadata"]["session_id"] not in retained for r in original):
+        return original
+    return proposed
+
+
 def candidates(db, q, now, index, costs):
     vec = db.embed(q)
     cache = {}
@@ -87,6 +97,9 @@ def evaluate(data, make_db, enc, method):
                 soft = prefer(pool, lengths, scores, allowed, [days[r["rid"]] for r in pool], guess)
                 use = confident and guess == predictions["vote"]
                 picks = dict(prior=old, hard=hard, soft=soft, guarded=soft if use else old)
+                for name in ("soft", "guarded"):
+                    picks[name + "_keep"] = preserve_sessions(old, picks[name])
+                    picks[name + "_single"] = preserve_sessions(old, picks[name], single=True)
                 if calls > 3 or len(pool) > 80 or soft[:3] != base[:3]:
                     raise ValueError("invalid search budget or ordering")
                 baseline = [r["rid"] for r in old]

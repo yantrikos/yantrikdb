@@ -9,3 +9,7 @@ Use the two development LoCoMo histories to select the predictor with the most c
 ## Development choice
 
 Select the vote. It correctly located 136 of 189 single-day questions versus 133 for the strongest eligible match and 128 for the first hit. With the vote, original, hard, soft and guarded soft completed 140, 126, 142 and 140 of 230. On the 126 cases passing the guard, hard completed 93 versus 88 at baseline. Also report guarded hard, using the already defined guard to decide whether to replace the original selection. Its effect is exactly the hard gains and losses on the guard subset. This is a secondary comparison selected after looking at development.
+
+## Exploratory follow-up
+
+All four losses from the guarded preference on LongMemEval S were on questions with evidence on multiple days. After seeing this pattern, test a veto that preserves the set of sessions represented by the original eight. Keep the whole original ordering if the proposed results drop the last message of any original session. Test this with plain and guarded preference. A separate stricter check also requires only one replacement. Do not use reference labels to trigger any veto. This is a post-hoc comparison and requires independent validation before default use.

@@ -1,6 +1,6 @@
 import unittest
 
-from inferred_day import predict, prefer
+from inferred_day import predict, prefer, preserve_sessions
 
 
 class DayInferenceTests(unittest.TestCase):
@@ -20,6 +20,14 @@ class DayInferenceTests(unittest.TestCase):
         pred, confident = predict([4, 8], [], [])
         self.assertEqual(set(pred.values()), {4})
         self.assertFalse(confident)
+
+    def test_session_veto_separates_loss_from_multiple_replacements(self):
+        rows = [dict(rid=i, metadata={"session_id": "a" if i != 0 else "b"}) for i in range(6)]
+        original = rows[:4]
+        self.assertEqual(preserve_sessions(original, rows[1:5]), original)
+        changed = original[:2] + rows[4:]
+        self.assertEqual(preserve_sessions(original, changed), changed)
+        self.assertEqual(preserve_sessions(original, changed, single=True), original)
 
     def test_soft_preference_only_promotes_a_fitting_admitted_turn(self):
         rows = [dict(rid=i) for i in range(11)]
