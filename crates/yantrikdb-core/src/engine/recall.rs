@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension};
 
@@ -85,6 +85,7 @@ pub(super) fn recall_fetch_plan(
     top_k: usize,
     index_len: usize,
     has_post_filters: bool,
+    excluded_count: usize,
 ) -> RecallFetchPlan {
     if top_k == 0 {
         return RecallFetchPlan {
@@ -95,7 +96,12 @@ pub(super) fn recall_fetch_plan(
         };
     }
     let ceiling = MAX_OVERSAMPLED_RECALL_CANDIDATES.max(top_k);
-    let mut requested_candidates = top_k.saturating_mul(20);
+    // A refinement can have more seen records than the normal pool.
+    // Reserve room without forcing a full scan for small lists. Count
+    // distinct supplied IDs, including stale or unknown ones. This may
+    // over-fetch by one per missing ID (within the cap), but avoids a
+    // lookup per ID before candidate generation.
+    let mut requested_candidates = top_k.saturating_mul(20).saturating_add(excluded_count);
     if has_post_filters {
         // Filtering happens after HNSW candidate generation. Exhaust small
         // indexes so a dense unqualified prefix cannot hide every eligible row.
@@ -1222,6 +1228,7 @@ impl YantrikDB {
             event_after,
             event_before,
             true,
+            None,
         )
         .map(|(results, _)| results)
     }
@@ -1250,6 +1257,7 @@ impl YantrikDB {
         // pool, which stamps the rows it finally returns, after their
         // reinforcement, so the stamps match plain recall's.
         stamp: bool,
+        excluded: Option<&HashSet<&str>>,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
         // v0.10 Item 3 seqlock (sol r5): EVERY attempt validates — a result
         // is never returned without a passing epoch recheck (coherence is
@@ -1281,6 +1289,7 @@ impl YantrikDB {
                 event_before,
                 attempt == 0,
                 stamp,
+                excluded,
                 epoch0,
                 None,
             )? {
@@ -1347,6 +1356,7 @@ impl YantrikDB {
                 event_before,
                 attempt == 0,
                 true,
+                None,
                 epoch0,
                 Some(&mut explain),
             )? {
@@ -1407,6 +1417,7 @@ impl YantrikDB {
         observe_limit_binding: bool,
         // See `recall_with_limits`: false defers conflict/trust stamping.
         stamp: bool,
+        excluded: Option<&HashSet<&str>>,
         // v0.10 Item 3 seqlock: the even correction epoch snapshotted by the
         // wrapper before candidate generation, rechecked (with an Acquire
         // fence) after hydration. Returns Ok(None) on mismatch → wrapper
@@ -1489,7 +1500,13 @@ impl YantrikDB {
             || domain.is_some()
             || source.is_some()
             || certainty_min.is_some();
-        let fetch_plan = recall_fetch_plan(top_k, state.vec_index.len(), has_post_filters);
+        let excluded_count = excluded.map_or(0, HashSet::len);
+        let fetch_plan = recall_fetch_plan(
+            top_k,
+            state.vec_index.len(),
+            has_post_filters,
+            excluded_count,
+        );
         let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
         if fetch_plan.cap_bound {
             if observe_limit_binding {
@@ -3689,6 +3706,12 @@ impl YantrikDB {
 
         timer.mark(RecallStage::Packs);
 
+        // All lanes (including packs) have contributed. Previously seen
+        // records must leave before selection, stamping and hint generation.
+        if let Some(seen) = excluded {
+            scored.retain(|r| !seen.contains(r.rid.as_str()));
+        }
+
         // Step 3.4 (v0.10 Item 1): status-led eligibility filter.
         //
         // Eligibility, not demotion: when the status read policy is
@@ -4662,6 +4685,7 @@ impl YantrikDB {
             None, // event_after (#149) — no valid-time bound
             None, // event_before (#149)
             true, // stamp
+            None,
         )?;
         self.build_recall_response(
             results,
@@ -4675,6 +4699,7 @@ impl YantrikDB {
             namespace,
             domain,
             source,
+            None,
         )
     }
 
@@ -4695,6 +4720,7 @@ impl YantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        excluded: Option<&HashSet<&str>>,
     ) -> Result<RecallResponse> {
         // Determine which retrieval sources were used
         let mut sources_used = vec!["hnsw".to_string()];
@@ -4715,8 +4741,8 @@ impl YantrikDB {
         let candidate_count = {
             let cache = self.scoring_cache.read();
             cache
-                .values()
-                .filter(|row| {
+                .iter()
+                .filter(|(rid, row)| {
                     let status_ok = if include_consolidated {
                         row.consolidation_status == "active"
                             || row.consolidation_status == "consolidated"
@@ -4724,6 +4750,7 @@ impl YantrikDB {
                         row.consolidation_status == "active"
                     };
                     status_ok
+                        && !excluded.is_some_and(|seen| seen.contains(rid.as_str()))
                         && memory_type.map_or(true, |mt| row.memory_type == mt)
                         && namespace.map_or(true, |ns| row.namespace == ns)
                         && domain.map_or(true, |d| row.domain == d)
@@ -5119,21 +5146,19 @@ impl YantrikDB {
             }
         }
 
-        // Run recall with combined embedding
-        let mut response = self.recall_with_response(
+        let seen: HashSet<&str> = original_rids.iter().map(String::as_str).collect();
+        let excluded = (!seen.is_empty()).then_some(&seen);
+        let (results, limits) = self.recall_with_limits(
             &combined, top_k, None, None, false, false, None,
-            true, // skip_reinforce=true for refinement
-            namespace, domain, source, false,
+            true, // Refinement must not reinforce memories.
+            namespace, domain, source, None, None, false, None, None,
+            true, // Stamp the final unseen results.
+            excluded,
         )?;
-
-        // Exclude already-seen RIDs
-        let exclude: std::collections::HashSet<&str> =
-            original_rids.iter().map(|s| s.as_str()).collect();
-        response
-            .results
-            .retain(|r| !exclude.contains(r.rid.as_str()));
-
-        Ok(response)
+        self.build_recall_response(
+            results, limits, &combined, top_k, None, false, false, None, namespace, domain, source,
+            excluded,
+        )
     }
 
     /// Fetch only text and metadata for a set of RIDs (post-scoring hydration).
