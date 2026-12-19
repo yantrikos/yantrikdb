@@ -178,6 +178,7 @@ def recall_episode(
     search_session_times: bool = False,
     extended: bool = False,
     max_text_tokens: int | None = None,
+    keep_text_tokens: int | None = None,
     time_window: tuple[float, float] | None = None,
     domain: str | None = None,
     source: str | None = None,
@@ -208,6 +209,9 @@ def recall_episode(
     max_text_tokens optionally bounds the sum of message text tokens. Skip
     a selected turn if it will not fit and try later turns, without clipping.
     The limit covers both sets of turns. Metadata and wrappers are extra.
+    Set keep_text_tokens to a previous, smaller cap to pack that selection
+    first, then append skipped turns that fit the new cap. This preserves
+    the ordinary smaller-cap result for the same ordered candidates.
     """
     if type(extended) is not bool:
         raise ValueError("extended must be a boolean")
@@ -215,6 +219,10 @@ def recall_episode(
         raise ValueError("supply one namespace")
     if max_text_tokens is not None and (type(max_text_tokens) is not int or max_text_tokens < 1):
         raise ValueError("max_text_tokens must be a positive integer")
+    if keep_text_tokens is not None and (
+            type(keep_text_tokens) is not int or max_text_tokens is None
+            or not 1 <= keep_text_tokens <= max_text_tokens):
+        raise ValueError("keep_text_tokens requires max_text_tokens and must be between 1 and that cap")
     vector = db.embed(query)
 
     def search(window):
@@ -243,15 +251,26 @@ def recall_episode(
                        extended=extended)
     if max_text_tokens is None:
         return selected
-    return _pack_turns(selected, count_tokens, max_text_tokens)
+    return _pack_turns(selected, count_tokens, max_text_tokens, keep=keep_text_tokens)
 
 
-def _pack_turns(rows, count_tokens, remaining):
-    packed = []
+def _pack_turns(rows, count_tokens, remaining, *, keep=None):
+    # Reuse the same candidates and counts for both passes. Repacking from
+    # scratch at the larger limit could evict a shorter, later message.
+    extra = 0 if keep is None else remaining - keep
+    remaining -= extra
+    packed, skipped = [], []
     for row in rows:
         n = count_tokens(row["text"])
         if type(n) is not int or n < 0:
             raise ValueError("expected nonnegative integer token counts")
+        if n <= remaining:
+            packed.append(row)
+            remaining -= n
+        elif extra:
+            skipped.append((row, n))
+    remaining += extra
+    for row, n in skipped:
         if n <= remaining:
             packed.append(row)
             remaining -= n

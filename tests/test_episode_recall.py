@@ -307,3 +307,66 @@ def test_extended_requires_explicit_boolean(value):
     with pytest.raises(ValueError, match="extended"):
         search(db, extended=value)
     assert not db.calls
+
+
+def test_keep_cap_prevents_larger_budget_from_displacing_a_reply():
+    db = fixture()
+    db.rows = db.rows[:4]
+    for row, text in zip(db.rows, ["first", "a longer turn", "yes", "here"]):
+        row["text"] = text
+    before = search(db, max_text_tokens=12)
+    assert before == [db.rows[i] for i in (0, 2, 3)]
+    db.calls.clear()
+    ordinary = search(db, max_text_tokens=18)
+    assert ordinary == db.rows[:2]
+    db.calls.clear()
+    assert search(db, max_text_tokens=18, keep_text_tokens=12) == before
+    assert len(db.calls) == 1
+    db.calls.clear()
+    assert search(db, max_text_tokens=25, keep_text_tokens=12) == before + [db.rows[1]]
+    assert len(db.calls) == 1
+
+
+@pytest.mark.parametrize("cap,keep", [(None, 3), (4, 5), (4, True), (4, 0), (4, -1), (4, 2.)])
+def test_invalid_keep_cap_never_searches(cap, keep):
+    db = fixture()
+    with pytest.raises(ValueError, match="keep_text_tokens"):
+        search(db, max_text_tokens=cap, keep_text_tokens=keep)
+    assert not db.calls
+
+
+def test_keep_cap_reuses_counts_and_preserves_the_full_smaller_selection():
+    from itertools import product
+    from yantrikdb.episode import _pack_turns
+
+    for lengths in product((0, 1, 3, 5), repeat=4):
+        rows = [dict(text=i) for i in range(4)]
+        for keep in range(1, 8):
+            base = _pack_turns(rows, lengths.__getitem__, keep)
+            for cap in (keep, keep + 1, keep + 6):
+                counted = []
+
+                def count(i):
+                    counted.append(i)
+                    return lengths[i]
+
+                result = _pack_turns(rows, count, cap, keep=keep)
+                assert counted == list(range(4))
+                assert result[:len(base)] == base
+                assert len({r["text"] for r in result}) == len(result)
+                assert sum(lengths[r["text"]] for r in result) <= cap
+                if cap == keep:
+                    assert result == base
+
+
+def test_keep_cap_works_with_session_probes_and_extended_selection():
+    pytest.importorskip("nltk")
+    db = fixture()
+    before = search(db, search_session_times=True, extended=True, max_text_tokens=120)
+    calls = db.calls.copy()
+    db.calls.clear()
+    wider = search(db, search_session_times=True, extended=True, max_text_tokens=180,
+                   keep_text_tokens=120)
+    assert wider[:len(before)] == before
+    assert sum(len(r["text"]) for r in wider) <= 180
+    assert db.calls == calls
