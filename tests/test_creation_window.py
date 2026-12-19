@@ -82,7 +82,8 @@ def test_creation_window_before_global_candidate_cap():
     for bounds, count in [((t, t), 1), ((t + 5, t + 10), 0)]:
         exact = limits(bounds)
         assert not exact["cap_bound"], exact
-        assert exact["requested_candidates"] == exact["fetch_k"] == count
+        assert exact["requested_candidates"] == exact["candidate_cap"] == 10_000
+        assert exact["fetch_k"] == count
         assert exact["index_len"] > exact["candidate_cap"]
     assert db.stats()[counter] == before
     broad = limits((t, t + 86400))

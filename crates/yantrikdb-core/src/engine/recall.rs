@@ -1614,7 +1614,9 @@ impl YantrikDB {
         // Count parents after collapsing chunks, just like the result pool.
         let fetch_plan = if window_keys.is_some() {
             RecallFetchPlan {
-                requested_candidates: vec_results.len(),
+                // The window lookup requested up to fetch_k parents.
+                // Only the live parents it returned count as fetched.
+                requested_candidates: fetch_k,
                 fetch_k: vec_results.len(),
                 cap_bound: false,
                 ..fetch_plan
