@@ -176,6 +176,7 @@ def recall_episode(
     count_tokens: Callable[[str], int],
     use_context: bool = True,
     search_session_times: bool = False,
+    extended: bool = False,
     max_text_tokens: int | None = None,
     time_window: tuple[float, float] | None = None,
     domain: str | None = None,
@@ -185,7 +186,7 @@ def recall_episode(
     event_after: float | None = None,
     event_before: float | None = None,
 ) -> list[dict]:
-    """Opt-in English conversation recall. Return at most eight current hits.
+    """Opt-in English conversation recall. Return up to eight current hits by default.
 
     Use trusted speaker, session_id and turn_index metadata. Only adjacent
     turns by different speakers can supply context. Set use_context=False
@@ -199,10 +200,17 @@ def recall_episode(
     reinforcement. Multiple reads are not a transaction. Use a stable store
     for multi-read comparisons.
 
+    With extended=True, append up to four more labelled messages from the
+    same pool, with up to 512 extra text tokens and 256 per extra message.
+    Alternate between conversational relevance and engine order for the
+    requested speaker. Leave the original selection in place.
+
     max_text_tokens optionally bounds the sum of message text tokens. Skip
     a selected turn if it will not fit and try later turns, without clipping.
-    Returned rows may be fewer than eight. Metadata and wrappers are extra.
+    The limit covers both sets of turns. Metadata and wrappers are extra.
     """
+    if type(extended) is not bool:
+        raise ValueError("extended must be a boolean")
     if not isinstance(namespace, str) or not namespace.strip():
         raise ValueError("supply one namespace")
     if max_text_tokens is not None and (type(max_text_tokens) is not int or max_text_tokens < 1):
@@ -231,7 +239,8 @@ def recall_episode(
         rows, links = _expand_turns(rows, search)
     else:
         links = _neighbors(rows) if use_context else {}
-    selected = _select(rows, query, count_tokens, voice=True, links=links if use_context else {})
+    selected = _select(rows, query, count_tokens, voice=True, links=links if use_context else {},
+                       extended=extended)
     if max_text_tokens is None:
         return selected
     return _pack_turns(selected, count_tokens, max_text_tokens)
@@ -279,7 +288,26 @@ def select_episode_hits(
     return _select(rows, query, count_tokens, voice=False, links={}, preserve_unlabelled=False)
 
 
-def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True):
+def _extra_turns(chosen, scores, allowed, speakers, named, lengths, limit=512):
+    """Alternate scored and speaker-specific pool hits without replacing a turn."""
+    ranked = sorted((i for i, ok in enumerate(allowed) if ok and speakers[i]),
+                    key=lambda i: -scores[i])
+    speaker_order = [i for i, author in enumerate(speakers) if author and (not named or author in named)]
+    taken = set(chosen)
+    extra = []
+    for primary, fallback in ((ranked, speaker_order), (speaker_order, ranked)) * 2:
+        # The budget only shrinks. Never remove an earlier choice to fit a later one.
+        candidate = next((i for order in (primary, fallback) for i in order
+                          if i not in taken and 0 < lengths[i] <= min(256, limit)), None)
+        if candidate is None:
+            break
+        extra.append(candidate)
+        taken.add(candidate)
+        limit -= lengths[candidate]
+    return extra
+
+
+def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True, extended=False):
     if len(rows) <= 8:
         return rows
     names = [_speaker(row) for row in rows]
@@ -358,4 +386,6 @@ def _select(rows, query, count_tokens, *, voice, links, preserve_unlabelled=True
         slot, i = best
         credit += min(256, lengths[chosen[slot]]) - lengths[i]
         chosen[slot] = i
+    if extended:
+        chosen.extend(_extra_turns(chosen, scores, allowed, speakers, named, lengths))
     return [rows[i] for i in chosen]

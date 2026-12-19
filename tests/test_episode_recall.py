@@ -249,3 +249,61 @@ def test_chunked_import_and_current_only_reads():
         assert ids() == {cue}
     finally:
         db.close()
+
+
+def extension_fixture():
+    db = RecordedSearch()
+    messages = [("Maya", "Booked exhibit " + str(i)) for i in range(16)]
+    records = session_records("show", messages, namespace="team", created_at=2.)
+    db.rows = [dict(r, rid=str(i), current_status="active") for i, r in enumerate(records)]
+    return db
+
+
+def test_extended_adds_only_whole_labelled_current_hits_after_original():
+    pytest.importorskip("nltk")
+    db = extension_fixture()
+    db.rows[8]["metadata"] = {}
+    db.rows[9]["current_status"] = "superseded"
+    db.rows[10]["superseded_by"] = "later"
+    db.rows[11]["text"] = "Maya: exhibit " + "x" * 256
+    db.rows[12]["text"] = "Maya: exhibit " + "x" * 210
+    db.rows[13]["text"] = "Maya: exhibit " + "x" * 210
+    db.rows[14]["text"] = "Maya: exhibit " + "x" * 90
+    original = search(db)
+    db.calls.clear()
+    extended = search(db, extended=True)
+    assert len(db.calls) == 1 and db.calls[0]["skip_reinforce"]
+    assert extended[:8] == original == db.rows[:8]
+    assert [r["rid"] for r in extended[8:]] == ["12", "13", "15"]
+    assert sum(len(r["text"]) for r in extended[8:]) <= 512
+
+
+def test_extended_preserves_order_under_total_limits():
+    pytest.importorskip("nltk")
+    for limit in (1, 38, 170, 205, 512):
+        db = extension_fixture()
+        before = search(db, max_text_tokens=limit)
+        db.calls.clear()
+        after = search(db, extended=True, max_text_tokens=limit)
+        assert after[:len(before)] == before
+        assert len(after) <= 12 and len({r["rid"] for r in after}) == len(after)
+        assert sum(len(r["text"]) for r in after) <= limit
+    assert len(after) == 12
+
+
+def test_extended_alternates_topic_and_original_speaker_order():
+    pytest.importorskip("nltk")
+    db = extension_fixture()
+    db.rows[8]["metadata"]["speaker"] = "Rin"
+    db.rows[8]["text"] = "Rin: Inventory counts"
+    db.rows[9]["text"] = "Maya: I got the hall"
+    result = search(db, extended=True)
+    assert [r["rid"] for r in result[8:]] == ["10", "9", "11", "12"]
+
+
+@pytest.mark.parametrize("value", [1, "false", None])
+def test_extended_requires_explicit_boolean(value):
+    db = fixture()
+    with pytest.raises(ValueError, match="extended"):
+        search(db, extended=value)
+    assert not db.calls
