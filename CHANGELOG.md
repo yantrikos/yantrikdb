@@ -97,6 +97,11 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Linked recall respects the current-status policy when adding neighbors.
+  One hop skips replaced records. Additional hops can follow unique active
+  replacements, with a maximum of 50 hops. Legacy stores retain the
+  predecessor with its status and replacement ID.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
