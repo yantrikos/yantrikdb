@@ -110,10 +110,13 @@ def read_turns(conversation):
     return messages, {i: (latest - d).total_seconds() for i, d in dates.items()}
 
 
-def populate(db, texts, created):
+def populate(db, texts, created, *, metadata=None):
     from yantrikdb import Backpressure
 
     items = [dict(text=t, created_at=created[i]) for i, t in texts.items()]
+    if metadata is not None:
+        for i, item in zip(texts, items, strict=True):
+            item["metadata"] = metadata[i]
     ids = []
     for first in range(0, len(items), 100):
         deadline = time.monotonic() + 15
