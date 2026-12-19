@@ -108,6 +108,11 @@ def replay(records, directory, answers, gold, reviewed):
                          for c in (selected.left, selected.right)]
             row["conflict_added"] = sum(bool(hit) and hit.complete(before) != before
                                         for hit in conflicts)
+            both = conflicting_copy(conflicting_copy(memories, selected.left), selected.right)
+            tied = resolve(query, both, default_year=2024)
+            row["same_gap_added"] = bool(tied) and tied.complete(before) != before
+            isolated = resolve(query, both[-2:], default_year=2024)
+            row["shifted_only_added"] = bool(isolated) and isolated.complete(before) != before
         if query.strip() != gold[qid]["query"].strip():
             raise ValueError("saved prompt and reference questions differ")
         row["group"], target = reference(" ".join(gold[qid]["gold_answers"]))
@@ -122,7 +127,8 @@ def summary(rows):
     def stats(group, key=None):
         subset = [r for r in group if key is None or key in r]
         fields = ("split", "selected", "bare", "added", "assumed_year", "alternative", "replacement",
-                  "explicit_added", "explicit_changed", "conflict_added")
+                  "explicit_added", "explicit_changed", "conflict_added", "same_gap_added",
+                  "shifted_only_added")
         values = [r[key] if key else {f: r.get(f, 0) for f in fields} for r in subset]
         counts = Counter()
         for v in values:
