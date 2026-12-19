@@ -1,0 +1,7 @@
+# How many sessions should a recall search revisit?
+
+Use the current two-timestamp episode retrieval as the baseline. Test the next two and next four distinct timestamps in the original hit order. At equal cost, compare a second strategy that uses the same first two timestamps and then picks timestamps whose matching speaker and topic turn is missing an adjacent turn. Retain the same 40 original candidates, at most 40 new immediate neighbors, first three protected positions and eight total results. No new model calls while ranking. A timestamp is useful here because these imports date a conversation as a unit.
+
+For a separate diagnostic, identify where the initial 40 lose complete evidence. Distinguish a missing reference session from a missing turn in a represented session. Count how many missed cases are even recoverable by direct neighbors of the 40 seeds before choosing timestamps or ranking, ignoring the 80-candidate limit. Use labels only for scoring. Report complete, any, pool coverage, actual calls, older evidence and cross-session subsets. Check a 240-token whole-turn limit as well as the original per-question text allowance.
+
+Use the pinned 256-dimensional model and two LoCoMo development histories first. Choose a challenger before replaying the other eight histories and LongMemEval S. These datasets have been reused. Keep all findings exploratory. Do not expand the default number of calls. Only offer an optional higher limit if the challenger improves cross-session completion and preserves total completion on both comparisons.
