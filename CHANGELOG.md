@@ -97,6 +97,14 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- `recall_refine` now removes previously seen records before selecting
+  the final results. Other eligible matches can fill those slots, and
+  confidence, coverage and hints reflect the unseen results.
+
+- Historical recall checks creation dates and supersession links before
+  selecting the final results. A later plan or a plan already replaced at
+  the cutoff can no longer take the last result slot.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
@@ -105,6 +113,14 @@ this file up to date; contributors are welcome to add an entry under
   copy of a production store across three embedders, the labelled
   questions, LongMemEval-S and 900 literal and identifier probes, it changed
   no final result. `YANTRIKDB_PHASE25_DEDUP=off` restores the old behaviour.
+- Global recall with a narrow creation-time window can now recover a
+  matching memory that stronger out-of-window vectors pushed past the
+  candidate cap. This applies when the complete window fits the candidate
+  budget. Results can change even near the limit. In a 9,999-row tail
+  window, one of 24 text queries gained a valid keyword hit at rank seven.
+  Diagnostics distinguish the requested parent budget from the number
+  of live parents fetched. Only the fallback can report a binding cap.
+  Named namespaces and event-time bounds retain their existing paths.
 - **`relationship_insight` finds hubs it used to miss (#431, #432).** It
   limited its candidate query to 10 rows before filtering entities, so ten
   id-like hubs could hide a real one ranked below them.
