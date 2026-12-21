@@ -192,7 +192,7 @@ pub struct ScoreBreakdown {
 }
 
 /// Weighted contributions of each signal (signal_value * weight).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScoreContributions {
     pub similarity: f64,
     pub decay: f64,
@@ -329,6 +329,13 @@ pub struct ExplainLaneReport {
     pub reason: Option<String>,
 }
 
+/// Neutral element for the multiplier fields of [`ExplainPoolRow`]:
+/// a missing multiplier in pre-#430 explain JSON means the factor
+/// never applied, which is 1.0, not the 0.0 a plain default would give.
+fn one() -> f64 {
+    1.0
+}
+
 /// One candidate of the explain pool. Every row carries the stable
 /// `rid` — cross-run joins on text substrings are the fragility this
 /// field retires.
@@ -344,6 +351,7 @@ pub struct ExplainPoolRow {
     /// only the quantized `score_q`, so a consumer looking the score
     /// up as `score` read None and could not say why the row sat
     /// where it did.
+    #[serde(default)]
     pub score: f64,
     /// Raw cosine similarity (pre-fusion signal).
     pub similarity: f64,
@@ -352,23 +360,28 @@ pub struct ExplainPoolRow {
     /// carried on the row ever since. A returned hit reports the same
     /// struct from the same object, so a pool row and its hit cannot
     /// disagree about the semantic term (#430).
+    #[serde(default)]
     pub contributions: ScoreContributions,
     /// Additive boost the keyword lane actually applied to this row
     /// (`keyword_lane_boost`, summed into `score` at the FTS sites).
     /// 0.0 when the lane never lifted the row; `lex` and
     /// `lanes_admitted` say whether it matched at all.
+    #[serde(default)]
     pub keyword_boost: f64,
     /// The policy factor of the row's adaptive composite
     /// (`adaptive_policy_multiplier`): the `exp(policy_budget * z)`
     /// freshness/importance multiplier inside the score.
+    #[serde(default = "one")]
     pub policy_multiplier: f64,
     /// `agreement_mult` as actually applied when two or more lanes
     /// independently surfaced this row; 1.0 when a single lane did.
+    #[serde(default = "one")]
     pub agreement_multiplier: f64,
     /// `graph_mult` as actually applied — the evidence-discounted
     /// lift for a row already in the pool, or `graph_mult(proximity)`
     /// for a graph-admitted row; 1.0 when the graph lane never
     /// lifted the row.
+    #[serde(default = "one")]
     pub graph_multiplier: f64,
     /// `query_valence_boost(row valence, query sentiment)`: the
     /// directional boost inside the adaptive composite itself, mirrored
@@ -376,38 +389,49 @@ pub struct ExplainPoolRow {
     /// returned hit). It is NOT the valence lane's admission lift; that
     /// is [`Self::valence_lane_lift`], and the two multiply
     /// independently on a valence-admitted row.
+    #[serde(default = "one")]
     pub query_valence_boost: f64,
     /// The bounded `lane_lift_mult(|valence| * importance)` the valence
     /// scan applied when it admitted this row (`composite * lift`).
     /// 1.0 when the valence lane did not admit the row.
+    #[serde(default = "one")]
     pub valence_lane_lift: f64,
     /// The bounded `lane_lift_mult(importance)` the lexical-rescue
     /// (cold) lane applied when it admitted this row
     /// (`composite * lift`). 1.0 when that lane did not admit the row.
+    #[serde(default = "one")]
     pub lexical_rescue_lift: f64,
     /// The trust-tier multiplier a mounted pack's collector applied to
     /// this row's composite (signed 0.85, unsigned 0.75, unverified
     /// 0.60 at the time of writing). 1.0 for host rows. The one factor
     /// below 1.0: deferring less to an outside source is a discount,
     /// not a lift.
+    #[serde(default = "one")]
     pub pack_trust_multiplier: f64,
     /// What the selective-match rule added to this row's score at its
     /// insertion point (`after - before` from the rule's own report,
     /// so the floor form's replacement score is captured as the net
     /// change it actually made). 0.0 when the rule did not raise the
     /// row. Applied after the graph multiplier and before lane
-    /// agreement, which is where the pipeline runs it.
+    /// agreement, which is where the pipeline runs it. When this
+    /// delta is the floor form's replacement, the factors stamped
+    /// above it (`keyword_boost`, `graph_multiplier` and the rest)
+    /// describe the score the row carried into the rule, not the
+    /// replaced final score, so do not read them as still active.
+    #[serde(default)]
     pub selective_match_delta: f64,
     /// What keyword slot reservation added to this row's score. The
     /// reserve does not add a boost; it overwrites the score with
     /// `cutoff + epsilon`, so this is that overwrite minus the score
     /// the row carried into the reserve. 0.0 when the row was not
     /// reserved.
+    #[serde(default)]
     pub keyword_reserve_delta: f64,
     /// The match-only synthesis representation preference actually
     /// applied after the reserve (granularity 1.06 and axis 1.04,
     /// combined when both matched). 1.0 for raw memories and for
     /// queries that carry no representation intent.
+    #[serde(default = "one")]
     pub representation_multiplier: f64,
     /// Whether the stamped factors recompose `score` exactly (within
     /// float rounding), computed at the snapshot by actually
@@ -418,9 +442,11 @@ pub struct ExplainPoolRow {
     /// lane; `false` with an empty list is a pipeline bug, not a
     /// category, because it means a lane changed a score and this
     /// surface cannot say which one.
+    #[serde(default)]
     pub contributions_complete: bool,
     /// Lanes known to have moved this row's score without an itemized
     /// factor above. Empty whenever `contributions_complete` is true.
+    #[serde(default)]
     pub unitemized_lanes: Vec<String>,
     /// Per-query bm25 lexical strength in (0, 1]. `None` is
     /// CONDITIONAL and the lane block disambiguates it (finding-1
@@ -537,7 +563,8 @@ pub struct RecallExplain {
     /// this field exists to refuse.
     pub score_algebra: String,
     /// Query sentiment driving valence multipliers; 0.0 means every
-    /// `valence_multiplier` is 1.0 by construction, not by coincidence.
+    /// pool row's `query_valence_boost` is 1.0 by construction, not by
+    /// coincidence.
     pub query_sentiment: f64,
     /// **Denominator and threshold, stated** (the cross-gate name
     /// collision: two instruments published ~17×-apart numbers both

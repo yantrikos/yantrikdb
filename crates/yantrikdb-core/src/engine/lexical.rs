@@ -192,6 +192,7 @@ pub(crate) fn apply_keyword_reserve(
     scored: &mut [RecallResult],
     lex_by_rid: &HashMap<String, f64>,
     top_k: usize,
+    collect: bool,
 ) -> HashMap<String, f64> {
     // Fix (g), 2026-08-06: sort AND band-edge membership run on
     // QUANTIZED scores. A benign ~1e-6 float-summation jitter exists
@@ -262,7 +263,9 @@ pub(crate) fn apply_keyword_reserve(
     for (pos, (idx, _, _)) in kw_below.into_iter().take(KEYWORD_RESERVE_SLOTS).enumerate() {
         let before = scored[idx].score;
         scored[idx].score = cutoff_score + 0.001 * (KEYWORD_RESERVE_SLOTS - pos) as f64;
-        added.insert(scored[idx].rid.clone(), scored[idx].score - before);
+        if collect {
+            added.insert(scored[idx].rid.clone(), scored[idx].score - before);
+        }
         scored[idx]
             .why_retrieved
             .push("keyword_reserved".to_string());
@@ -383,7 +386,7 @@ mod tests {
         ];
         let mut lex = HashMap::new();
         lex.insert("verbatim".to_string(), 1.0);
-        apply_keyword_reserve(&mut scored, &lex, 3);
+        apply_keyword_reserve(&mut scored, &lex, 3, true);
         let v = scored.iter().find(|r| r.rid == "verbatim").unwrap();
         assert!(
             v.why_retrieved.iter().any(|w| w == "keyword_reserved"),
@@ -406,7 +409,7 @@ mod tests {
         let mut lex = HashMap::new();
         lex.insert("cosine_ok".to_string(), 0.2);
         lex.insert("weak_noise".to_string(), 0.2);
-        apply_keyword_reserve(&mut scored, &lex, 3);
+        apply_keyword_reserve(&mut scored, &lex, 3, true);
         assert!(scored
             .iter()
             .find(|r| r.rid == "cosine_ok")
@@ -434,7 +437,7 @@ mod tests {
         ];
         let mut lex = HashMap::new();
         lex.insert("runner_up".to_string(), 1.0);
-        apply_keyword_reserve(&mut scored, &lex, 1);
+        apply_keyword_reserve(&mut scored, &lex, 1, true);
 
         assert!(
             !scored
@@ -465,7 +468,7 @@ mod tests {
         lex.insert("lex_mid".to_string(), 0.8);
         lex.insert("lex_hi2".to_string(), 0.9);
         lex.insert("lex_low_cos_hi".to_string(), 0.1);
-        apply_keyword_reserve(&mut scored, &lex, 3);
+        apply_keyword_reserve(&mut scored, &lex, 3, true);
         let reserved: Vec<&str> = scored
             .iter()
             .filter(|r| r.why_retrieved.iter().any(|w| w == "keyword_reserved"))

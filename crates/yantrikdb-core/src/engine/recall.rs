@@ -651,6 +651,7 @@ fn apply_synthesis_representation_preference(
     scored: &mut [RecallResult],
     cache: &HashMap<String, crate::types::ScoringRow>,
     query_text: Option<&str>,
+    collect: bool,
 ) -> HashMap<String, f64> {
     const GRANULARITY_MATCH_MULTIPLIER: f64 = 1.06;
     const AXIS_MATCH_MULTIPLIER: f64 = 1.04;
@@ -696,7 +697,7 @@ fn apply_synthesis_representation_preference(
                 row.synthesis_axis.as_deref().unwrap_or_default()
             ));
         }
-        if combined != 1.0 {
+        if combined != 1.0 && collect {
             applied.insert(result.rid.clone(), combined);
         }
     }
@@ -1055,6 +1056,7 @@ pub(crate) fn apply_lane_quotas(
 fn apply_lane_agreement(
     scored: &mut [crate::types::RecallResult],
     win_by_rid: &std::collections::HashMap<String, u32>,
+    collect: bool,
 ) -> std::collections::HashMap<String, f64> {
     let mut applied: std::collections::HashMap<String, f64> = Default::default();
     for r in scored.iter_mut() {
@@ -1079,7 +1081,9 @@ fn apply_lane_agreement(
         if extra > 0 {
             let mult = scoring::agreement_mult(extra);
             r.score *= mult;
-            applied.insert(r.rid.clone(), mult);
+            if collect {
+                applied.insert(r.rid.clone(), mult);
+            }
             r.why_retrieved
                 .push(format!("multi-lane agreement ({lanes} lanes)"));
         }
@@ -3867,6 +3871,7 @@ impl YantrikDB {
                     source,
                     certainty_min,
                 },
+                explain_on,
             )?;
             if !pack_candidates.is_empty() {
                 tracing::debug!(count = pack_candidates.len(), "merged pack candidates");
@@ -4050,19 +4055,27 @@ impl YantrikDB {
                     .collect::<Vec<_>>()),
             );
         }
-        let agreement_mult_by_rid = apply_lane_agreement(&mut scored, &win_by_rid);
-        let reserve_delta_by_rid =
-            crate::engine::lexical::apply_keyword_reserve(&mut scored, &lex_by_rid, top_k);
+        let agreement_mult_by_rid = apply_lane_agreement(&mut scored, &win_by_rid, explain_on);
+        let reserve_delta_by_rid = crate::engine::lexical::apply_keyword_reserve(
+            &mut scored,
+            &lex_by_rid,
+            top_k,
+            explain_on,
+        );
         // #430: the selective rule already reports every target's
         // before and after, so the delta is the change it made rather
         // than a re-derivation of its formula. Only raised rows carry
         // one; a target the rule left alone means exactly 0.0.
-        let selective_delta_by_rid: std::collections::HashMap<&str, f64> = selective_report
-            .deltas
-            .iter()
-            .filter(|(_, before, after)| after > before)
-            .map(|(rid, before, after)| (rid.as_str(), after - before))
-            .collect();
+        let selective_delta_by_rid: std::collections::HashMap<&str, f64> = if explain_on {
+            selective_report
+                .deltas
+                .iter()
+                .filter(|(_, before, after)| after > before)
+                .map(|(rid, before, after)| (rid.as_str(), after - before))
+                .collect()
+        } else {
+            Default::default()
+        };
 
         // Lifecycle eligibility is a result invariant, not a lane concern.
         // Recheck the merged pool so a candidate cannot leak through an older
@@ -4076,7 +4089,7 @@ impl YantrikDB {
                         .get(&result.rid)
                         .is_some_and(synthesis_lifecycle_allows)
             });
-            apply_synthesis_representation_preference(&mut scored, &cache, query_text)
+            apply_synthesis_representation_preference(&mut scored, &cache, query_text, explain_on)
         };
 
         // Step 4: MMR diversity selection

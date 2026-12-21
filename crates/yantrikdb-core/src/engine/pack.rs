@@ -1700,6 +1700,7 @@ impl YantrikDB {
         learned_weights: &crate::types::LearnedWeights,
         query_sentiment: f64,
         filters: &PackFilters<'_>,
+        collect_tiers: bool,
     ) -> Result<(
         Vec<crate::types::RecallResult>,
         std::collections::HashMap<String, f64>,
@@ -1721,14 +1722,18 @@ impl YantrikDB {
         // The explain snapshot cannot recover it from the score, and
         // re-deriving it from the provenance trust word would be a
         // second copy of the tier table waiting to drift.
-        let tiers = staged
-            .iter()
-            .filter_map(|(idx, r)| {
-                packs
-                    .get(*idx)
-                    .map(|p| (r.rid.clone(), p.trust.tier_multiplier()))
-            })
-            .collect();
+        let tiers = if collect_tiers {
+            staged
+                .iter()
+                .filter_map(|(idx, r)| {
+                    packs
+                        .get(*idx)
+                        .map(|p| (r.rid.clone(), p.trust.tier_multiplier()))
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
         Ok((staged.into_iter().map(|(_, r)| r).collect(), tiers))
     }
 

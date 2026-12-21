@@ -1037,3 +1037,68 @@ fn explain_completeness_refuses_an_unstamped_score() {
     rounded.score += 1e-12;
     assert!(rounded.score_recomposes());
 }
+
+/// Pre-#430 explain JSON must still parse (spranab, PR 446 second
+/// review): the fifteen fields this PR added to `ExplainPoolRow`
+/// carry serde defaults, with 1.0 as the neutral value for the
+/// multipliers, so a saved report from before the release — gate
+/// baselines, captures — deserializes instead of failing on the
+/// first missing key.
+#[test]
+fn old_explain_json_without_new_pool_fields_still_parses() {
+    let db = seeded_db();
+    let (_, explain) = db
+        .recall_text_explained("Who does Taylor report to?", 5, None, false, true)
+        .unwrap();
+    let row = &explain.pool[0];
+    let mut value = serde_json::to_value(row).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    for key in [
+        "score",
+        "contributions",
+        "keyword_boost",
+        "policy_multiplier",
+        "agreement_multiplier",
+        "graph_multiplier",
+        "query_valence_boost",
+        "valence_lane_lift",
+        "lexical_rescue_lift",
+        "pack_trust_multiplier",
+        "selective_match_delta",
+        "keyword_reserve_delta",
+        "representation_multiplier",
+        "contributions_complete",
+        "unitemized_lanes",
+    ] {
+        assert!(obj.remove(key).is_some(), "new field {key} not serialized");
+    }
+    let parsed: crate::types::ExplainPoolRow =
+        serde_json::from_value(value).expect("pre-#430 pool row must deserialize with defaults");
+    assert_eq!(parsed.score, 0.0);
+    assert_eq!(parsed.keyword_boost, 0.0);
+    assert_eq!(parsed.selective_match_delta, 0.0);
+    assert_eq!(parsed.keyword_reserve_delta, 0.0);
+    assert!(!parsed.contributions_complete);
+    assert!(parsed.unitemized_lanes.is_empty());
+    for mult in [
+        parsed.policy_multiplier,
+        parsed.agreement_multiplier,
+        parsed.graph_multiplier,
+        parsed.query_valence_boost,
+        parsed.valence_lane_lift,
+        parsed.lexical_rescue_lift,
+        parsed.pack_trust_multiplier,
+        parsed.representation_multiplier,
+    ] {
+        assert_eq!(mult, 1.0, "a missing multiplier defaults to neutral");
+    }
+    // The whole report parses the same way, not just one row.
+    let mut report = serde_json::to_value(&explain).unwrap();
+    for row in report["pool"].as_array_mut().unwrap() {
+        let obj = row.as_object_mut().unwrap();
+        obj.remove("query_valence_boost");
+        obj.remove("contributions_complete");
+    }
+    let _: crate::types::RecallExplain = serde_json::from_value(report)
+        .expect("pre-#430 explain report must deserialize with defaults");
+}
