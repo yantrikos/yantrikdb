@@ -2514,8 +2514,12 @@ pub fn classify_entity_type(name: &str) -> &'static str {
         return "tech";
     }
 
-    // Multi-word title-case (e.g., "Priya Sharma", "Sarah Chen") → likely person
-    // But NOT if the first word is a non-person prefix (e.g., "Project Athena", "Claude Code")
+    // Multi-word title-case is NOT a person by shape alone (#434): on a
+    // production store 96-97% of entities typed `person` this way were project,
+    // tool, or phrase names ("Recovery State", "Work Graph", "Json Snapshot").
+    // A tech-blocklisted word still resolves to tech; otherwise a shape-only
+    // match stays `unknown` and only a relationship that implies a person may
+    // type it `person` (see `classify_with_relationship` / `is_name_shaped`).
     if trimmed.contains(' ') {
         let words: Vec<&str> = trimmed.split_whitespace().collect();
         if words.len() == 2
@@ -2523,24 +2527,53 @@ pub fn classify_entity_type(name: &str) -> &'static str {
                 .iter()
                 .all(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
         {
-            let first_lower = words[0].to_lowercase();
-            if NON_PERSON_PREFIXES.contains(&first_lower.as_str()) {
-                return "unknown";
-            }
-            // Also reject if any word is in tech blocklist
             if words
                 .iter()
                 .any(|w| TECH_BLOCKLIST.contains(&w.to_lowercase().as_str()))
             {
                 return "tech";
             }
-            return "person";
         }
     }
 
     // Single-word classification is unreliable (Bangalore, Flipkart, Arjun all
     // look the same). Return "unknown" and let relationship context decide.
     "unknown"
+}
+
+/// A name-shaped token sequence: one or two capitalised words the blocklists
+/// do not claim. Used ONLY where a relationship already says the endpoint is a
+/// person; it must never type an entity `person` on its own (#434).
+pub fn is_name_shaped(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 2 {
+        return false;
+    }
+    let capitalised = words.iter().all(|w| {
+        let mut cs = w.chars();
+        match cs.next() {
+            Some(c) if c.is_uppercase() => {
+                cs.all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '.'))
+            }
+            _ => false,
+        }
+    });
+    if !capitalised {
+        return false;
+    }
+    if TECH_BLOCKLIST.contains(&trimmed.to_lowercase().as_str()) {
+        return false;
+    }
+    if NON_PERSON_PREFIXES.contains(&words[0].to_lowercase().as_str()) {
+        return false;
+    }
+    !words
+        .iter()
+        .any(|w| TECH_BLOCKLIST.contains(&w.to_lowercase().as_str()))
 }
 
 /// Relationship types that imply both src and dst are persons.
@@ -2679,19 +2712,32 @@ pub fn classify_with_relationship(
     let rel_lower = rel_type.to_lowercase();
     let rel = rel_lower.as_str();
 
-    // Person-person relationships
+    // Person-person relationships — the only relationship path that types an
+    // endpoint `person`, and only when that endpoint is name-shaped (#434).
+    // A non-name-shaped endpoint keeps its name-based type (`unknown`/`tech`)
+    // rather than being forced to person by the verb alone.
     if PERSON_PERSON_RELS.contains(&rel) {
-        return ("person", "person");
+        let src_type = if is_name_shaped(src) {
+            "person"
+        } else {
+            classify_entity_type(src)
+        };
+        let dst_type = if is_name_shaped(dst) {
+            "person"
+        } else {
+            classify_entity_type(dst)
+        };
+        return (src_type, dst_type);
     }
 
-    // Person → Place relationships
+    // Place → Place relationships (subject typed by name only, #434)
     if PLACE_DST_RELS.contains(&rel) {
-        return ("person", "place");
+        return (classify_entity_type(src), "place");
     }
 
-    // Person → Organization relationships
+    // Organization relationships (subject typed by name only, #434)
     if ORG_DST_RELS.contains(&rel) {
-        return ("person", "organization");
+        return (classify_entity_type(src), "organization");
     }
 
     // * → Tech/Tool relationships (src type from name heuristic)
@@ -2720,9 +2766,9 @@ pub fn classify_with_relationship(
         );
     }
 
-    // Person → Project relationships
+    // Project relationships (subject typed by name only, #434)
     if PERSON_PROJECT_RELS.contains(&rel) {
-        return ("person", "project");
+        return (classify_entity_type(src), "project");
     }
 
     // Project → Project relationships
@@ -2735,9 +2781,9 @@ pub fn classify_with_relationship(
         return (classify_entity_type(src), "event");
     }
 
-    // Person → Concept/Topic relationships
+    // Concept/Topic relationships (subject typed by name only, #434)
     if CONCEPT_DST_RELS.contains(&rel) {
-        return ("person", "concept");
+        return (classify_entity_type(src), "concept");
     }
 
     // Fall back to name-based heuristics
@@ -3459,10 +3505,24 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_name_multi_word_person() {
-        // Multi-word title-case full names are still "person"
-        assert_eq!(classify_entity_type("Sarah Chen"), "person");
-        assert_eq!(classify_entity_type("Priya Sharma"), "person");
+    fn test_classify_name_multi_word_titlecase_is_not_person_by_shape() {
+        // #434: a two-word title-case name is NOT a person by shape alone —
+        // "Recovery State" and "Work Graph" are phrases, not people.
+        assert_eq!(classify_entity_type("Sarah Chen"), "unknown");
+        assert_eq!(classify_entity_type("Priya Sharma"), "unknown");
+        assert_eq!(classify_entity_type("Recovery State"), "unknown");
+        assert_eq!(classify_entity_type("Json Snapshot"), "unknown");
+    }
+
+    #[test]
+    fn test_name_shaped_predicate() {
+        assert!(is_name_shaped("Sarah Chen"));
+        assert!(is_name_shaped("Arjun"));
+        // Shape alone cannot separate a phrase from a name — that is why the
+        // predicate is only consulted under a person-person relationship.
+        assert!(is_name_shaped("Recovery State"));
+        assert!(!is_name_shaped("data pipeline"));
+        assert!(!is_name_shaped("A B C Three"));
     }
 
     #[test]
@@ -3497,15 +3557,16 @@ mod tests {
 
     #[test]
     fn test_classify_with_rel_person_place() {
+        // #434: only a person-person relationship types an endpoint `person`.
         let (s, d) = classify_with_relationship("Priya", "Bangalore", "lives_in");
-        assert_eq!(s, "person");
+        assert_eq!(s, "unknown");
         assert_eq!(d, "place");
     }
 
     #[test]
     fn test_classify_with_rel_person_org() {
         let (s, d) = classify_with_relationship("Priya", "Flipkart", "works_at");
-        assert_eq!(s, "person");
+        assert_eq!(s, "unknown");
         assert_eq!(d, "organization");
     }
 
@@ -3535,8 +3596,27 @@ mod tests {
     #[test]
     fn test_classify_with_rel_works_on() {
         let (s, d) = classify_with_relationship("Pranab", "YantrikDB", "works_on");
-        assert_eq!(s, "person");
+        assert_eq!(s, "unknown");
         assert_eq!(d, "project");
+    }
+
+    #[test]
+    fn test_person_person_relation_still_types_a_titlecase_phrase() {
+        // Residual accepted by the plan: a person-person relation plus the
+        // name-shape guard still types a two-word Title-Case phrase. The shape
+        // guard cannot separate "Recovery State" from "Sarah Chen"; only a
+        // person-person verb is required to get here at all.
+        let (s, d) = classify_with_relationship("Recovery State", "Work Graph", "knows");
+        assert_eq!((s, d), ("person", "person"));
+    }
+
+    #[test]
+    fn test_classify_with_rel_person_person_requires_name_shape() {
+        let (s, d) = classify_with_relationship("Arjun", "Priya", "married_to");
+        assert_eq!((s, d), ("person", "person"));
+        // a non-name-shaped endpoint is not forced to person by the verb
+        let (s, d) = classify_with_relationship("recovery state", "work graph", "married_to");
+        assert_eq!((s, d), ("unknown", "unknown"));
     }
 
     #[test]
