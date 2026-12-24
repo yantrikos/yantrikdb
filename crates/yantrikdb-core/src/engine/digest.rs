@@ -348,7 +348,7 @@ impl YantrikDB {
                      FROM trigger_log t WHERE t.status = 'pending' AND {scope_predicate} \
                      ORDER BY t.urgency DESC LIMIT ?2"
                 ))?;
-                digest.pending_triggers = stmt
+                let stored: Vec<DigestTrigger> = stmt
                     .query_map(params![ns, config.max_triggers as i64], |r| {
                         Ok(DigestTrigger {
                             trigger_id: r.get(0)?,
@@ -358,6 +358,21 @@ impl YantrikDB {
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
+                // #393: reason is sealed at rest on an encrypted store,
+                // because a redundancy reason carries both records'
+                // snippets. This scoped view is the one trigger reader
+                // with its own SQL, so it unseals through the same helper
+                // the listings use, placeholder for a corrupt row
+                // included, and the digest keeps showing real display
+                // text to a keyed reader.
+                digest.pending_triggers = stored
+                    .into_iter()
+                    .map(|mut t| {
+                        t.reason =
+                            crate::triggers::decode_stored_reason(self, &t.trigger_id, &t.reason);
+                        t
+                    })
+                    .collect();
                 digest.pending_trigger_count = conn.query_row(
                     &format!(
                         "SELECT COUNT(*) FROM trigger_log t \

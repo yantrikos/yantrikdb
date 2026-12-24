@@ -12,24 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::YantrikDB;
 use crate::error::Result;
-
-/// Unseal a stored oplog payload given a provider (0.13.2). Mirrors
-/// `YantrikDB::decode_oplog_payload` for the free-function readers that
-/// hold a `Connection` rather than an engine.
-pub(crate) fn decode_oplog_payload_with(
-    enc: Option<&crate::encryption::EncryptionProvider>,
-    stored: &str,
-) -> Result<String> {
-    match stored.strip_prefix(YantrikDB::OPLOG_ENC_PREFIX) {
-        Some(b64) => match enc {
-            Some(e) => e.decrypt_string(b64),
-            None => Err(crate::error::YantrikDbError::Encryption(
-                "oplog payload is encrypted but no key was provided".into(),
-            )),
-        },
-        None => Ok(stored.to_string()),
-    }
-}
 use crate::hlc::HLCTimestamp;
 use crate::types::{ScoringRow, SynthesisAdmission};
 
@@ -205,7 +187,7 @@ pub fn extract_ops_since_enc(
             // lose the record silently. `enc` is None on plaintext
             // databases and the row passes through unchanged.
             let payload_str = match enc {
-                Some(e) => decode_oplog_payload_with(Some(e), &payload_str)
+                Some(e) => YantrikDB::decode_sealed_with(Some(e), &payload_str, "oplog payload")
                     .unwrap_or_else(|_| payload_str.clone()),
                 None => payload_str,
             };
@@ -660,9 +642,13 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             // index. Replaces the old materialize_correct + inline apply.
             db.apply_replicated_correct(&op.payload, op.embedding.as_deref(), &op.origin_actor)?;
         }
-        "trigger_fire" => {
-            materialize_trigger_fire(&*db.conn(), &op.payload, &op.hlc, &op.origin_actor)?
-        }
+        "trigger_fire" => materialize_trigger_fire(
+            &*db.conn(),
+            db.encryption(),
+            &op.payload,
+            &op.hlc,
+            &op.origin_actor,
+        )?,
         "trigger_deliver" | "trigger_ack" | "trigger_act" | "trigger_dismiss" => {
             materialize_trigger_lifecycle(&*db.conn(), &op.payload)?;
         }
@@ -1759,6 +1745,7 @@ pub fn rebuild_vec_index(db: &YantrikDB) -> Result<usize> {
 /// Materialize a "trigger_fire" op: INSERT OR IGNORE into trigger_log.
 fn materialize_trigger_fire(
     conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
     payload: &serde_json::Value,
     hlc: &[u8],
     origin_actor: &str,
@@ -1767,6 +1754,20 @@ fn materialize_trigger_fire(
     if trigger_id.is_empty() {
         return Ok(());
     }
+
+    // #393: the op payload is plaintext on the wire (the oplog seal is
+    // an at-rest property), but the context it carries holds verbatim
+    // record text and the reason holds both records' snippets. Seal both
+    // into THIS store's at-rest form before they reach trigger_log,
+    // exactly as the leader's persist_trigger did.
+    let context_json = YantrikDB::encode_sealed_with(
+        enc,
+        &payload
+            .get("context")
+            .map(|v| v.to_string())
+            .unwrap_or("{}".to_string()),
+    )?;
+    let reason = YantrikDB::encode_sealed_with(enc, payload["reason"].as_str().unwrap_or(""))?;
 
     conn.execute(
         "INSERT OR IGNORE INTO trigger_log \
@@ -1777,16 +1778,13 @@ fn materialize_trigger_fire(
             trigger_id,
             payload["trigger_type"].as_str().unwrap_or(""),
             payload["urgency"].as_f64().unwrap_or(0.0),
-            payload["reason"].as_str().unwrap_or(""),
+            reason,
             payload["suggested_action"].as_str().unwrap_or(""),
             payload
                 .get("source_rids")
                 .map(|v| v.to_string())
                 .unwrap_or("[]".to_string()),
-            payload
-                .get("context")
-                .map(|v| v.to_string())
-                .unwrap_or("{}".to_string()),
+            context_json,
             payload["created_at"].as_f64().unwrap_or(0.0),
             payload["expires_at"].as_f64(),
             payload["cooldown_key"].as_str().unwrap_or(""),
@@ -1942,6 +1940,75 @@ mod tests {
         let db = YantrikDB::new(":memory:", 8).unwrap();
         let ops = extract_ops_since(&*db.conn(), None, None, None, 100).unwrap();
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_trigger_fire_materializes_sealed_trigger_on_encrypted_store() {
+        // #393: the trigger_fire op payload is plaintext on the wire
+        // (the oplog seal is at-rest only), but the replica must not
+        // persist the context or the reason it carries as plaintext. It
+        // seals both into its own store's at-rest form, as the leader's
+        // persist did, since the reason holds both records' snippets.
+        let db = YantrikDB::new_encrypted(":memory:", 8, &[7u8; 32]).unwrap();
+        let canary = "SECRET-CANARY replicated trigger text";
+        let hlc = HLCTimestamp {
+            millis: 1000,
+            logical: 0,
+            node_id: 1,
+        }
+        .to_bytes()
+        .to_vec();
+        let op = OplogEntry {
+            op_id: "op-393".to_string(),
+            op_type: "trigger_fire".to_string(),
+            timestamp: 1000.0,
+            target_rid: Some("trig-393".to_string()),
+            payload: serde_json::json!({
+                "trigger_id": "trig-393",
+                "trigger_type": "redundancy",
+                "urgency": 0.9,
+                "reason": format!("two memories are similar: '{canary}' vs '{canary}'"),
+                "suggested_action": "consolidate_or_forget",
+                "source_rids": ["rid-a", "rid-b"],
+                "context": {"text_a": canary, "text_b": canary},
+                "cooldown_key": "redundancy:rid-a,rid-b",
+                "expires_at": 9_999_999_999.0,
+            }),
+            actor_id: "A".to_string(),
+            hlc,
+            embedding_hash: None,
+            origin_actor: "A".to_string(),
+            embedding: None,
+        };
+        apply_ops(&db, &[op]).unwrap();
+
+        let (reason, context): (String, String) = db
+            .conn()
+            .query_row(
+                "SELECT reason, context FROM trigger_log WHERE trigger_id = 'trig-393'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        for (column, stored) in [("reason", &reason), ("context", &context)] {
+            assert!(
+                stored.starts_with("ENCv1:"),
+                "a replica on an encrypted store must seal the materialized {column}"
+            );
+            assert!(
+                !stored.contains("SECRET-CANARY"),
+                "PLAINTEXT LEAK: materialized trigger {column} holds record text"
+            );
+        }
+
+        // And the replica's own read path returns the real values.
+        let pending = db.get_pending_triggers(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].context["text_a"].as_str().unwrap(), canary);
+        assert_eq!(
+            pending[0].reason,
+            format!("two memories are similar: '{canary}' vs '{canary}'")
+        );
     }
 
     #[test]

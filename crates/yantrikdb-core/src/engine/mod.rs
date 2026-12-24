@@ -803,6 +803,19 @@ impl YantrikDB {
                  (#398) may remain on disk; see memory_plaintext_rows()"
             );
         }
+        // #393: seal trigger_log context and reason rows written before
+        // the seal existed. Nothing ever deletes from trigger_log, so
+        // without this pass a pre-fix row would keep its record text in
+        // plaintext forever. Same shape as the oplog seal above: every
+        // open of an encrypted store, a no-op once healed and on
+        // plaintext stores, best-effort at the call site.
+        if let Err(e) = db.migrate_trigger_log_encryption() {
+            tracing::error!(
+                error = %e,
+                "trigger_log encryption migration FAILED: pre-fix trigger \
+                 context or reason plaintext (#393) may remain on disk"
+            );
+        }
     }
 
     fn auto_attach_bundled_embedder(db: &mut Self) {
@@ -2630,18 +2643,54 @@ impl YantrikDB {
     /// never collide with serde_json output, which always starts `{`.
     pub(crate) const OPLOG_ENC_PREFIX: &'static str = "ENCv1:";
 
+    /// Seal a text column for storage under `enc`: [`Self::OPLOG_ENC_PREFIX`]
+    /// plus ciphertext when the store is encrypted, the value itself
+    /// otherwise (byte-identical rows on a plaintext store). This is the
+    /// one encoder for every sealed text column; callers that hold only a
+    /// provider, such as the replication materializers, use it directly,
+    /// and the engine methods below are thin names for it.
+    pub(crate) fn encode_sealed_with(
+        enc: Option<&EncryptionProvider>,
+        plaintext: &str,
+    ) -> Result<String> {
+        match enc {
+            Some(e) => Ok(format!(
+                "{}{}",
+                Self::OPLOG_ENC_PREFIX,
+                e.encrypt_string(plaintext)?
+            )),
+            None => Ok(plaintext.to_string()),
+        }
+    }
+
+    /// Unseal a stored text column written by [`Self::encode_sealed_with`].
+    /// Marked values are decrypted; unmarked values pass through, so rows
+    /// written before a column was sealed (and every row on a plaintext
+    /// store) still read correctly. `what` names the column in the error a
+    /// marked value read without a key produces, since handing back a
+    /// marker string that would parse as garbage downstream is worse than
+    /// refusing.
+    pub(crate) fn decode_sealed_with(
+        enc: Option<&EncryptionProvider>,
+        stored: &str,
+        what: &str,
+    ) -> Result<String> {
+        match stored.strip_prefix(Self::OPLOG_ENC_PREFIX) {
+            Some(b64) => match enc {
+                Some(e) => e.decrypt_string(b64),
+                None => Err(YantrikDbError::Encryption(format!(
+                    "{what} is encrypted but no key was provided"
+                ))),
+            },
+            None => Ok(stored.to_string()),
+        }
+    }
+
     /// Encrypt an oplog payload string when the database is encrypted.
     /// Plaintext databases pass through unchanged (byte-identical
     /// oplog rows, so replication and digests are unaffected).
     pub(crate) fn encode_oplog_payload(&self, payload_json: &str) -> Result<String> {
-        match &self.enc {
-            Some(e) => Ok(format!(
-                "{}{}",
-                Self::OPLOG_ENC_PREFIX,
-                e.encrypt_string(payload_json)?
-            )),
-            None => Ok(payload_json.to_string()),
-        }
+        Self::encode_sealed_with(self.enc.as_ref(), payload_json)
     }
 
     /// Decode a stored oplog payload. Marked rows are decrypted;
@@ -2649,19 +2698,32 @@ impl YantrikDB {
     /// are rewritten by the migration, but a reader must never fail on
     /// one it meets first).
     pub(crate) fn decode_oplog_payload(&self, stored: &str) -> Result<String> {
-        match stored.strip_prefix(Self::OPLOG_ENC_PREFIX) {
-            Some(b64) => match &self.enc {
-                Some(e) => e.decrypt_string(b64),
-                // An encrypted payload with no key: the caller cannot
-                // proceed, and saying so beats handing back a marker
-                // string that would parse as garbage downstream.
-                None => Err(YantrikDbError::Encryption(
-                    "oplog payload is encrypted but this database was opened without a key".into(),
-                )),
-            },
-            None => Ok(stored.to_string()),
-        }
+        Self::decode_sealed_with(self.enc.as_ref(), stored, "oplog payload")
     }
+
+    // ── Trigger log sealing (#393) ──
+    //
+    // A pairing trigger's `context` carries the verbatim text of both
+    // records (`text_a` / `text_b`, plus snippets), and its `reason`
+    // formats both records' snippets into display text; other trigger
+    // types put entity names and substitution tokens in `reason`. Both
+    // columns were stored in plaintext, the same class of leak as the
+    // oplog one above: values crossed the encryption boundary into a
+    // projection that was never put on either side of it, so an encrypted
+    // store held record plaintext on disk while `is_encrypted()` reported
+    // true. Both columns now go through `encode_sealed_with` at every
+    // writer (`persist_trigger` and the replica materializer), and every
+    // reader unseals through the engine: the pending and history listings
+    // in `cognition::triggers`, and the session digest, whose scoped view
+    // reads `reason` with its own SQL. There is no raw-SQL consumer of
+    // either column outside the engine (the TUI, wasm, and Python crates
+    // all read triggers through it), so sealing loses no display text.
+    //
+    // The seal shares the oplog's `ENCv1:` marker, so one raw scan
+    // classifies every sealed text column the same way. A reason the
+    // engine generates never starts with that marker, and a value that
+    // carries it without being readable ciphertext degrades that one
+    // trigger on read rather than failing the listing.
 
     /// How many oplog rows still hold UNSEALED payloads.
     ///
@@ -2752,6 +2814,85 @@ impl YantrikDB {
             rows = n,
             elapsed_s = started.elapsed().as_secs_f64(),
             "oplog payload encryption migration COMPLETE — rows sealed and \
+             freed pages erased"
+        );
+        Ok(n)
+    }
+
+    /// #393: rewrite pre-fix plaintext `trigger_log` contexts and
+    /// reasons as ciphertext.
+    ///
+    /// Trigger rows do not expire away: expiry and pruning only move a
+    /// row's status, and nothing in the engine deletes from
+    /// `trigger_log`, so a row written before the seal would otherwise
+    /// keep both records' text (in `context`) and their snippets (in
+    /// `reason`) in plaintext for the life of the store. This follows
+    /// [`Self::migrate_oplog_payload_encryption`] exactly, for the same
+    /// reason that one exists.
+    ///
+    /// Runs on open for encrypted stores only. Each column is sealed
+    /// independently, because a store can hold rows from between the two
+    /// halves of the fix (context sealed, reason still plain) as well as
+    /// fully pre-fix rows; an already marked column is left byte for byte
+    /// as it was, so the pass is idempotent and a healed store costs one
+    /// empty scan per open. The updates land in one transaction, then
+    /// VACUUM and a WAL truncate erase the freed pages that still hold
+    /// the plaintext, since sealing a row is not erasing it (see the
+    /// oplog migration). Plaintext stores return before touching the
+    /// table, so their rows stay byte-identical.
+    pub(crate) fn migrate_trigger_log_encryption(&self) -> Result<usize> {
+        let Some(enc) = self.enc.as_ref() else {
+            return Ok(0);
+        };
+        let conn = self.conn.lock();
+        let rows: Vec<(String, String, String)> = {
+            // substr rather than the oplog scan's LIKE: `reason` is free
+            // text, and LIKE folds ASCII case, so a reason that happened
+            // to start "encv1:" would read as already sealed.
+            let mut stmt = conn.prepare(
+                "SELECT trigger_id, reason, context FROM trigger_log \
+                 WHERE substr(reason, 1, 6) <> 'ENCv1:' \
+                    OR substr(context, 1, 6) <> 'ENCv1:'",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let n = rows.len();
+        tracing::warn!(
+            rows = n,
+            "trigger_log encryption migration STARTING: sealing pre-fix \
+             plaintext trigger context and reason rows (#393), then \
+             rewriting the file to erase freed pages. The database is \
+             unavailable until this completes; this message exists so a \
+             long pause reads as progress rather than as a hang."
+        );
+        let started = std::time::Instant::now();
+        let tx = conn.unchecked_transaction()?;
+        for (trigger_id, reason, context) in &rows {
+            // Seal only what is still plain. A marked column is already
+            // ciphertext under this store's key, and sealing it again
+            // would bury the real value one layer too deep.
+            let seal = |stored: &str| -> Result<String> {
+                if stored.starts_with(Self::OPLOG_ENC_PREFIX) {
+                    Ok(stored.to_string())
+                } else {
+                    Self::encode_sealed_with(Some(enc), stored)
+                }
+            };
+            tx.execute(
+                "UPDATE trigger_log SET reason = ?1, context = ?2 WHERE trigger_id = ?3",
+                rusqlite::params![seal(reason)?, seal(context)?, trigger_id],
+            )?;
+        }
+        tx.commit()?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        tracing::warn!(
+            rows = n,
+            elapsed_s = started.elapsed().as_secs_f64(),
+            "trigger_log encryption migration COMPLETE: rows sealed and \
              freed pages erased"
         );
         Ok(n)

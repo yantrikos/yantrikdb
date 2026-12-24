@@ -105,6 +105,23 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- **`trigger_log.context` and `trigger_log.reason` are sealed on
+  encrypted stores (#393).** A pairing trigger's context carries the
+  verbatim text of both records (`text_a` / `text_b` and their snippets)
+  and its reason carries both records' snippets, and both were persisted
+  in plaintext: record text on disk while `is_encrypted()` reported true,
+  on the leader and on every replica that materialized the `trigger_fire`
+  op. Both columns now use the same `ENCv1:` seal as oplog payloads and
+  are decoded transparently on read, the session digest included, so a
+  keyed reader still sees the real display text. Opening an encrypted
+  store also seals the rows it already had and rewrites the file to erase
+  the freed pages, the way the oplog migration does. That pass matters
+  here, because expiry and pruning only change a trigger's status and
+  nothing deletes from `trigger_log`, so pre-fix rows would not have aged
+  out on their own. Plaintext stores are byte-identical and untouched on
+  open. A single trigger row that cannot be unsealed now degrades to an
+  unreadable reason and an empty context instead of failing the whole
+  pending or history listing.
 - `recall_refine` now removes previously seen records before selecting
   the final results. Other eligible matches can fill those slots, and
   confidence, coverage and hints reflect the unseen results.

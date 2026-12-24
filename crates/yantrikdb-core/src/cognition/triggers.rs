@@ -915,7 +915,17 @@ pub fn persist_trigger(db: &YantrikDB, trigger: &Trigger, ts: f64) -> Result<Opt
     let actor_id = db.actor_id().to_string();
     let expires_at = ts + trigger_type.default_expiry_secs();
     let source_rids_json = serde_json::to_string(&trigger.source_rids)?;
-    let context_json = serde_json::to_string(&trigger.context)?;
+    // #393: the context carries verbatim record text (text_a / text_b)
+    // and the reason formats both records' snippets into its display
+    // text, so on an encrypted store both are sealed before they reach
+    // trigger_log, the same boundary the oplog seal draws. Readers
+    // unseal transparently (see get_pending_triggers_in and the session
+    // digest). The trigger_fire oplog payload below keeps the plain
+    // values, because log_op seals the whole payload at rest and the
+    // wire form is plaintext by design.
+    let context_json =
+        YantrikDB::encode_sealed_with(db.encryption(), &serde_json::to_string(&trigger.context)?)?;
+    let reason = YantrikDB::encode_sealed_with(db.encryption(), &trigger.reason)?;
 
     {
         // The cooldown check and the insert share ONE connection guard, so
@@ -948,7 +958,7 @@ pub fn persist_trigger(db: &YantrikDB, trigger: &Trigger, ts: f64) -> Result<Opt
                 trigger_id,
                 trigger.trigger_type,
                 trigger.urgency,
-                trigger.reason,
+                reason,
                 trigger.suggested_action,
                 source_rids_json,
                 context_json,
@@ -1286,31 +1296,68 @@ pub fn get_pending_triggers_in(
         ),
     };
     let mut stmt = conn.prepare(&sql)?;
-
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(args), |row| {
-            let source_rids_str: String = row.get("source_rids")?;
-            let context_str: String = row.get("context")?;
-            Ok(PersistedTrigger {
-                trigger_id: row.get("trigger_id")?,
-                trigger_type: row.get("trigger_type")?,
-                urgency: row.get("urgency")?,
-                status: row.get("status")?,
-                reason: row.get("reason")?,
-                suggested_action: row.get("suggested_action")?,
-                source_rids: serde_json::from_str(&source_rids_str).unwrap_or_default(),
-                context: serde_json::from_str(&context_str)
-                    .unwrap_or(serde_json::Value::Object(Default::default())),
-                created_at: row.get("created_at")?,
-                delivered_at: row.get("delivered_at")?,
-                acknowledged_at: row.get("acknowledged_at")?,
-                acted_at: row.get("acted_at")?,
-                expires_at: row.get("expires_at")?,
-            })
-        })?
+        .query_map(rusqlite::params_from_iter(args), parse_persisted_trigger)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    drop(conn);
 
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|row| finish_persisted_trigger(db, row))
+        .collect())
+}
+
+/// Unseal one stored trigger `reason` (#393). A value that cannot be read
+/// degrades to a placeholder and a warning instead of failing the listing
+/// it sits in: one corrupt row must not hide every good trigger behind it,
+/// which is the same tolerance the context column always had for a value
+/// that did not parse. The session digest shares this helper so its scoped
+/// view degrades exactly as the listings do.
+pub(crate) fn decode_stored_reason(db: &YantrikDB, trigger_id: &str, stored: &str) -> String {
+    match YantrikDB::decode_sealed_with(db.encryption(), stored, "trigger reason") {
+        Ok(reason) => reason,
+        Err(e) => {
+            tracing::warn!(
+                trigger_id,
+                error = %e,
+                "trigger reason could not be unsealed; listing it as unreadable rather than failing the whole listing"
+            );
+            "[unreadable trigger reason]".to_string()
+        }
+    }
+}
+
+/// Parse a persisted trigger's stored context: unseal it first on an
+/// encrypted store (#393), then parse as before. A context that cannot be
+/// unsealed degrades to an empty object, exactly as a value that did not
+/// parse always did, so one corrupt row cannot hide the rest of a listing.
+fn decode_stored_context(db: &YantrikDB, trigger_id: &str, stored: &str) -> serde_json::Value {
+    let plain = match YantrikDB::decode_sealed_with(db.encryption(), stored, "trigger context") {
+        Ok(plain) => plain,
+        Err(e) => {
+            tracing::warn!(
+                trigger_id,
+                error = %e,
+                "trigger context could not be unsealed; listing it as an empty object rather than failing the whole listing"
+            );
+            return serde_json::Value::Object(Default::default());
+        }
+    };
+    serde_json::from_str(&plain).unwrap_or(serde_json::Value::Object(Default::default()))
+}
+
+/// Turn a parsed row and its two stored text columns into the trigger a
+/// caller sees. Unmarked values (plaintext stores, and pre-fix rows a
+/// reader meets before the open-time migration has healed them) pass
+/// through unchanged.
+fn finish_persisted_trigger(
+    db: &YantrikDB,
+    (mut trigger, stored_reason, stored_context): (PersistedTrigger, String, String),
+) -> PersistedTrigger {
+    trigger.reason = decode_stored_reason(db, &trigger.trigger_id, &stored_reason);
+    trigger.context = decode_stored_context(db, &trigger.trigger_id, &stored_context);
+    trigger
 }
 
 /// Query trigger history with optional type filter.
@@ -1320,7 +1367,7 @@ pub fn get_trigger_history(
     limit: usize,
 ) -> Result<Vec<PersistedTrigger>> {
     let conn = db.conn();
-    let (sql, limit_val) = if let Some(tt) = trigger_type {
+    let raw_rows: Vec<(PersistedTrigger, String, String)> = if let Some(tt) = trigger_type {
         let mut stmt = conn.prepare(
             "SELECT trigger_id, trigger_type, urgency, status, reason, suggested_action, \
              source_rids, context, created_at, delivered_at, acknowledged_at, acted_at, expires_at \
@@ -1332,44 +1379,61 @@ pub fn get_trigger_history(
         let rows = stmt
             .query_map(params![tt, limit as i64], parse_persisted_trigger)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        return Ok(rows);
+        rows
     } else {
-        (
+        let mut stmt = conn.prepare(
             "SELECT trigger_id, trigger_type, urgency, status, reason, suggested_action, \
              source_rids, context, created_at, delivered_at, acknowledged_at, acted_at, expires_at \
              FROM trigger_log \
              ORDER BY created_at DESC \
              LIMIT ?1",
-            limit,
-        )
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], parse_persisted_trigger)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
     };
+    drop(conn);
 
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params![limit_val as i64], parse_persisted_trigger)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
+    // #393: unseal reason and context exactly as get_pending_triggers_in
+    // does, corrupt-row degradation included.
+    Ok(raw_rows
+        .into_iter()
+        .map(|row| finish_persisted_trigger(db, row))
+        .collect())
 }
 
-fn parse_persisted_trigger(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedTrigger> {
+/// Parse one trigger_log row, returning the trigger with its reason and
+/// context still in stored form alongside it: both columns are sealed on
+/// an encrypted store (#393), and unsealing needs the engine, which a row
+/// parser does not hold. Callers finish the row via
+/// [`finish_persisted_trigger`], which fills in the placeholder `reason`
+/// and `context` left here.
+fn parse_persisted_trigger(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(PersistedTrigger, String, String)> {
     let source_rids_str: String = row.get("source_rids")?;
+    let reason_str: String = row.get("reason")?;
     let context_str: String = row.get("context")?;
-    Ok(PersistedTrigger {
-        trigger_id: row.get("trigger_id")?,
-        trigger_type: row.get("trigger_type")?,
-        urgency: row.get("urgency")?,
-        status: row.get("status")?,
-        reason: row.get("reason")?,
-        suggested_action: row.get("suggested_action")?,
-        source_rids: serde_json::from_str(&source_rids_str).unwrap_or_default(),
-        context: serde_json::from_str(&context_str)
-            .unwrap_or(serde_json::Value::Object(Default::default())),
-        created_at: row.get("created_at")?,
-        delivered_at: row.get("delivered_at")?,
-        acknowledged_at: row.get("acknowledged_at")?,
-        acted_at: row.get("acted_at")?,
-        expires_at: row.get("expires_at")?,
-    })
+    Ok((
+        PersistedTrigger {
+            trigger_id: row.get("trigger_id")?,
+            trigger_type: row.get("trigger_type")?,
+            urgency: row.get("urgency")?,
+            status: row.get("status")?,
+            reason: String::new(),
+            suggested_action: row.get("suggested_action")?,
+            source_rids: serde_json::from_str(&source_rids_str).unwrap_or_default(),
+            context: serde_json::Value::Object(Default::default()),
+            created_at: row.get("created_at")?,
+            delivered_at: row.get("delivered_at")?,
+            acknowledged_at: row.get("acknowledged_at")?,
+            acted_at: row.get("acted_at")?,
+            expires_at: row.get("expires_at")?,
+        },
+        reason_str,
+        context_str,
+    ))
 }
 
 /// Words of a text, normalised the way the substitution tables store tokens.
