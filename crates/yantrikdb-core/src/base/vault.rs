@@ -38,6 +38,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::encryption::{self, EncryptionProvider};
 use super::error::{Result, YantrikDbError};
+use crate::engine::savepoint::SavepointGuard;
 
 /// The unwrapped data keys this process holds, one per vault a passphrase has opened.
 ///
@@ -136,16 +137,10 @@ fn write_row(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// the old wrapped key is a vault no passphrase opens. A savepoint rather than a transaction, so
 /// it also works for a caller that already has one open.
 fn atomically<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    conn.execute_batch("SAVEPOINT vault_key")?;
-    let result = f().and_then(|value| {
-        conn.execute_batch("RELEASE vault_key")?;
-        Ok(value)
-    });
-    if result.is_err() {
-        // Best effort: SQLite may already have rolled the whole transaction back by itself.
-        let _ = conn.execute_batch("ROLLBACK TO vault_key; RELEASE vault_key");
-    }
-    result
+    let guard = SavepointGuard::new(conn, "vault_key")?;
+    let value = f()?;
+    guard.release()?;
+    Ok(value)
 }
 
 /// Whether this vault's key is wrapped under a passphrase, or why that could not be read.
@@ -1327,10 +1322,12 @@ mod tests {
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
 
         let other = Connection::open(&path).unwrap();
-        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let held =
+            rusqlite::Transaction::new_unchecked(&other, rusqlite::TransactionBehavior::Exclusive)
+                .unwrap();
         assert!(vault_encryption(&conn).is_err());
         assert!(set_passphrase(&conn, "a passphrase").is_err());
-        other.execute_batch("COMMIT").unwrap();
+        held.commit().unwrap();
 
         assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
         set_passphrase(&conn, "a passphrase").unwrap();
@@ -1394,10 +1391,10 @@ mod tests {
         let _serial = serial();
         lock();
         let (conn, _) = vault_with_entry();
-        conn.execute_batch("BEGIN").unwrap();
+        let outer = conn.unchecked_transaction().unwrap();
         set_passphrase(&conn, "a passphrase").unwrap();
         assert!(!conn.is_autocommit());
-        conn.execute_batch("ROLLBACK").unwrap();
+        outer.rollback().unwrap();
         assert!(!is_protected(&conn));
         assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
         lock();
