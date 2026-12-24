@@ -34,7 +34,7 @@ use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::Rng;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::encryption::{self, EncryptionProvider};
 use super::error::{Result, YantrikDbError};
@@ -52,10 +52,14 @@ use super::error::{Result, YantrikDbError};
 static UNLOCKED: Mutex<Vec<(String, [u8; 32])>> = Mutex::new(Vec::new());
 
 /// The key this process holds for this vault, if it has been unlocked.
-fn held_key(conn: &Connection) -> Option<[u8; 32]> {
-    let salt = read_row(conn, "kdf_salt")?;
-    let guard = UNLOCKED.lock().ok()?;
-    guard.iter().find(|(s, _)| *s == salt).map(|(_, dek)| *dek)
+fn held_key(conn: &Connection) -> Result<Option<[u8; 32]>> {
+    let Some(salt) = read_row(conn, "kdf_salt")? else {
+        return Ok(None);
+    };
+    let Ok(guard) = UNLOCKED.lock() else {
+        return Ok(None);
+    };
+    Ok(guard.iter().find(|(s, _)| *s == salt).map(|(_, dek)| *dek))
 }
 
 /// Hold `dek` as the key of the vault whose salt is `salt`.
@@ -105,13 +109,17 @@ fn derive_kek(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(kek)
 }
 
-fn read_row(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM vault_security WHERE key = ?1",
-        rusqlite::params![key],
-        |row| row.get(0),
-    )
-    .ok()
+/// One value of the security table. `Ok(None)` means the row is not there, and nothing else does:
+/// a read that failed (a busy file, an I/O error, a value of another type) is an error. Taking a
+/// failed read for a missing key is how a vault's only key came to be replaced by a new one.
+fn read_row(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM vault_security WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn write_row(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -122,13 +130,46 @@ fn write_row(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run `f` so that all of its writes land or none do.
+///
+/// The salt, the wrapped key and the plaintext key only make sense together: a new salt beside
+/// the old wrapped key is a vault no passphrase opens. A savepoint rather than a transaction, so
+/// it also works for a caller that already has one open.
+fn atomically<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch("SAVEPOINT vault_key")?;
+    let result = f().and_then(|value| {
+        conn.execute_batch("RELEASE vault_key")?;
+        Ok(value)
+    });
+    if result.is_err() {
+        // Best effort: SQLite may already have rolled the whole transaction back by itself.
+        let _ = conn.execute_batch("ROLLBACK TO vault_key; RELEASE vault_key");
+    }
+    result
+}
+
+/// Whether this vault's key is wrapped under a passphrase, or why that could not be read.
+fn protected(conn: &Connection) -> Result<bool> {
+    Ok(read_row(conn, "dek_wrapped")?.is_some())
+}
+
 /// Whether this vault's key is wrapped under a passphrase.
 ///
 /// False means the key is still sitting in the file next to the ciphertext, which is the state
 /// every vault created before this was in. Reported rather than assumed, so a caller can tell the
 /// user the truth about their own vault.
+///
+/// If the answer cannot be read, this says true, so a caller asks for the passphrase instead of
+/// skipping it. A database with no vault tables yet is not protected.
 pub fn is_protected(conn: &Connection) -> bool {
-    read_row(conn, "dek_wrapped").is_some()
+    protected(conn).unwrap_or_else(|_| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_security'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_or(true, |tables| tables > 0)
+    })
 }
 
 /// Whether this process currently holds an unwrapped key, for any vault.
@@ -142,12 +183,12 @@ pub fn is_unlocked() -> bool {
 /// A wrong passphrase fails here, at AEAD authentication, rather than producing a key that
 /// silently decrypts to nonsense.
 pub fn unlock(conn: &Connection, passphrase: &str) -> Result<EncryptionProvider> {
-    let salt_b64 = read_row(conn, "kdf_salt").ok_or_else(|| {
+    let salt_b64 = read_row(conn, "kdf_salt")?.ok_or_else(|| {
         YantrikDbError::Encryption(
             "this vault has no passphrase; call set_passphrase to protect it".into(),
         )
     })?;
-    let wrapped_b64 = read_row(conn, "dek_wrapped")
+    let wrapped_b64 = read_row(conn, "dek_wrapped")?
         .ok_or_else(|| YantrikDbError::Encryption("this vault has no wrapped key".into()))?;
 
     let salt = B64
@@ -188,35 +229,41 @@ pub fn set_passphrase(conn: &Connection, passphrase: &str) -> Result<()> {
         ));
     }
 
-    // The key to keep: whatever is currently in use, so nothing already stored becomes unreadable.
-    // A protected vault that is locked has no key to keep; generating a fresh one here would
-    // silently orphan every entry, so it is refused instead.
-    let old_salt = read_row(conn, "kdf_salt");
-    let dek = if let Some(existing) = current_dek(conn) {
-        existing
-    } else if is_protected(conn) {
-        return Err(YantrikDbError::Encryption(
-            "the vault is locked; unlock it before changing its passphrase".into(),
-        ));
-    } else {
-        encryption::generate_key()
-    };
+    // Read and written as one step: see `atomically`. The keys held in memory change only once
+    // the file has.
+    let (old_salt, salt_b64, dek) = atomically(conn, || {
+        // The key to keep: whatever is currently in use, so nothing already stored becomes
+        // unreadable. A protected vault that is locked has no key to keep; generating a fresh one
+        // here would silently orphan every entry, so it is refused instead. So is a key that is
+        // there but cannot be read.
+        let old_salt = read_row(conn, "kdf_salt")?;
+        let dek = if let Some(existing) = current_dek(conn)? {
+            existing
+        } else if protected(conn)? {
+            return Err(YantrikDbError::Encryption(
+                "the vault is locked; unlock it before changing its passphrase".into(),
+            ));
+        } else {
+            encryption::generate_key()
+        };
 
-    let mut salt = [0u8; 16];
-    rand::thread_rng().fill(&mut salt);
-    let kek = derive_kek(passphrase, &salt)?;
-    let wrapped = encryption::wrap_dek(&kek, &dek)?;
-    let salt_b64 = B64.encode(salt);
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill(&mut salt);
+        let kek = derive_kek(passphrase, &salt)?;
+        let wrapped = encryption::wrap_dek(&kek, &dek)?;
+        let salt_b64 = B64.encode(salt);
 
-    write_row(conn, "kdf_salt", &salt_b64)?;
-    write_row(conn, "dek_wrapped", &B64.encode(&wrapped))?;
-    write_row(conn, "kdf", "argon2id")?;
+        write_row(conn, "kdf_salt", &salt_b64)?;
+        write_row(conn, "dek_wrapped", &B64.encode(&wrapped))?;
+        write_row(conn, "kdf", "argon2id")?;
 
-    // The whole point. Until this row is gone the file still contains the key.
-    conn.execute("DELETE FROM vault_security WHERE key = 'vault_dek'", [])?;
-    // And the old PIN hash, which protected nothing and would only mislead anyone reading the
-    // table about what is guarding this vault.
-    conn.execute("DELETE FROM vault_security WHERE key = 'pin_hash'", [])?;
+        // The whole point. Until this row is gone the file still contains the key.
+        conn.execute("DELETE FROM vault_security WHERE key = 'vault_dek'", [])?;
+        // And the old PIN hash, which protected nothing and would only mislead anyone reading
+        // the table about what is guarding this vault.
+        conn.execute("DELETE FROM vault_security WHERE key = 'pin_hash'", [])?;
+        Ok((old_salt, salt_b64, dek))
+    })?;
 
     if let Some(old) = old_salt {
         forget_key(&old);
@@ -226,19 +273,44 @@ pub fn set_passphrase(conn: &Connection, passphrase: &str) -> Result<()> {
 }
 
 /// This vault's data key: the one held for it in memory, or its legacy plaintext row.
-/// Never another vault's.
-fn current_dek(conn: &Connection) -> Option<[u8; 32]> {
-    if let Some(dek) = held_key(conn) {
-        return Some(dek);
+/// Never another vault's. `Ok(None)` only when there is no such row; a key that is there but
+/// cannot be read or decoded is an error, so no caller replaces it.
+fn current_dek(conn: &Connection) -> Result<Option<[u8; 32]>> {
+    if let Some(dek) = held_key(conn)? {
+        return Ok(Some(dek));
     }
-    let b64 = read_row(conn, "vault_dek")?;
-    let bytes = B64.decode(&b64).ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut dek = [0u8; 32];
-    dek.copy_from_slice(&bytes);
-    Some(dek)
+    read_plain_dek(conn)
+}
+
+/// The data key stored in the clear, if this vault has one.
+fn read_plain_dek(conn: &Connection) -> Result<Option<[u8; 32]>> {
+    let Some(b64) = read_row(conn, "vault_dek")? else {
+        return Ok(None);
+    };
+    let bytes = B64
+        .decode(&b64)
+        .map_err(|e| YantrikDbError::Encryption(format!("vault DEK decode: {e}")))?;
+    let dek = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        YantrikDbError::Encryption(format!("vault DEK wrong length: {}", bytes.len()))
+    })?;
+    Ok(Some(dek))
+}
+
+/// Give a vault with no key its first one, and return the key the file ends up with.
+///
+/// Never replaces a key. The check and the write are one statement, so if another connection
+/// stored a key first, theirs is used, and if it set a passphrase first, nothing is written.
+fn create_plain_dek(conn: &Connection) -> Result<[u8; 32]> {
+    conn.execute(
+        "INSERT INTO vault_security (key, value) SELECT 'vault_dek', ?1 \
+         WHERE NOT EXISTS (SELECT 1 FROM vault_security WHERE key IN ('vault_dek', 'dek_wrapped'))",
+        rusqlite::params![B64.encode(encryption::generate_key())],
+    )?;
+    read_plain_dek(conn)?.ok_or_else(locked)
+}
+
+fn locked() -> YantrikDbError {
+    YantrikDbError::Encryption("the vault is locked; unlock it with its passphrase".into())
 }
 
 /// Get or create the vault's own EncryptionProvider.
@@ -246,50 +318,26 @@ fn current_dek(conn: &Connection) -> Option<[u8; 32]> {
 /// The vault DEK is stored in the `vault_security` table, auto-generated on first access.
 /// This is independent of the DB-level encryption — works even when the DB is opened
 /// without a master key.
+///
+/// A key is generated only for a vault that has none. If the stored key cannot be read, this
+/// fails and leaves it alone.
 pub fn vault_encryption(conn: &Connection) -> Result<EncryptionProvider> {
     // Unlocked in this process: use the key we already hold for THIS vault.
-    if let Some(dek) = held_key(conn) {
+    if let Some(dek) = held_key(conn)? {
         return Ok(EncryptionProvider::from_dek(&dek));
     }
 
     // Protected but not unlocked. Refused, and told why — this is the case the wrapping exists
     // for, and quietly falling back to anything else would undo it.
-    if is_protected(conn) {
-        return Err(YantrikDbError::Encryption(
-            "the vault is locked; unlock it with its passphrase".into(),
-        ));
+    if protected(conn)? {
+        return Err(locked());
     }
 
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT value FROM vault_security WHERE key = 'vault_dek'",
-            [],
-            |row| row.get(0),
-        )
-        .ok();
-
-    if let Some(b64_dek) = existing {
-        let dek_bytes = B64.decode(&b64_dek).map_err(|e| {
-            super::error::YantrikDbError::Encryption(format!("vault DEK decode: {e}"))
-        })?;
-        if dek_bytes.len() != 32 {
-            return Err(super::error::YantrikDbError::Encryption(format!(
-                "vault DEK wrong length: {}",
-                dek_bytes.len()
-            )));
-        }
-        let mut dek = [0u8; 32];
-        dek.copy_from_slice(&dek_bytes);
-        Ok(EncryptionProvider::from_dek(&dek))
-    } else {
-        let dek = encryption::generate_key();
-        let b64 = B64.encode(dek);
-        conn.execute(
-            "INSERT OR REPLACE INTO vault_security (key, value) VALUES ('vault_dek', ?1)",
-            rusqlite::params![b64],
-        )?;
-        Ok(EncryptionProvider::from_dek(&dek))
-    }
+    let dek = match read_plain_dek(conn)? {
+        Some(dek) => dek,
+        None => create_plain_dek(conn)?,
+    };
+    Ok(EncryptionProvider::from_dek(&dek))
 }
 
 /// Initialize vault tables. Called during DB setup.
@@ -566,23 +614,27 @@ pub fn has_pin(conn: &Connection) -> bool {
 ///
 /// Requires the vault to be unlocked, because the key has to come from somewhere.
 pub fn remove_pin(conn: &Connection) -> Result<()> {
-    if !is_protected(conn) {
+    if !protected(conn)? {
         // Nothing to remove. The legacy `pin_hash` row, if one survives, protects nothing.
         conn.execute("DELETE FROM vault_security WHERE key = 'pin_hash'", [])?;
         return Ok(());
     }
 
-    let dek = current_dek(conn).ok_or_else(|| {
-        YantrikDbError::Encryption("unlock the vault before removing its protection".into())
+    let salt = atomically(conn, || {
+        let dek = current_dek(conn)?.ok_or_else(|| {
+            YantrikDbError::Encryption("unlock the vault before removing its protection".into())
+        })?;
+        let salt = read_row(conn, "kdf_salt")?;
+
+        write_row(conn, "vault_dek", &B64.encode(dek))?;
+        conn.execute("DELETE FROM vault_security WHERE key = 'dek_wrapped'", [])?;
+        conn.execute("DELETE FROM vault_security WHERE key = 'kdf_salt'", [])?;
+        conn.execute("DELETE FROM vault_security WHERE key = 'kdf'", [])?;
+        Ok(salt)
     })?;
-    if let Some(salt) = read_row(conn, "kdf_salt") {
+    if let Some(salt) = salt {
         forget_key(&salt);
     }
-
-    write_row(conn, "vault_dek", &B64.encode(dek))?;
-    conn.execute("DELETE FROM vault_security WHERE key = 'dek_wrapped'", [])?;
-    conn.execute("DELETE FROM vault_security WHERE key = 'kdf_salt'", [])?;
-    conn.execute("DELETE FROM vault_security WHERE key = 'kdf'", [])?;
     Ok(())
 }
 
@@ -1148,6 +1200,254 @@ mod tests {
             get(&b, &enc_b, "b.example").unwrap()[0].password,
             "b-secret"
         );
+        lock();
+    }
+
+    // ── The key is never replaced by accident (#460) ────────────────
+
+    /// A vault with one entry, and the key row as stored.
+    fn vault_with_entry() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        init_tables(&conn);
+        let enc = vault_encryption(&conn).unwrap();
+        store(&conn, &enc, "kept.example", "u", "kept", None, None, None).unwrap();
+        let key = stored(&conn, "vault_dek").unwrap();
+        (conn, key)
+    }
+
+    fn stored(conn: &Connection, key: &str) -> Option<String> {
+        rows(conn)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    /// Every row of the security table, whatever type its value has.
+    fn rows(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key, CAST(value AS TEXT) FROM vault_security ORDER BY key")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn kept(conn: &Connection, enc: &EncryptionProvider) -> String {
+        get(conn, enc, "kept.example").unwrap()[0].password.clone()
+    }
+
+    /// Store a row's value as a blob: reading it as text fails, though the bytes are all there.
+    fn make_unreadable(conn: &Connection, key: &str) {
+        conn.execute(
+            "UPDATE vault_security SET value = CAST(value AS BLOB) WHERE key = ?1",
+            [key],
+        )
+        .unwrap();
+    }
+
+    /// A read that failed used to count as "no key yet": a new key was written over the old one,
+    /// the call answered Ok, and every entry was gone for good.
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_replaced() {
+        let _serial = serial();
+        lock();
+        let (conn, key) = vault_with_entry();
+        make_unreadable(&conn, "vault_dek");
+        let before = rows(&conn);
+
+        assert!(vault_encryption(&conn).is_err());
+        assert!(set_passphrase(&conn, "a passphrase").is_err());
+        assert_eq!(rows(&conn), before);
+
+        // Once the read works again, so does the vault.
+        conn.execute(
+            "UPDATE vault_security SET value = ?1 WHERE key = 'vault_dek'",
+            [&key],
+        )
+        .unwrap();
+        assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
+    }
+
+    /// The same for a key that reads but does not decode: protecting the vault used to throw it
+    /// away and wrap a new one.
+    #[test]
+    fn a_damaged_key_is_not_replaced() {
+        let _serial = serial();
+        for damaged in ["not base64!", "c2hvcnQ="] {
+            lock();
+            let (conn, _) = vault_with_entry();
+            conn.execute(
+                "UPDATE vault_security SET value = ?1 WHERE key = 'vault_dek'",
+                [damaged],
+            )
+            .unwrap();
+            let before = rows(&conn);
+            assert!(vault_encryption(&conn).is_err());
+            assert!(set_passphrase(&conn, "a passphrase").is_err());
+            assert_eq!(rows(&conn), before);
+        }
+    }
+
+    /// A protected vault whose wrapped key cannot be read is not an empty vault: it used to get a
+    /// second key in the clear, and to report that it had no PIN.
+    #[test]
+    fn a_wrapped_key_that_cannot_be_read_does_not_look_like_no_protection() {
+        let _serial = serial();
+        lock();
+        let (conn, _) = vault_with_entry();
+        set_passphrase(&conn, "the passphrase").unwrap();
+        lock();
+        make_unreadable(&conn, "dek_wrapped");
+        let before = rows(&conn);
+
+        assert!(vault_encryption(&conn).is_err());
+        assert!(set_passphrase(&conn, "another").is_err());
+        assert!(remove_pin(&conn).is_err());
+        assert!(is_protected(&conn));
+        assert!(!verify_pin(&conn, "anything"));
+        assert_eq!(rows(&conn), before);
+    }
+
+    #[test]
+    fn a_database_without_vault_tables_is_not_protected() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!is_protected(&conn));
+    }
+
+    /// The way it happens without any damage: another program holds the file for a moment.
+    #[test]
+    fn a_busy_file_does_not_cost_the_vault_its_key() {
+        let _serial = serial();
+        lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        let conn = Connection::open(&path).unwrap();
+        init_tables(&conn);
+        let enc = vault_encryption(&conn).unwrap();
+        store(&conn, &enc, "kept.example", "u", "kept", None, None, None).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(vault_encryption(&conn).is_err());
+        assert!(set_passphrase(&conn, "a passphrase").is_err());
+        other.execute_batch("COMMIT").unwrap();
+
+        assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
+        set_passphrase(&conn, "a passphrase").unwrap();
+        lock();
+        assert_eq!(kept(&conn, &unlock(&conn, "a passphrase").unwrap()), "kept");
+        lock();
+    }
+
+    /// Changing a passphrase writes a new salt and a new wrapped key. Stopping between the two
+    /// used to leave a vault that neither passphrase opens.
+    #[test]
+    fn a_passphrase_change_that_fails_halfway_changes_nothing() {
+        let _serial = serial();
+        for failing in [
+            "BEFORE INSERT ON vault_security WHEN NEW.key = 'dek_wrapped'",
+            "BEFORE INSERT ON vault_security WHEN NEW.key = 'kdf'",
+        ] {
+            lock();
+            let (conn, _) = vault_with_entry();
+            set_passphrase(&conn, "the original").unwrap();
+            let before = rows(&conn);
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER stop {failing} BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+            ))
+            .unwrap();
+
+            assert!(set_passphrase(&conn, "a new one").is_err());
+            assert_eq!(rows(&conn), before);
+            assert!(conn.is_autocommit(), "no transaction left open");
+            // Still open in this process, and still opened by the original afterwards.
+            assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
+            lock();
+            assert_eq!(kept(&conn, &unlock(&conn, "the original").unwrap()), "kept");
+        }
+        lock();
+    }
+
+    #[test]
+    fn removing_protection_that_fails_halfway_changes_nothing() {
+        let _serial = serial();
+        lock();
+        let (conn, _) = vault_with_entry();
+        set_passphrase(&conn, "the original").unwrap();
+        let before = rows(&conn);
+        conn.execute_batch(
+            "CREATE TRIGGER stop BEFORE DELETE ON vault_security WHEN OLD.key = 'kdf_salt' \
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+        )
+        .unwrap();
+
+        assert!(remove_pin(&conn).is_err());
+        assert_eq!(rows(&conn), before, "the key must not be left in the clear");
+        lock();
+        assert_eq!(kept(&conn, &unlock(&conn, "the original").unwrap()), "kept");
+        lock();
+    }
+
+    /// Both work inside a transaction the caller already has open, and follow its outcome.
+    #[test]
+    fn protecting_a_vault_inside_a_transaction_follows_that_transaction() {
+        let _serial = serial();
+        lock();
+        let (conn, _) = vault_with_entry();
+        conn.execute_batch("BEGIN").unwrap();
+        set_passphrase(&conn, "a passphrase").unwrap();
+        assert!(!conn.is_autocommit());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(!is_protected(&conn));
+        assert_eq!(kept(&conn, &vault_encryption(&conn).unwrap()), "kept");
+        lock();
+    }
+
+    /// Two programs opening a new vault together must end up with the same key.
+    #[test]
+    fn a_vault_opened_twice_at_once_gets_one_key() {
+        let _serial = serial();
+        lock();
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault.db");
+            init_tables(&Connection::open(&path).unwrap());
+            let start = std::sync::Barrier::new(4);
+            let sealed: Vec<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let conn = Connection::open(&path).unwrap();
+                            conn.busy_timeout(std::time::Duration::from_secs(30))
+                                .unwrap();
+                            start.wait();
+                            let enc = vault_encryption(&conn).unwrap();
+                            enc.encrypt_string("mine").unwrap()
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let enc = vault_encryption(&Connection::open(&path).unwrap()).unwrap();
+            for text in &sealed {
+                assert_eq!(enc.decrypt_string(text).unwrap(), "mine");
+            }
+        }
+    }
+
+    /// Another connection can store a key, or protect the vault, between this one finding no key
+    /// and writing one. The first key wins, and a protected vault never gets one in the clear.
+    #[test]
+    fn a_first_key_never_lands_on_top_of_another() {
+        let _serial = serial();
+        lock();
+        let (conn, key) = vault_with_entry();
+        let dek = create_plain_dek(&conn).unwrap();
+        assert_eq!(B64.encode(dek), key);
+
+        set_passphrase(&conn, "a passphrase").unwrap();
+        assert!(create_plain_dek(&conn).is_err());
+        assert_eq!(stored(&conn, "vault_dek"), None);
         lock();
     }
 }

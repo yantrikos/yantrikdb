@@ -105,6 +105,16 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- The credential vault no longer replaces its key when the key cannot be
+  read (#460). A failed read counted as "no key yet", so
+  `vault_encryption` and `set_passphrase` could write a new key over the
+  old one and leave every stored credential unreadable. They now return the
+  error and change nothing. Also fixed:
+  - `set_passphrase` and `remove_pin` write all their rows or none; stopping
+    halfway through a passphrase change left a vault no passphrase opened;
+  - two programs opening a new vault at the same moment get the same key;
+  - `is_protected` and `has_pin` report true, and `verify_pin` false, when
+    the wrapped key is there but cannot be read.
 - `recall_refine` now removes previously seen records before selecting
   the final results. Other eligible matches can fill those slots, and
   confidence, coverage and hints reflect the unseen results.
