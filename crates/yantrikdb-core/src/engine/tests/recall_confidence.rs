@@ -1,23 +1,82 @@
 use super::*;
 
 #[test]
+fn creation_window_precedes_global_cap_in_recall_with_response() {
+    use crate::engine::recall::MAX_OVERSAMPLED_RECALL_CANDIDATES as CAP;
+    use crate::engine::reembed::SearchState;
+    use crate::vector::delta_index::DeltaIndex;
+    use std::sync::Arc;
+
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rid = seed_for_certainty_test(&db, 1).pop().unwrap();
+    // Only the eligible row needs SQL data. Fill an isolated index with
+    // stronger vectors so this test exercises the real cap without 10k
+    // writes or waiting for background compaction.
+    let index = Arc::new(DeltaIndex::with_capacity(8, CAP + 2));
+    let query = vec_seed(2.0, 8);
+    index.append(rid.clone(), vec_seed(1.0, 8), 1).unwrap();
+    for i in 0..CAP {
+        index
+            .append(format!("decoy-{i}"), query.clone(), i as u64 + 2)
+            .unwrap();
+    }
+    db.search_state
+        .store(Arc::new(SearchState::initial(8, 16, 100, 50, index)));
+    let recall = |window| {
+        db.recall_with_response(
+            &query,
+            1,
+            Some(window),
+            None,
+            false,
+            false,
+            None,
+            true,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let hit = recall((0.0, crate::engine::now() + 1.0));
+    assert_eq!(hit.results.len(), 1);
+    assert_eq!(hit.results[0].rid, rid);
+    assert_eq!(hit.retrieval_limits.requested_candidates, CAP);
+    assert_eq!(hit.retrieval_limits.fetch_k, 1);
+    assert!(!hit.retrieval_limits.cap_bound);
+
+    let empty = recall((0.0, 1.0));
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.retrieval_limits.requested_candidates, CAP);
+    assert_eq!(empty.retrieval_limits.fetch_k, 0);
+    assert!(!empty.retrieval_limits.cap_bound);
+}
+
+#[test]
 fn recall_fetch_plan_reports_only_effective_cap_binding() {
-    let ordinary = crate::engine::recall::recall_fetch_plan(20, 5_000, false);
+    let ordinary = crate::engine::recall::recall_fetch_plan(20, 5_000, false, 0);
     assert_eq!(ordinary.fetch_k, 400);
     assert_eq!(ordinary.requested_candidates, 400);
     assert_eq!(ordinary.candidate_cap, 10_000);
     assert!(!ordinary.cap_bound);
 
-    let filtered = crate::engine::recall::recall_fetch_plan(20, 20_000, true);
+    let excluded = crate::engine::recall::recall_fetch_plan(1, 5_000, false, 24);
+    assert_eq!(excluded.fetch_k, 44);
+    let huge = crate::engine::recall::recall_fetch_plan(1, 20_000, false, usize::MAX);
+    assert_eq!(huge.fetch_k, 10_000);
+    assert!(huge.cap_bound);
+
+    let filtered = crate::engine::recall::recall_fetch_plan(20, 20_000, true, 0);
     assert_eq!(filtered.fetch_k, 10_000);
     assert_eq!(filtered.requested_candidates, 20_000);
     assert!(filtered.cap_bound);
 
-    let small_index = crate::engine::recall::recall_fetch_plan(1_000, 5_000, false);
+    let small_index = crate::engine::recall::recall_fetch_plan(1_000, 5_000, false, 0);
     assert_eq!(small_index.fetch_k, 5_000);
     assert!(!small_index.cap_bound);
 
-    let above_static_cap = crate::engine::recall::recall_fetch_plan(10_001, 20_000, false);
+    let above_static_cap = crate::engine::recall::recall_fetch_plan(10_001, 20_000, false, 0);
     assert_eq!(above_static_cap.fetch_k, 10_001);
     assert_eq!(above_static_cap.candidate_cap, 10_001);
     assert!(above_static_cap.cap_bound);
@@ -487,4 +546,88 @@ fn recall_as_of_respects_supersede_edge_time() {
     let today_rids: Vec<&str> = today.iter().map(|r| r.rid.as_str()).collect();
     assert!(today_rids.contains(&new.as_str()));
     assert!(!today_rids.contains(&old.as_str()));
+}
+
+#[test]
+fn recall_as_of_excludes_later_and_replaced_choices_before_selecting_a_winner() {
+    use crate::types::{LinkType, RecordLink};
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let at = 1_780_000_000.0;
+    let mut query = vec![0.0f32; 8];
+    query[0] = 1.0;
+    let write = |text: &str, date: f64, angle: f32| {
+        let mut v = vec![0.0f32; 8];
+        v[0] = angle.cos();
+        v[1] = angle.sin();
+        db.record_with_idempotency(
+            text,
+            "episodic",
+            0.4,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &v,
+            "work",
+            0.8,
+            "general",
+            "user",
+            None,
+            None,
+            Some(date),
+        )
+        .unwrap()
+    };
+    let original = write("approved room", at, 1.3);
+    let mut choices = vec![original.clone()];
+    // At k=1, four ranking slots request 80 vector candidates. Force
+    // the first pass to be entirely ineligible for both cutoffs.
+    for i in 1..=100 {
+        choices.push(write(
+            &format!("alternative {i}"),
+            at + 1.0,
+            i as f32 * 0.006,
+        ));
+    }
+    let read = |time| {
+        db.recall_as_of(&query, 1, time, Some("work"), None)
+            .unwrap()
+    };
+    let earlier = read(at);
+    assert_eq!(
+        earlier.len(),
+        1,
+        "later rows occupied the entire historical pool"
+    );
+    assert_eq!(earlier[0].rid, original);
+
+    let cancelled = write("event cancelled", at + 2.0, 1.4);
+    for old in choices {
+        db.link(
+            &cancelled,
+            &RecordLink {
+                target_rid: old,
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+    }
+    let latest = read(crate::engine::now() + 1.0);
+    assert_eq!(
+        latest.len(),
+        1,
+        "superseded rows occupied the entire historical pool"
+    );
+    assert_eq!(latest[0].rid, cancelled);
+    let then = read(at);
+    assert_eq!(then[0].rid, original);
+    assert_eq!(then[0].superseded_by.as_deref(), Some(cancelled.as_str()));
+    assert!(read(at - 1.0).is_empty());
+    assert!(db
+        .recall_as_of(&query, 0, at, None, None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(read(f64::INFINITY)[0].rid, cancelled);
+    for invalid in [f64::NAN, f64::NEG_INFINITY] {
+        assert!(db.recall_as_of(&query, 1, invalid, None, None).is_err());
+    }
 }

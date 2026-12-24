@@ -499,6 +499,7 @@ impl PyYantrikDB {
     /// edges created later do not suppress, and corrected records roll
     /// back to their as-of state via the revision ledger. Ranking is
     /// present-day (see the module docs on `recall_as_of` in core).
+    /// Positive infinity means now. NaN and negative infinity raise ValueError.
     #[pyo3(signature = (as_of, query=None, query_embedding=None, top_k=10, namespace=None, memory_type=None))]
     fn recall_as_of(
         slf: &Bound<'_, Self>,
@@ -509,6 +510,11 @@ impl PyYantrikDB {
         namespace: Option<&str>,
         memory_type: Option<&str>,
     ) -> PyResult<Vec<PyObject>> {
+        if as_of.is_nan() || as_of == f64::NEG_INFINITY {
+            return Err(PyValueError::new_err(
+                "as_of requires a finite timestamp or positive infinity",
+            ));
+        }
         let py = slf.py();
         let (db, plan) = Self::planned(slf, |e| {
             query_plan(
