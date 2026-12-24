@@ -1233,11 +1233,18 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
         return Ok(Vec::new());
     }
 
+    // The forget op carries the caller's reason (tombstone_inner puts it
+    // in the payload for both forget_with_reason and tombstone_with_rid).
+    // COALESCE keeps the first recorded reason: a peer that already has
+    // one never has it rewritten by a later op.
+    let reason = payload["reason"].as_str();
+
     let tx = conn.unchecked_transaction()?;
     // Tombstone always wins — even if the memory doesn't exist locally yet
     tx.execute(
-        "UPDATE memories SET consolidation_status = 'tombstoned', updated_at = ?1 WHERE rid = ?2",
-        params![updated_at, rid],
+        "UPDATE memories SET consolidation_status = 'tombstoned', updated_at = ?1, \
+         tombstone_reason = COALESCE(tombstone_reason, ?2) WHERE rid = ?3",
+        params![updated_at, reason, rid],
     )?;
 
     let invalidated_syntheses: Vec<String> = {
@@ -3591,5 +3598,101 @@ mod tests {
         // 4. No watermark: should return all 4 ops.
         let all = extract_ops_since(&*db.conn(), None, None, None, 100).unwrap();
         assert_eq!(all.len(), 4, "no cursor returns full log");
+    }
+
+    fn peer_tombstone_reason(db: &YantrikDB, rid: &str) -> Option<String> {
+        db.conn()
+            .query_row(
+                "SELECT tombstone_reason FROM memories WHERE rid = ?1",
+                params![rid],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn forget_reason_survives_oplog_sync() {
+        // Two-store: a reason recorded on the origin must land in the
+        // peer's tombstone_reason when the forget op is applied there.
+        // Covers both op sources: forget_with_reason and
+        // tombstone_with_rid (both funnel through tombstone_inner, which
+        // puts "reason" in the forget op payload).
+        let origin = YantrikDB::new_with_actor(":memory:", 8, "origin").unwrap();
+        let peer = YantrikDB::new_with_actor(":memory:", 8, "peer").unwrap();
+
+        let rid_api = rec(&origin, "forgotten via the api");
+        let rid_cluster = rec(&origin, "forgotten via the cluster path");
+        apply_ops(&peer, &ops_of(&origin)).unwrap();
+
+        origin
+            .forget_with_reason(&rid_api, Some("user_request"))
+            .unwrap();
+        origin
+            .tombstone_with_rid(
+                &rid_cluster,
+                "default",
+                Some("cluster_cleanup"),
+                1_700_000_020_000_000,
+                None,
+            )
+            .unwrap();
+
+        let forget_ops: Vec<OplogEntry> = ops_of(&origin)
+            .into_iter()
+            .filter(|op| op.op_type == "forget")
+            .collect();
+        assert_eq!(forget_ops.len(), 2);
+        apply_ops(&peer, &forget_ops).unwrap();
+
+        assert_eq!(
+            peer_tombstone_reason(&peer, &rid_api).as_deref(),
+            Some("user_request")
+        );
+        assert_eq!(
+            peer_tombstone_reason(&peer, &rid_cluster).as_deref(),
+            Some("cluster_cleanup")
+        );
+        let status: String = peer
+            .conn()
+            .query_row(
+                "SELECT consolidation_status FROM memories WHERE rid = ?1",
+                params![rid_api],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "tombstoned");
+    }
+
+    #[test]
+    fn materialize_forget_keeps_the_first_reason() {
+        // COALESCE semantics: a peer that already recorded a reason for
+        // a tombstone does not have it rewritten by a later forget op
+        // carrying a different one.
+        let origin = YantrikDB::new_with_actor(":memory:", 8, "origin").unwrap();
+        let peer = YantrikDB::new_with_actor(":memory:", 8, "peer").unwrap();
+
+        let rid = rec(&origin, "first reason wins on the peer too");
+        apply_ops(&peer, &ops_of(&origin)).unwrap();
+        origin
+            .forget_with_reason(&rid, Some("first_reason"))
+            .unwrap();
+        let first_op = ops_of(&origin)
+            .into_iter()
+            .find(|op| op.op_type == "forget" && op.payload["rid"] == rid)
+            .unwrap();
+        apply_ops(&peer, &[first_op.clone()]).unwrap();
+        assert_eq!(
+            peer_tombstone_reason(&peer, &rid).as_deref(),
+            Some("first_reason")
+        );
+
+        let mut second_op = first_op;
+        second_op.op_id = crate::id::new_id();
+        second_op.payload["reason"] = serde_json::json!("second_reason");
+        apply_ops(&peer, &[second_op]).unwrap();
+        assert_eq!(
+            peer_tombstone_reason(&peer, &rid).as_deref(),
+            Some("first_reason")
+        );
     }
 }

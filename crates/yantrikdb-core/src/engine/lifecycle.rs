@@ -816,14 +816,47 @@ impl YantrikDB {
     ///
     /// Stamped with engine-supplied `now()` — for byte-deterministic
     /// cluster-replicated tombstones use [`tombstone_with_rid`] instead.
-    /// `forget()` delegates to `tombstone_inner` with namespace lookup
-    /// (the namespace is read from the row); the bool return is the only
-    /// behavioral difference vs the cluster primitive.
+    /// `forget()` is [`Self::forget_with_reason`] with no reason: one
+    /// implementation, so the two entry points cannot drift apart.
     #[tracing::instrument(skip(self))]
     pub fn forget(&self, rid: &str) -> Result<bool> {
+        self.forget_with_reason(rid, None)
+    }
+
+    /// Forget a memory, recording WHY on the tombstone.
+    ///
+    /// # Contract
+    ///
+    /// - Returns `Ok(true)` when the memory was live and is now
+    ///   tombstoned; `Ok(false)` when the rid is missing or already
+    ///   tombstoned (a no-op, not an error).
+    /// - A `Some` reason is stored, trimmed of surrounding whitespace,
+    ///   in `memories.tombstone_reason`. The first recorded reason
+    ///   wins: a later forget of the same rid never rewrites it.
+    /// - A blank (empty or whitespace-only) reason is an error, and
+    ///   the memory is left untouched: like `correct`, this is a
+    ///   load-bearing audit field, and a blank reason is not silently
+    ///   stored as no reason at all.
+    /// - `None` records no reason (`tombstone_reason` stays NULL).
+    ///   Callers with no reason to record use [`Self::forget`], which
+    ///   is exactly this method with `None`.
+    #[tracing::instrument(skip(self))]
+    pub fn forget_with_reason(&self, rid: &str, reason: Option<&str>) -> Result<bool> {
+        if let Some(reason) = reason {
+            if reason.trim().is_empty() {
+                return Err(YantrikDbError::InvalidInput(
+                    "forget_with_reason: `reason` must be non-empty; \
+                     the audit trail is load-bearing"
+                        .to_string(),
+                ));
+            }
+        }
+        // Store the reason trimmed, as `correct` does: the stored value
+        // is matched exactly downstream, so padding must not survive.
+        let reason = reason.map(str::trim);
         self.foreign_commit_precheck()?;
         let ts_micros = (now() * 1_000_000.0) as i64;
-        self.tombstone_inner(rid, None, None, ts_micros, None)
+        self.tombstone_inner(rid, None, reason, ts_micros, None)
     }
 
     /// Current search-state generation. The generation bumps monotonically on
