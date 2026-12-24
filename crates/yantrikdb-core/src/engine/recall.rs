@@ -643,16 +643,22 @@ fn synthesis_representation_intent(
 /// This is a match-only preference, never a filter or mismatch penalty. Raw
 /// memories and unlabelled queries keep their old scores exactly, while a bad
 /// heuristic classification cannot suppress otherwise relevant evidence.
+/// Returns the combined multiplier actually applied per rid (untouched
+/// rows are absent and mean exactly 1.0) for the explain snapshot
+/// (#430), which runs after this step and would otherwise carry a
+/// score no stamped factor explains.
 fn apply_synthesis_representation_preference(
     scored: &mut [RecallResult],
     cache: &HashMap<String, crate::types::ScoringRow>,
     query_text: Option<&str>,
-) {
+    collect: bool,
+) -> HashMap<String, f64> {
     const GRANULARITY_MATCH_MULTIPLIER: f64 = 1.06;
     const AXIS_MATCH_MULTIPLIER: f64 = 1.04;
 
+    let mut applied: HashMap<String, f64> = HashMap::new();
     let Some(intent) = synthesis_representation_intent(query_text) else {
-        return;
+        return applied;
     };
 
     for result in scored {
@@ -673,8 +679,10 @@ fn apply_synthesis_representation_preference(
             Some(SynthesisGranularityIntent::Conflict) => false,
             None => false,
         };
+        let mut combined = 1.0;
         if granularity_match {
             result.score *= GRANULARITY_MATCH_MULTIPLIER;
+            combined *= GRANULARITY_MATCH_MULTIPLIER;
             result.why_retrieved.push(format!(
                 "representation_match:granularity={}",
                 row.synthesis_granularity.as_deref().unwrap_or_default()
@@ -683,12 +691,18 @@ fn apply_synthesis_representation_preference(
 
         if intent.axis.is_some() && row.synthesis_axis.as_deref() == intent.axis {
             result.score *= AXIS_MATCH_MULTIPLIER;
+            combined *= AXIS_MATCH_MULTIPLIER;
             result.why_retrieved.push(format!(
                 "representation_match:axis={}",
                 row.synthesis_axis.as_deref().unwrap_or_default()
             ));
         }
+        if combined != 1.0 && collect {
+            applied.insert(result.rid.clone(), combined);
+        }
     }
+
+    applied
 }
 
 /// Content words of a chunk, for novelty scoring.
@@ -1036,10 +1050,15 @@ pub(crate) fn apply_lane_quotas(
 /// exp(ln 1.30 x 0.13), shared inversion budget with freshness and graph). Runs before keyword-slot
 /// reservation in BOTH recall paths so the reserve cutoff sees final
 /// scores; tags boosted rows so the boost itself is explainable.
+/// Returns the multiplier actually applied per rid (rows with fewer
+/// than two lanes are absent and mean exactly 1.0) so the explain
+/// snapshot can report the applied value rather than re-deriving it.
 fn apply_lane_agreement(
     scored: &mut [crate::types::RecallResult],
     win_by_rid: &std::collections::HashMap<String, u32>,
-) {
+    collect: bool,
+) -> std::collections::HashMap<String, f64> {
+    let mut applied: std::collections::HashMap<String, f64> = Default::default();
     for r in scored.iter_mut() {
         let why = &r.why_retrieved;
         let mut lanes = 0usize;
@@ -1060,11 +1079,16 @@ fn apply_lane_agreement(
         }
         let extra = lanes.saturating_sub(1);
         if extra > 0 {
-            r.score *= scoring::agreement_mult(extra);
+            let mult = scoring::agreement_mult(extra);
+            r.score *= mult;
+            if collect {
+                applied.insert(r.rid.clone(), mult);
+            }
             r.why_retrieved
                 .push(format!("multi-lane agreement ({lanes} lanes)"));
         }
     }
+    applied
 }
 
 /// Issue #46: the caller-requested presentation order of the final top_k,
@@ -1662,6 +1686,20 @@ impl YantrikDB {
         // snapshot time; the three markerless admission paths (vector,
         // importance fallback, valence scan) are tracked by rid here.
         let explain_on = explain_sink.is_some();
+        // #430: per-row score factors the lanes apply AFTER admission
+        // (the additive keyword boost, the graph multiplier) live only
+        // in the mutation sites, so the sites stamp them here as they
+        // apply them and the explain snapshot reports the applied
+        // values. Populated only when explain is on.
+        let mut explain_kw_boost: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_graph_mult: std::collections::HashMap<String, f64> = Default::default();
+        // Admission lifts and the pack trust tier belong to the same
+        // accounting: each one multiplies a composite at the one site
+        // that admits the row, and none of them is recoverable from the
+        // finished score. A row carries at most one of the three.
+        let mut explain_valence_lift: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_rescue_lift: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_pack_tier: std::collections::HashMap<String, f64> = Default::default();
         let mut explain_fallback_rids: std::collections::HashSet<String> = Default::default();
         let mut explain_valence_rids: std::collections::HashSet<String> = Default::default();
         // #149 phase 2: rows admitted by the valid-time universe lane
@@ -2841,6 +2879,9 @@ impl YantrikDB {
                                         lex,
                                     );
                                     result.score += boost;
+                                    if explain_on {
+                                        explain_kw_boost.insert(result.rid.clone(), boost);
+                                    }
                                     result.why_retrieved.push("keyword_match".to_string());
                                 }
                             }
@@ -2927,6 +2968,9 @@ impl YantrikDB {
                                     sim_score,
                                     lex,
                                 );
+                                if explain_on {
+                                    explain_kw_boost.insert(rid.clone(), kw_boost);
+                                }
                                 let mut why =
                                     scoring::build_why(sim_score, recency, decay, row.valence);
                                 why.push("keyword_match".to_string());
@@ -2940,7 +2984,6 @@ impl YantrikDB {
                                 );
                                 let valence_multiplier =
                                     scoring::query_valence_boost(row.valence, query_sentiment);
-
                                 scored.push(RecallResult {
                                     rid: rid.clone(),
                                     memory_type: row.memory_type.clone(),
@@ -3120,6 +3163,9 @@ impl YantrikDB {
                     );
                     let valence_multiplier =
                         scoring::query_valence_boost(row.valence, query_sentiment);
+                    if explain_on {
+                        explain_valence_lift.insert(rid.clone(), valence_lift);
+                    }
 
                     scored.push(RecallResult {
                         rid: rid.clone(),
@@ -3387,6 +3433,9 @@ impl YantrikDB {
                                 );
                                 let valence_multiplier =
                                     scoring::query_valence_boost(row.valence, query_sentiment);
+                                if explain_on {
+                                    explain_rescue_lift.insert(rid.clone(), cold_lift);
+                                }
 
                                 scored.push(RecallResult {
                                     rid: rid.clone(),
@@ -3604,7 +3653,11 @@ impl YantrikDB {
                             * consolidation_factor)
                             .clamp(0.0, 1.0);
                         result.scores.graph_proximity = prox;
-                        result.score *= scoring::graph_mult(evidence);
+                        let graph_factor = scoring::graph_mult(evidence);
+                        result.score *= graph_factor;
+                        if explain_on {
+                            explain_graph_mult.insert(result.rid.clone(), graph_factor);
+                        }
                         if !connecting_entity.is_empty() {
                             result
                                 .why_retrieved
@@ -3730,6 +3783,13 @@ impl YantrikDB {
                             }
                         }
 
+                        if explain_on {
+                            // The graph composite already folded
+                            // graph_mult(prox) into `composite` (via
+                            // adaptive_graph_composite_score).
+                            explain_graph_mult.insert(rid.clone(), scoring::graph_mult(prox));
+                        }
+
                         scored.push(RecallResult {
                             rid: rid.clone(),
                             memory_type: row.memory_type.clone(),
@@ -3796,7 +3856,7 @@ impl YantrikDB {
         // pack_fetch_k, violating filter-first. Full pack event-time
         // support is a follow-up (the #164 v1.1 pack-lane pattern).
         if event_allow.is_none() {
-            let pack_candidates = self.collect_pack_candidates(
+            let (pack_candidates, pack_tiers) = self.collect_pack_candidates(
                 query_embedding,
                 top_k,
                 ts,
@@ -3811,10 +3871,14 @@ impl YantrikDB {
                     source,
                     certainty_min,
                 },
+                explain_on,
             )?;
             if !pack_candidates.is_empty() {
                 tracing::debug!(count = pack_candidates.len(), "merged pack candidates");
                 pack_rids.extend(pack_candidates.iter().map(|r| r.rid.clone()));
+                if explain_on {
+                    explain_pack_tier.extend(pack_tiers);
+                }
                 scored.extend(pack_candidates);
             }
         }
@@ -3991,14 +4055,33 @@ impl YantrikDB {
                     .collect::<Vec<_>>()),
             );
         }
-        apply_lane_agreement(&mut scored, &win_by_rid);
-        crate::engine::lexical::apply_keyword_reserve(&mut scored, &lex_by_rid, top_k);
+        let agreement_mult_by_rid = apply_lane_agreement(&mut scored, &win_by_rid, explain_on);
+        let reserve_delta_by_rid = crate::engine::lexical::apply_keyword_reserve(
+            &mut scored,
+            &lex_by_rid,
+            top_k,
+            explain_on,
+        );
+        // #430: the selective rule already reports every target's
+        // before and after, so the delta is the change it made rather
+        // than a re-derivation of its formula. Only raised rows carry
+        // one; a target the rule left alone means exactly 0.0.
+        let selective_delta_by_rid: std::collections::HashMap<&str, f64> = if explain_on {
+            selective_report
+                .deltas
+                .iter()
+                .filter(|(_, before, after)| after > before)
+                .map(|(rid, before, after)| (rid.as_str(), after - before))
+                .collect()
+        } else {
+            Default::default()
+        };
 
         // Lifecycle eligibility is a result invariant, not a lane concern.
         // Recheck the merged pool so a candidate cannot leak through an older
         // lane that performed its own partial copy of the request filters.
         // The guard is the one taken at step 3.45 (same snapshot).
-        {
+        let representation_mult_by_rid = {
             let cache = lifecycle_cache;
             scored.retain(|result| {
                 pack_rids.contains(&result.rid)
@@ -4006,8 +4089,8 @@ impl YantrikDB {
                         .get(&result.rid)
                         .is_some_and(synthesis_lifecycle_allows)
             });
-            apply_synthesis_representation_preference(&mut scored, &cache, query_text);
-        }
+            apply_synthesis_representation_preference(&mut scored, &cache, query_text, explain_on)
+        };
 
         // Step 4: MMR diversity selection
         //
@@ -4098,16 +4181,84 @@ impl YantrikDB {
                     if crate::engine::selective::is_tagged(r) {
                         lanes.push("selective_match".into());
                     }
-                    crate::types::ExplainPoolRow {
+                    let mut row = crate::types::ExplainPoolRow {
                         rid: r.rid.clone(),
                         score_q: crate::engine::lexical::quantize_score(r.score) / 1e6,
+                        // #430: the full decomposition, from the row
+                        // itself — its final score, the contributions
+                        // adaptive_contributions produced for it at
+                        // admission (the same struct its hit reports),
+                        // the policy factor of its own composite, and
+                        // the lane factors stamped as they were applied.
+                        score: r.score,
                         similarity: r.scores.similarity,
+                        contributions: r.scores.contributions.clone(),
+                        keyword_boost: explain_kw_boost.get(r.rid.as_str()).copied().unwrap_or(0.0),
+                        policy_multiplier: scoring::adaptive_policy_multiplier(
+                            r.scores.similarity,
+                            r.scores.decay,
+                            r.scores.recency,
+                            r.scores.importance,
+                            &learned_weights,
+                        ),
+                        agreement_multiplier: agreement_mult_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        graph_multiplier: explain_graph_mult
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        query_valence_boost: r.scores.valence_multiplier,
+                        valence_lane_lift: explain_valence_lift
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        lexical_rescue_lift: explain_rescue_lift
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        pack_trust_multiplier: explain_pack_tier
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        selective_match_delta: selective_delta_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(0.0),
+                        keyword_reserve_delta: reserve_delta_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(0.0),
+                        representation_multiplier: representation_mult_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        // Filled in just below, once the row exists to
+                        // recompose. Starting from the honest end: a row
+                        // is complete only when its own factors prove it.
+                        contributions_complete: false,
+                        unitemized_lanes: Vec::new(),
                         lex: lex_by_rid.get(r.rid.as_str()).copied(),
                         lanes_admitted: lanes,
                         rank_pre_fusion: pre_rank[i],
                         rank_post_fusion: i,
                         selected: false,
+                    };
+                    // #430: completeness is computed from the row's own
+                    // factors, not asserted from which lanes ran, so a
+                    // future lane that moves a score without stamping
+                    // it flips this to false instead of letting a
+                    // partial breakdown pass for the whole score. Every
+                    // lane in the pipeline stamps today, which is why
+                    // no known lane needs naming here; the pack arm
+                    // stays because a pack row whose tier went missing
+                    // is the one failure this snapshot can attribute.
+                    row.contributions_complete = row.score_recomposes();
+                    if !row.contributions_complete && pack_rids.contains(&row.rid) {
+                        row.unitemized_lanes.push("pack".to_string());
                     }
+                    row
                 })
                 .collect();
 
@@ -4282,14 +4433,23 @@ impl YantrikDB {
                 comparator: "rank_cmp: score quantized at 1e-6 desc, rid asc (every recall-path \
                              selection)"
                     .to_string(),
-                score_algebra: "score = w_sim*similarity*freshness_mult(decay,recency) * \
-                                importance_mult * valence_multiplier, plus additive lane boosts \
-                                (keyword; graph is MULTIPLICATIVE via graph_mult since 2026-08-13) and reserve/claims lifts to cutoff+eps. \
-                                Verified synthesis records may then receive match-only \
-                                axis/granularity multipliers inferred from query text. \
-                                scores.contributions are per-signal DIAGNOSTIC MAGNITUDES on \
-                                these mixed terms and do NOT sum to score — do not derive \
-                                arithmetic from them."
+                score_algebra: "Each pool row itemizes its own score in pipeline order: \
+                                (((((contributions.similarity * policy_multiplier * \
+                                query_valence_boost * valence_lane_lift * \
+                                lexical_rescue_lift * pack_trust_multiplier) + \
+                                keyword_boost) * graph_multiplier + \
+                                selective_match_delta) * agreement_multiplier + \
+                                keyword_reserve_delta) * representation_multiplier. \
+                                contributions.similarity is w_sim*similarity, so the \
+                                innermost product is the adaptive composite with its \
+                                admission lift. contributions_complete says whether \
+                                that formula lands on score for the row, computed at \
+                                the snapshot, and unitemized_lanes names a lane that \
+                                moved the score without a factor when the snapshot \
+                                knows it. The other scores.contributions are \
+                                per-signal DIAGNOSTIC MAGNITUDES on mixed terms and \
+                                do NOT sum to score, so do not derive arithmetic from \
+                                them."
                     .to_string(),
                 query_sentiment,
                 bm25_near_best_fraction,
