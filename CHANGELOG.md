@@ -56,6 +56,14 @@ this file up to date; contributors are welcome to add an entry under
   mode, AND count, trigger or abstention reason, rows matched, the
   reference score, each raised row's score delta, and AND rows it left
   unchanged (listed as `unchanged`).
+- `forget_with_reason`: `YantrikDB::forget_with_reason(rid, reason:
+  Option<&str>)` in the Rust core and `YantrikDB.forget_with_reason(rid,
+  reason)` in the Python binding forget a memory and record the reason
+  on its tombstone (`memories.tombstone_reason`). The reason is stored
+  trimmed, the first recorded reason wins, and a blank reason is
+  rejected. `forget()` now delegates to `forget_with_reason(rid, None)`,
+  and replicated forget ops carry the reason to peers: applying a
+  forget op now writes `tombstone_reason` on the receiving store.
 
 ### Changed
 
