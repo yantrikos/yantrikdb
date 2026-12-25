@@ -704,3 +704,108 @@ fn test_recall_top_k_respected_with_graph_expansion() {
         results.len()
     );
 }
+
+/// #466: the backfill only writes links that are missing or carry a stale
+/// normalized name. The links it leaves behind must be the ones the plain
+/// rule asks for, name by name and record by record.
+#[test]
+fn backfill_links_exactly_what_the_rule_matches() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let texts = [
+        "Alice met Bob in New York about the Data Pipeline",
+        "alice's pipeline is late",
+        "New plans, York is out",
+        "nothing to see here",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        db.record(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &empty_meta(),
+            &vec_seed(i as f32 + 1.0, 8),
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+        )
+        .unwrap();
+    }
+    db.relate("Alice", "New York", "visits", 1.0).unwrap();
+    db.relate("Data Pipeline", "Bob", "owned_by", 1.0).unwrap();
+    let links = || -> Vec<(String, String, Option<String>)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT memory_rid, entity_name, entity_name_norm FROM memory_entities \
+                 ORDER BY 1, 2",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let expected: Vec<(String, String, Option<String>)> = {
+        let conn = db.conn();
+        let mut names = conn.prepare("SELECT name FROM entities").unwrap();
+        let names: Vec<String> = names
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let mut records = conn.prepare("SELECT rid, text FROM memories").unwrap();
+        let records: Vec<(String, String)> = records
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let mut out = Vec::new();
+        for (rid, text) in &records {
+            let tokens = crate::graph::tokenize(text);
+            for name in &names {
+                if crate::graph::entity_matches_text(name, &tokens) {
+                    out.push((rid.clone(), name.clone(), Some(name.to_lowercase())));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    assert!(expected.len() >= 5, "{expected:?}");
+
+    // From nothing.
+    db.conn()
+        .execute("DELETE FROM memory_entities", [])
+        .unwrap();
+    let count = db.backfill_memory_entities().unwrap();
+    assert_eq!(count, expected.len());
+    assert_eq!(links(), expected);
+
+    // One link gone, one with a stale name, the rest untouched.
+    let (rid, name, _) = &expected[0];
+    db.conn()
+        .execute(
+            "DELETE FROM memory_entities WHERE memory_rid = ?1 AND entity_name = ?2",
+            [rid, name],
+        )
+        .unwrap();
+    let (rid, name, _) = &expected[1];
+    db.conn()
+        .execute(
+            "UPDATE memory_entities SET entity_name_norm = NULL \
+             WHERE memory_rid = ?1 AND entity_name = ?2",
+            [rid, name],
+        )
+        .unwrap();
+    assert_eq!(db.backfill_memory_entities().unwrap(), expected.len());
+    assert_eq!(links(), expected);
+
+    // Nothing to do: nothing is written.
+    let before = db.conn().total_changes();
+    assert_eq!(db.backfill_memory_entities().unwrap(), expected.len());
+    assert_eq!(db.conn().total_changes(), before);
+}
