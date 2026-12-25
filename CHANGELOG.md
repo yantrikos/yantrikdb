@@ -105,6 +105,26 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Sync no longer skips changes that arrive late (#465). A peer's position
+  was a time, and a change keeps the time it was made, so one that reached a
+  hub after newer changes was never passed on, with no error. The same could
+  happen on one store with two writers. Changes are now handed out in the
+  order they arrived. `extract_ops_since` with an op id does this too, so
+  existing callers are fixed once the store they read from is upgraded.
+  - New calls that also cover filtered pages: `extract_ops_page`,
+    `get_peer_cursor`, `set_peer_cursor`, `reset_peer_cursors`.
+  - **Upgrade (schema 57):** existing changes are numbered once, and stored
+    peer positions are cleared. The next sync reads each peer from the
+    beginning, skips what is already there and brings in what was missed.
+    Upgrade the stores others read from first; if you did not, call
+    `reset_peer_cursors()` once after they are upgraded.
+  - `sync_bidirectional` and `SyncClient` refuse two stores with the same
+    actor id (a copied file): each would silently ignore the other's changes.
+  - `sync_bidirectional` on encrypted stores sent empty changes that the peer
+    then counted as done. It now sends their contents.
+  - `SyncClient` only ever sent a store's first 1,000 changes, and failed on
+    a correction that carries a new vector. Both are fixed, also towards a
+    peer on 0.30.0.
 - Synced changes now have the same effect whatever order they arrive in.
   They can arrive out of order when a peer was offline while others synced
   through a hub, or when a store fills a gap left by an earlier sync.

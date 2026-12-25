@@ -63,22 +63,128 @@ pub struct SyncStats {
     pub ops_skipped: usize,
 }
 
-/// Extract ops from the oplog since a given cursor.
+/// One page of ops for a peer. See [`extract_ops_page`].
+#[derive(Debug, Clone, Default)]
+pub struct OpsPage {
+    pub ops: Vec<OplogEntry>,
+    /// The last op this call looked at, handed out or left out for
+    /// `exclude_actor`: its HLC and id. Store it and pass the id back next
+    /// time. `None` when there was nothing to look at.
+    pub next: Option<(Vec<u8>, String)>,
+    /// False when this store does not hold the op the caller stopped at. The
+    /// page then starts from the beginning; ops the caller has are skipped.
+    pub cursor_found: bool,
+    /// More ops were already waiting when this page was read.
+    pub has_more: bool,
+}
+
+/// The next ops for a peer, in the order they arrived in this store.
 ///
-/// Cursor semantics:
-/// - **(Some(hlc), Some(op_id))** — compound cursor for exact resumption:
-///   `hlc > since_hlc OR (hlc = since_hlc AND op_id > since_op_id)`.
-///   Use this when you saved both fields from the last op you processed.
-/// - **(Some(hlc), None)** — strict HLC boundary: `hlc > since_hlc`. Returns
-///   ops with strictly greater HLC, dropping any op_id ties at the boundary.
-/// - **(None, Some(op_id))** — resume from a known op by id. Looks up the
-///   op's hlc, then applies the same compound cursor as above so iteration
-///   is loss-free even when op_ids tie at the same HLC.
-/// - **(None, None)** — no cursor; return everything from the start.
+/// `after_op_id` is the last op the peer took from this store, `None` for the
+/// first time. Arrival order is what makes one position per source enough: an
+/// op can only arrive after everything already handed out, however old it is
+/// and whichever way it came (#465).
 ///
-/// Fixes #13: previously, only the (Some, Some) arm filtered. Single-watermark
-/// callers silently received the entire oplog because the `_` arm built SQL
-/// with no boundary clause.
+/// The position is an op id rather than a number, so a store restored from a
+/// backup cannot be asked for a number it is about to use again.
+///
+/// Fails if a payload cannot be read. An op handed out with an empty payload
+/// would be stored by the peer as done and never asked for again.
+pub fn extract_ops_page(
+    conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    after_op_id: Option<&str>,
+    exclude_actor: Option<&str>,
+    limit: usize,
+) -> Result<OpsPage> {
+    let after: Option<i64> = match after_op_id {
+        Some(op_id) => conn
+            .query_row(
+                "SELECT seq FROM oplog_seq WHERE op_id = ?1",
+                params![op_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let cursor_found = after_op_id.is_none() || after.is_some();
+    let after = after.unwrap_or(0);
+    // Ops that arrive from here on have a higher seq and are for the next call.
+    let last: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM oplog_seq", [], |row| {
+        row.get(0)
+    })?;
+
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {OP_COLUMNS}, s.seq \
+         FROM oplog_seq s CROSS JOIN oplog o ON o.op_id = s.op_id \
+         WHERE s.seq > ?1 AND s.seq <= ?2 AND (?3 IS NULL OR s.origin_actor != ?3) \
+         ORDER BY s.seq LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(params![after, last, exclude_actor, limit as i64], |row| {
+        let (op, payload) = read_op(row)?;
+        Ok((op, payload, row.get::<_, i64>(10)?))
+    })?;
+    let mut ops = Vec::new();
+    let mut reached = last;
+    for row in rows {
+        let (mut op, payload, seq) = row?;
+        op.payload = serde_json::from_str(&decode_oplog_payload_with(enc, &payload)?)?;
+        ops.push(op);
+        if ops.len() == limit {
+            reached = seq;
+        }
+    }
+    let next = if reached > after {
+        conn.query_row(
+            "SELECT o.hlc, o.op_id FROM oplog_seq s CROSS JOIN oplog o ON o.op_id = s.op_id \
+             WHERE s.seq = ?1",
+            params![reached],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(OpsPage {
+        ops,
+        next,
+        cursor_found,
+        has_more: reached < last,
+    })
+}
+
+const OP_COLUMNS: &str = "o.op_id, o.op_type, o.timestamp, o.target_rid, o.payload, \
+     o.actor_id, o.hlc, o.embedding_hash, o.origin_actor, o.embedding";
+
+/// A row selected as [`OP_COLUMNS`], and its payload as stored.
+fn read_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<(OplogEntry, String)> {
+    Ok((
+        OplogEntry {
+            op_id: row.get(0)?,
+            op_type: row.get(1)?,
+            timestamp: row.get(2)?,
+            target_rid: row.get(3)?,
+            payload: serde_json::Value::Null,
+            actor_id: row.get(5)?,
+            hlc: row.get(6)?,
+            embedding_hash: row.get(7)?,
+            origin_actor: row.get(8)?,
+            embedding: row.get(9)?,
+        },
+        row.get(4)?,
+    ))
+}
+
+/// Extract ops from the oplog since a given cursor. Prefer
+/// [`extract_ops_page`], which also says where to go on from.
+///
+/// - **`since_op_id` given** — the ops that arrived in this store after that
+///   op, in arrival order. `since_hlc` is not used. From the beginning when
+///   this store does not hold the op. (Before v57 the position was the op's
+///   HLC, which skipped ops that arrived late: #465.)
+/// - **neither** — every op, in arrival order.
+/// - **only `since_hlc`** — ops with a strictly greater HLC, in HLC order. Not
+///   a safe position to sync from: an op that arrives late is never returned.
 pub fn extract_ops_since(
     conn: &Connection,
     since_hlc: Option<&[u8]>,
@@ -105,128 +211,37 @@ pub fn extract_ops_since_enc(
     exclude_actor: Option<&str>,
     limit: usize,
 ) -> Result<Vec<OplogEntry>> {
-    // Exclude engine-internal materialization op_types — those exist
-    // only to deflect work off the foreground request path on the local
-    // node (Phase 4.3) and have no cross-node replication semantics.
-    // Each node generates its own materialization queue from its own
-    // user-data ops; replicating these would double-do work and was
-    // never the cluster sync contract. The `materialize_` prefix is a
-    // soft namespace for future siblings (saga task 3 follow-ons).
-    let select_cols = "SELECT op_id, op_type, timestamp, target_rid, payload, \
-                       actor_id, hlc, embedding_hash, origin_actor, embedding \
-                       FROM oplog \
-                       WHERE hlc IS NOT NULL \
-                         AND op_type NOT LIKE 'materialize\\_%' ESCAPE '\\'";
-
-    let (sql, param_values) = match (since_hlc, since_op_id) {
-        (Some(hlc), Some(op_id)) => {
-            // Exact compound cursor: skip ops at-or-before (hlc, op_id).
-            let mut sql = format!(
-                "{select_cols} \
-                 AND ((hlc > ?1) OR (hlc = ?1 AND op_id > ?2))"
-            );
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
-                vec![Box::new(hlc.to_vec()), Box::new(op_id.to_string())];
-
-            if let Some(actor) = exclude_actor {
-                sql.push_str(" AND origin_actor != ?3");
-                params.push(Box::new(actor.to_string()));
-            }
-
-            sql.push_str(" ORDER BY hlc, op_id");
-            sql.push_str(&format!(" LIMIT {limit}"));
-            (sql, params)
-        }
-        (Some(hlc), None) => {
-            // HLC-only watermark: strictly greater. May skip op_id ties at
-            // the boundary HLC; pass the matching op_id too if you need
-            // exact dedup.
-            let mut sql = format!("{select_cols} AND hlc > ?1");
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(hlc.to_vec())];
-
-            if let Some(actor) = exclude_actor {
-                sql.push_str(" AND origin_actor != ?2");
-                params.push(Box::new(actor.to_string()));
-            }
-
-            sql.push_str(" ORDER BY hlc, op_id");
-            sql.push_str(&format!(" LIMIT {limit}"));
-            (sql, params)
-        }
-        (None, Some(op_id)) => {
-            // op_id-only watermark: look up the op's hlc inline, then apply
-            // the compound cursor so we don't lose op_id-ties at the same
-            // HLC. Subquery is constant — SQLite plans it once.
-            let mut sql = format!(
-                "{select_cols} \
-                 AND ((hlc > (SELECT hlc FROM oplog WHERE op_id = ?1)) \
-                   OR (hlc = (SELECT hlc FROM oplog WHERE op_id = ?1) \
-                       AND op_id > ?1))"
-            );
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
-                vec![Box::new(op_id.to_string())];
-
-            if let Some(actor) = exclude_actor {
-                sql.push_str(" AND origin_actor != ?2");
-                params.push(Box::new(actor.to_string()));
-            }
-
-            sql.push_str(" ORDER BY hlc, op_id");
-            sql.push_str(&format!(" LIMIT {limit}"));
-            (sql, params)
-        }
-        (None, None) => {
-            // No cursor — full scan from the start of the log.
-            let mut sql = String::from(select_cols);
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![];
-
-            if let Some(actor) = exclude_actor {
-                sql.push_str(" AND origin_actor != ?1");
-                params.push(Box::new(actor.to_string()));
-            }
-
-            sql.push_str(" ORDER BY hlc, op_id");
-            sql.push_str(&format!(" LIMIT {limit}"));
-            (sql, params)
-        }
-    };
-
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-
-    let mut stmt = conn.prepare(&sql)?;
-    let entries = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            let payload_str: String = row.get("payload")?;
-            // 0.13.2: oplog payloads are sealed on encrypted databases.
-            // Unsealing here matters for CORRECTNESS as much as for
-            // readability — the parse below falls back to `{}`, so a
-            // sealed row read raw would replicate an EMPTY payload and
-            // lose the record silently. `enc` is None on plaintext
-            // databases and the row passes through unchanged.
-            let payload_str = match enc {
-                Some(e) => decode_oplog_payload_with(Some(e), &payload_str)
-                    .unwrap_or_else(|_| payload_str.clone()),
-                None => payload_str,
-            };
-            let payload: serde_json::Value =
-                serde_json::from_str(&payload_str).unwrap_or(serde_json::json!({}));
-
-            Ok(OplogEntry {
-                op_id: row.get("op_id")?,
-                op_type: row.get("op_type")?,
-                timestamp: row.get("timestamp")?,
-                target_rid: row.get("target_rid")?,
-                payload,
-                actor_id: row.get("actor_id")?,
-                hlc: row.get("hlc")?,
-                embedding_hash: row.get("embedding_hash")?,
-                origin_actor: row.get("origin_actor")?,
-                embedding: row.get("embedding")?,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
+    // oplog_seq holds exactly the ops that replicate: not the engine's own
+    // materialization queue (`materialize_*`), which each node fills for
+    // itself, nor rows without an HLC.
+    let (after, position, order): (_, Box<dyn rusqlite::types::ToSql>, _) =
+        match (since_hlc, since_op_id) {
+            (Some(hlc), None) => ("o.hlc > ?1", Box::new(hlc.to_vec()), "o.hlc, o.op_id"),
+            (_, op_id) => (
+                "s.seq > COALESCE((SELECT seq FROM oplog_seq WHERE op_id = ?1), 0)",
+                Box::new(op_id.map(str::to_string)),
+                "s.seq",
+            ),
+        };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OP_COLUMNS} FROM oplog_seq s CROSS JOIN oplog o ON o.op_id = s.op_id \
+         WHERE {after} AND (?2 IS NULL OR s.origin_actor != ?2) \
+         ORDER BY {order} LIMIT ?3"
+    ))?;
+    let rows = stmt.query_map(params![position, exclude_actor, limit as i64], read_op)?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (mut op, payload) = row?;
+        // 0.13.2: oplog payloads are sealed on encrypted databases, and a
+        // sealed one read without the key becomes an EMPTY payload here.
+        // Kept for existing callers; `extract_ops_page` fails instead.
+        let payload = match enc {
+            Some(e) => decode_oplog_payload_with(Some(e), &payload).unwrap_or(payload),
+            None => payload,
+        };
+        op.payload = serde_json::from_str(&payload).unwrap_or(serde_json::json!({}));
+        entries.push(op);
+    }
     Ok(entries)
 }
 
@@ -351,12 +366,14 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
 
         // Insert the op into our local oplog
         let payload_str = serde_json::to_string(&op.payload)?;
-        db.conn().execute(
-            "INSERT OR IGNORE INTO oplog \
+        db.conn()
+            .prepare_cached(
+                "INSERT OR IGNORE INTO oplog \
              (op_id, op_type, timestamp, target_rid, payload, \
               actor_id, hlc, embedding_hash, origin_actor, applied, embedding) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
-            params![
+            )?
+            .execute(params![
                 op.op_id,
                 op.op_type,
                 op.timestamp,
@@ -367,8 +384,7 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
                 op.embedding_hash,
                 op.origin_actor,
                 op.embedding,
-            ],
-        )?;
+            ])?;
 
         applied += 1;
     }
@@ -476,30 +492,13 @@ impl OplogEntry {
 fn held_ops(db: &YantrikDB, target: &str, op_types: &[&str]) -> Result<Vec<OplogEntry>> {
     let rows = {
         let conn = db.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT op_id, op_type, timestamp, target_rid, payload, actor_id, hlc, \
-                    embedding_hash, origin_actor, embedding \
-             FROM oplog WHERE target_rid = ?1 AND hlc IS NOT NULL \
-               AND op_type IN (SELECT value FROM json_each(?2)) \
-             ORDER BY hlc, op_id",
-        )?;
-        let rows = stmt.query_map(params![target, serde_json::to_string(op_types)?], |row| {
-            Ok((
-                OplogEntry {
-                    op_id: row.get(0)?,
-                    op_type: row.get(1)?,
-                    timestamp: row.get(2)?,
-                    target_rid: row.get(3)?,
-                    payload: serde_json::Value::Null,
-                    actor_id: row.get(5)?,
-                    hlc: row.get(6)?,
-                    embedding_hash: row.get(7)?,
-                    origin_actor: row.get(8)?,
-                    embedding: row.get(9)?,
-                },
-                row.get::<_, String>(4)?,
-            ))
-        })?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {OP_COLUMNS} \
+             FROM oplog o WHERE o.target_rid = ?1 AND o.hlc IS NOT NULL \
+               AND o.op_type IN (SELECT value FROM json_each(?2)) \
+             ORDER BY o.hlc, o.op_id"
+        ))?;
+        let rows = stmt.query_map(params![target, serde_json::to_string(op_types)?], read_op)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     rows.into_iter()
@@ -2033,23 +2032,63 @@ pub fn get_peer_watermark(
     }
 }
 
-/// Update the watermark for a specific peer.
+/// Update the watermark for a specific peer. It is kept as a position the peer
+/// may have skipped ops before; [`set_peer_cursor`] is for one it has not.
 pub fn set_peer_watermark(
     conn: &Connection,
     peer_actor: &str,
     hlc: &[u8],
     op_id: &str,
 ) -> Result<()> {
-    let ts = crate::time::now_secs();
+    store_position(conn, peer_actor, hlc, op_id, "hlc")
+}
 
+/// The op to go on after when reading `peer_actor` with [`extract_ops_page`].
+///
+/// `None` also when the stored position came from a peer that hands out ops in
+/// HLC order: it may have skipped some, so read that peer from the beginning
+/// once it can hand them out in arrival order.
+pub fn get_peer_cursor(conn: &Connection, peer_actor: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT last_synced_op_id FROM sync_peers \
+             WHERE peer_actor = ?1 AND cursor_kind = 'arrival'",
+            params![peer_actor],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Remember [`OpsPage::next`] after applying the page.
+pub fn set_peer_cursor(conn: &Connection, peer_actor: &str, hlc: &[u8], op_id: &str) -> Result<()> {
+    store_position(conn, peer_actor, hlc, op_id, "arrival")
+}
+
+/// Forget how far this store has read a peer, or every peer, so the next sync
+/// reads it from the beginning. Ops already here are skipped. Returns how many
+/// positions were dropped.
+pub fn reset_peer_cursors(conn: &Connection, peer_actor: Option<&str>) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM sync_peers WHERE ?1 IS NULL OR peer_actor = ?1",
+        params![peer_actor],
+    )?)
+}
+
+fn store_position(
+    conn: &Connection,
+    peer_actor: &str,
+    hlc: &[u8],
+    op_id: &str,
+    kind: &str,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO sync_peers (peer_actor, last_synced_hlc, last_synced_op_id, last_sync_time) \
-         VALUES (?1, ?2, ?3, ?4) \
+        "INSERT INTO sync_peers \
+         (peer_actor, last_synced_hlc, last_synced_op_id, last_sync_time, cursor_kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(peer_actor) DO UPDATE SET \
-         last_synced_hlc = ?2, last_synced_op_id = ?3, last_sync_time = ?4",
-        params![peer_actor, hlc, op_id, ts],
+         last_synced_hlc = ?2, last_synced_op_id = ?3, last_sync_time = ?4, cursor_kind = ?5",
+        params![peer_actor, hlc, op_id, crate::time::now_secs(), kind],
     )?;
-
     Ok(())
 }
 
