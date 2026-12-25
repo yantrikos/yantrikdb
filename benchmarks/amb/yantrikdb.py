@@ -498,7 +498,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         if _THINK:
             for key, db in self._dbs.items():
                 t0 = time.perf_counter()
-                r = db.think()
+                r = db.think({"run_consolidation": True})
                 logger.info(
                     "think() on %s: %.1fs consolidations=%s conflicts=%s patterns=%s",
                     key or "(shared)", time.perf_counter() - t0,

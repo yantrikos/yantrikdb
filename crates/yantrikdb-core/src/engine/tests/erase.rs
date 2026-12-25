@@ -365,8 +365,16 @@ fn use_everything(db: &YantrikDB) -> (Vec<&'static str>, Vec<String>) {
 
     settle(db);
     db.auto_relate(false, 10_000).unwrap();
-    db.think(&ThinkConfig::default()).unwrap();
-    db.run_maintenance_cycle(&Default::default()).unwrap();
+    db.think(&ThinkConfig {
+        run_consolidation: true,
+        ..ThinkConfig::default()
+    })
+    .unwrap();
+    db.run_maintenance_cycle(&crate::MaintenanceCycleConfig {
+        run_consolidation: true,
+        ..Default::default()
+    })
+    .unwrap();
     settle(db);
 
     let words = vec![

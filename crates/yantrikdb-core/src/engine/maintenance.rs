@@ -31,9 +31,13 @@ use super::{now, YantrikDB};
 /// artifact repair) are opt-in so a routine cycle stays cheap and safe.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MaintenanceCycleConfig {
-    /// Run the cognition loop (consolidation, conflict scan, trigger expiry,
-    /// pattern mining) via [`YantrikDB::think`].
+    /// Run the cognition loop (conflict scan, trigger evaluation and expiry,
+    /// learning) via [`YantrikDB::think`].
     pub run_think: bool,
+    /// Let that loop also merge similar memories. Off by default, see
+    /// [`ThinkConfig::run_consolidation`]. Without `run_think` it does
+    /// nothing.
+    pub run_consolidation: bool,
     /// Burn down open conflicts (newer-supersedes; ambiguous → operator).
     pub burn_down_conflicts: bool,
     /// Bound the pending-trigger backlog.
@@ -69,6 +73,7 @@ impl Default for MaintenanceCycleConfig {
     fn default() -> Self {
         Self {
             run_think: true,
+            run_consolidation: false,
             burn_down_conflicts: true,
             prune_triggers: true,
             max_pending_triggers: 64,
@@ -228,11 +233,15 @@ impl YantrikDB {
             ..Default::default()
         };
 
-        // Detect first: consolidation + conflict scan + trigger expiry.
+        // Detect first: conflict scan + trigger expiry, and consolidation if
+        // the caller asked for it.
         // No dry form exists for think (consolidation writes, conflict scan
         // writes conflict rows), so in preview it is skipped outright.
         if config.run_think && !config.dry_run {
-            match self.think(&ThinkConfig::default()) {
+            match self.think(&ThinkConfig {
+                run_consolidation: config.run_consolidation,
+                ..ThinkConfig::default()
+            }) {
                 Ok(tr) => {
                     report.think_consolidations = Some(tr.consolidation_count);
                     report.think_conflicts_found = Some(tr.conflicts_found);

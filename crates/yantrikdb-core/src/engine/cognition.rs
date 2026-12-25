@@ -174,10 +174,15 @@ impl YantrikDB {
                 config.max_triggers,
             )?
         );
-        run_check!(
-            "consolidation",
-            crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
-        );
+        // "Ready to consolidate" is only news to a caller that consolidates.
+        // With the pass off nothing would ever clear it, and it would sit at
+        // full urgency forever.
+        if config.run_consolidation {
+            run_check!(
+                "consolidation",
+                crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
+            );
+        }
         run_check!(
             "conflict_escalation",
             crate::triggers::check_conflict_escalation(self)?

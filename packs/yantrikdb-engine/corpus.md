@@ -4,15 +4,19 @@ Every fact below is checked against the source tree at schema v38
 (v0.10.1). Each `## ` block becomes one record. Blocks are written to
 stand alone, because retrieval serves one record at a time.
 
-## YantrikDB deletion is tombstoning, never a hard DELETE
+## YantrikDB deletion erases the content and keeps an empty tombstone row
 
-`forget(rid)` in YantrikDB does not remove the row. It sets
+`forget(rid)` in YantrikDB does not remove the row. Since 0.31 it erases
+the content for good (text, metadata, vectors, revisions, and names and
+claims only that memory had) and there is no undo;
+`forget(rid, erase=False)` keeps the text, as every version before 0.31
+did. Either way it sets
 `consolidation_status = 'tombstoned'`, removes the rid from the vector
 index, unlinks it from the graph index, drops it from the scoring cache,
 and marks any record_links as `broken_source_forgotten` or
 `broken_target_forgotten`. There is no hard `DELETE` of a memory row
-anywhere in the engine. A forgotten memory still occupies space in the
-database file.
+anywhere in the engine: the empty row stays as the record that the memory
+was forgotten, so that syncing cannot bring it back.
 
 _cite: crates/yantrikdb-core/src/engine/lifecycle.rs:555-645_
 
@@ -514,14 +518,16 @@ Use it when the traits should reflect the corpus; use
 ## run_maintenance_cycle is the sleep cycle, and the engine does not schedule it
 
 `run_maintenance_cycle()` runs one hygiene pass and returns a JSON
-**string** summarising what it did — consolidations, conflicts found,
-triggers expired, entities linked, relations upserted.
+**string** summarising what it did — conflicts found, triggers expired,
+entities linked, relations upserted, and consolidations if asked for.
 
 The engine owns no timer. A host schedules this; nothing runs it
 automatically, so a database that is never maintained simply accumulates.
 
 The heavier corpus-rewriting passes are opt-in and off by default:
-`split_oversized=False` and `repair_artifacts=False`. Everything else —
+`split_oversized=False` and `repair_artifacts=False`. So is merging
+similar memories, `run_consolidation=False` since 0.31, here and in
+`think()`. Everything else —
 think, conflict burn-down, trigger pruning, importance recalibration,
 entity backfill, auto-relate — runs unless switched off.
 
