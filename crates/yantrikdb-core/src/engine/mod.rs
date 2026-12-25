@@ -128,8 +128,9 @@ use crate::schema::{
     MIGRATE_V41_TO_V42, MIGRATE_V42_TO_V43, MIGRATE_V44_TO_V45, MIGRATE_V45_TO_V46,
     MIGRATE_V46_TO_V47, MIGRATE_V47_TO_V48, MIGRATE_V48_TO_V49, MIGRATE_V49_TO_V50,
     MIGRATE_V4_TO_V5, MIGRATE_V50_TO_V51, MIGRATE_V51_TO_V52, MIGRATE_V52_TO_V53,
-    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V55_TO_V56, MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7,
-    MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10, SCHEMA_SQL, SCHEMA_VERSION,
+    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V55_TO_V56, MIGRATE_V56_TO_V57,
+    MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7, MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10,
+    SCHEMA_SQL, SCHEMA_VERSION,
 };
 use crate::types::*;
 
@@ -1027,6 +1028,7 @@ impl YantrikDB {
             (53, MIGRATE_V53_TO_V54),
             (54, MIGRATE_V54_TO_V55),
             (55, MIGRATE_V55_TO_V56),
+            (56, MIGRATE_V56_TO_V57),
         ];
         if let Some(v) = existing_version {
             for &(from_v, sql) in migrations {
@@ -1040,6 +1042,17 @@ impl YantrikDB {
         }
 
         at("schema_sql", conn.execute_batch(SCHEMA_SQL))?;
+
+        // v57 (#465). Before the version stamp: if this is interrupted, the
+        // next open does it again, which changes nothing already done.
+        if existing_version.is_some_and(|v| v < 57) {
+            let tx = at("number_existing_ops", conn.unchecked_transaction())?;
+            at(
+                "number_existing_ops",
+                tx.execute_batch(crate::schema::NUMBER_EXISTING_OPS),
+            )?;
+            at("number_existing_ops", tx.commit())?;
+        }
 
         // **v49 entity_name_norm backfill — Rust, not SQL.** The reviewer
         // finding behind v49: `recall_thread` resolved requested entity

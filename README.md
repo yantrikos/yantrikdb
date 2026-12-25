@@ -565,7 +565,7 @@ namespace-scoped but remains linkable and must not be treated as anonymized.
 | **Temporal** | `stale`, `upcoming` |
 | **Procedural** | `record_procedural`, `surface_procedural`, `reinforce_procedural` |
 | **Lifecycle** | `archive`, `hydrate`, `decay`, `evict`, `list_memories`, `stats` |
-| **Sync** | `extract_ops_since`, `apply_ops`, `get_peer_watermark`, `set_peer_watermark` |
+| **Sync** | `extract_ops_page`, `apply_ops`, `get_peer_cursor`, `set_peer_cursor`, `reset_peer_cursors`, `extract_ops_since`, `get_peer_watermark`, `set_peer_watermark` |
 | **Maintenance** | `rebuild_vec_index`, `rebuild_graph_index`, `learned_weights` |
 
 ## Technical Decisions

@@ -26,7 +26,7 @@
 // v52 adds token_case_stats, the store's own lexicon for entity admission.
 // v56 adds memories.fact_key (named facts, base::fact_key) and its partial
 // lookup index.
-pub const SCHEMA_VERSION: i32 = 56;
+pub const SCHEMA_VERSION: i32 = 57;
 
 pub const SCHEMA_SQL: &str = "
 -- Memory records: the source of truth
@@ -959,12 +959,35 @@ CREATE INDEX IF NOT EXISTS idx_record_links_target
 CREATE INDEX IF NOT EXISTS idx_record_links_target_sel
     ON record_links(target_rid, link_type, selection_state, status);
 
+-- v57 (#465): the order ops arrived in THIS store, which is the order they
+-- are handed to peers in. An op keeps its maker's HLC, so one that reaches a
+-- hub late sorts before ops the hub has already passed on. Filled by the
+-- trigger, inside the transaction that inserts the op: SQLite has one writer
+-- at a time, so a higher seq is never visible before a lower one.
+-- AUTOINCREMENT: a number is never used twice. Kept apart from oplog because
+-- VACUUM may renumber the rowids of a table with a TEXT primary key.
+CREATE TABLE IF NOT EXISTS oplog_seq (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id        TEXT NOT NULL UNIQUE,
+    origin_actor TEXT NOT NULL
+);
+-- Local-only ops (materialize_*) and rows without an HLC never replicate.
+CREATE TRIGGER IF NOT EXISTS oplog_seq_assign AFTER INSERT ON oplog
+WHEN NEW.hlc IS NOT NULL AND NEW.op_type NOT LIKE 'materialize\\_%' ESCAPE '\\'
+BEGIN
+    INSERT OR IGNORE INTO oplog_seq (op_id, origin_actor)
+    VALUES (NEW.op_id, NEW.origin_actor);
+END;
+
 -- Peer tracking for delta sync
 CREATE TABLE IF NOT EXISTS sync_peers (
     peer_actor TEXT PRIMARY KEY,
     last_synced_hlc BLOB NOT NULL,
     last_synced_op_id TEXT NOT NULL,
-    last_sync_time REAL NOT NULL
+    last_sync_time REAL NOT NULL,
+    -- v57 (#465): 'arrival' when the peer handed out ops in arrival order up
+    -- to this op; 'hlc' when it may have skipped some.
+    cursor_kind TEXT NOT NULL DEFAULT 'hlc'
 );
 
 -- Consolidation membership (set-union CRDT)
@@ -3437,4 +3460,26 @@ pub const MIGRATE_V55_TO_V56: &str = "
 ALTER TABLE memories ADD COLUMN fact_key TEXT;
 CREATE INDEX IF NOT EXISTS idx_memories_fact_key
     ON memories(namespace, fact_key) WHERE fact_key IS NOT NULL;
+";
+
+pub const MIGRATE_V56_TO_V57: &str = "
+-- v57 (#465): sync hands out ops in arrival order (oplog_seq). The table, its
+-- trigger and the numbering of existing ops are in SCHEMA_SQL and
+-- [`NUMBER_EXISTING_OPS`].
+ALTER TABLE sync_peers ADD COLUMN cursor_kind TEXT NOT NULL DEFAULT 'hlc';
+";
+
+/// v57 (#465), run once after `SCHEMA_SQL` on a store from before v57, in one
+/// transaction.
+///
+/// Existing ops are numbered in the order the old protocol handed them out, so
+/// a peer that still holds an old position goes on from the same place. This
+/// store's own positions are dropped: it asks each peer for everything once
+/// more and skips what it has, which brings in whatever the old order skipped.
+pub const NUMBER_EXISTING_OPS: &str = "
+INSERT OR IGNORE INTO oplog_seq (op_id, origin_actor)
+    SELECT op_id, origin_actor FROM oplog
+    WHERE hlc IS NOT NULL AND op_type NOT LIKE 'materialize\\_%' ESCAPE '\\'
+    ORDER BY hlc, op_id;
+DELETE FROM sync_peers;
 ";
