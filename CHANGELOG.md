@@ -105,13 +105,23 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
-- Syncing no longer slows down with the square of the store (#466). After
+- Syncing into a store that already holds a lot is much faster (#466). After
   every batch of synced changes, every known entity name was split and
   compared against every active memory, and every existing link was written
   again. Names are now looked up by their first word and only missing links
   are written, with the same links as before. On a store of about 9,500
   memories and 11,200 entities the step took 0.5 s instead of 29 s.
   `backfill_memory_entities` and maintenance use the same code.
+- The credential vault no longer replaces its key when the key cannot be
+  read (#460). A failed read counted as "no key yet", so
+  `vault_encryption` and `set_passphrase` could write a new key over the
+  old one and leave every stored credential unreadable. They now return the
+  error and change nothing. Also fixed:
+  - `set_passphrase` and `remove_pin` write all their rows or none; stopping
+    halfway through a passphrase change left a vault no passphrase opened;
+  - two programs opening a new vault at the same moment get the same key;
+  - `is_protected` and `has_pin` report true, and `verify_pin` false, when
+    the wrapped key is there but cannot be read.
 - **Explain pool rows carry their score and its breakdown (#430).** A
   pool row in `recall_text(..., explain=True)` / `recall_explained`
   exposed only the quantized `score_q` and no contributions, so the
