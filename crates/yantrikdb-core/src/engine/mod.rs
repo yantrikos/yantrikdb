@@ -68,7 +68,7 @@ mod replay_engine;
 mod rerank;
 mod reservation;
 mod sanitize;
-mod savepoint;
+pub(crate) mod savepoint;
 mod schema_induction_engine;
 mod selective;
 mod session;
