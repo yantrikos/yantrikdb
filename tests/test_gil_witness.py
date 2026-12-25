@@ -665,6 +665,10 @@ RELEASES = {
     "apply_ops": lambda db, c: db.apply_ops(c["ops"]),
     "get_peer_watermark": lambda db, c: db.get_peer_watermark("peer_1"),
     "set_peer_watermark": lambda db, c: db.set_peer_watermark("peer_1", b"\x00" * 16, "op-1"),
+    "extract_ops_page": lambda db, c: db.extract_ops_page(limit=20),
+    "get_peer_cursor": lambda db, c: db.get_peer_cursor("peer_1"),
+    "set_peer_cursor": lambda db, c: db.set_peer_cursor("peer_1", b"\x00" * 16, "op-1"),
+    "reset_peer_cursors": lambda db, c: db.reset_peer_cursors("peer_1"),
     # maintenance
     "rebuild_vec_index": lambda db, c: db.rebuild_vec_index(),
     "rebuild_graph_index": lambda db, c: db.rebuild_graph_index(),
