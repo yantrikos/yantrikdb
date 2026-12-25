@@ -141,6 +141,14 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- A consolidated summary that lost a conflict took every memory behind it out
+  of recall, also those the conflict was not about (#472). Now only the
+  memories that state the losing claim go with it, and the others come back
+  with the importance they had. Those the winning summary was made from too
+  stay behind it. A summary made from a memory that loses is undone in the
+  same way, because it would go on repeating it. The upgrade brings back what
+  was hidden like this before. Memories that lose a conflict now have the
+  tombstone reason `conflict_lost`; it was empty.
 - Syncing into a store that already holds a lot is much faster (#466). After
   every batch of synced changes, every known entity name was split and
   compared against every active memory, and every existing link was written
