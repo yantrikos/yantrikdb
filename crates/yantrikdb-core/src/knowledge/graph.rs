@@ -85,6 +85,91 @@ pub fn entity_matches_text(entity: &str, text_tokens: &[String]) -> bool {
     }
 }
 
+/// Many entity names, ready to be looked up in many texts.
+///
+/// [`entity_matches_text`] answers for one name and splits it again on every
+/// call, so matching E names against M memories cost E x M name splits (#466).
+/// Here each name is split once and filed under its first word, and a text only
+/// meets the names whose first word it contains. The rule is the same: the
+/// name's words, whole and next to each other.
+pub(crate) struct EntityMatcher<'a> {
+    by_first_word: std::collections::HashMap<String, Vec<(usize, Vec<String>)>>,
+    names: &'a [String],
+}
+
+impl<'a> EntityMatcher<'a> {
+    pub(crate) fn new(names: &'a [String]) -> Self {
+        let mut by_first_word: std::collections::HashMap<_, Vec<_>> =
+            std::collections::HashMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let mut words = tokenize(name).into_iter();
+            if let Some(first) = words.next() {
+                by_first_word
+                    .entry(first)
+                    .or_default()
+                    .push((i, words.collect()));
+            }
+        }
+        Self {
+            by_first_word,
+            names,
+        }
+    }
+
+    /// The names found in `text_tokens`, each once, in the order given to
+    /// [`EntityMatcher::new`].
+    pub(crate) fn matches(&self, text_tokens: &[String]) -> Vec<&'a str> {
+        let mut found = std::collections::BTreeSet::new();
+        for (at, word) in text_tokens.iter().enumerate() {
+            for (i, rest) in self.by_first_word.get(word).into_iter().flatten() {
+                if text_tokens[at + 1..].starts_with(rest) {
+                    found.insert(*i);
+                }
+            }
+        }
+        found.into_iter().map(|i| self.names[i].as_str()).collect()
+    }
+}
+
+#[cfg(test)]
+mod entity_matcher_tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    /// The matcher must answer exactly as `entity_matches_text` does, name by
+    /// name. A small vocabulary makes overlaps, repeats and prefixes common.
+    #[test]
+    fn agrees_with_entity_matches_text() {
+        let words = [
+            "a", "b", "Ab", "new", "New", "York", "O'Brien", "é", "É", "--", "", "v1.2", "İ",
+        ];
+        let mut rng = StdRng::seed_from_u64(466);
+        let mut phrase = |max: usize| {
+            let n = rng.gen_range(0..=max);
+            (0..n)
+                .map(|_| words[rng.gen_range(0..words.len())])
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut hits = 0;
+        for _ in 0..400 {
+            let names: Vec<String> = (0..12).map(|_| phrase(3)).collect();
+            let matcher = EntityMatcher::new(&names);
+            for _ in 0..5 {
+                let tokens = tokenize(&phrase(9));
+                let expected: Vec<&str> = names
+                    .iter()
+                    .filter(|n| entity_matches_text(n, &tokens))
+                    .map(String::as_str)
+                    .collect();
+                hits += expected.len();
+                assert_eq!(matcher.matches(&tokens), expected, "{names:?} {tokens:?}");
+            }
+        }
+        assert!(hits > 1000, "too few matches to mean anything: {hits}");
+    }
+}
+
 // ── Heuristic proper-noun extraction ──
 
 /// English function/pronoun/auxiliary words that should be stripped from the

@@ -295,14 +295,13 @@ impl GraphIndex {
     pub fn link_memory(&mut self, rid: &str, entity_name: &str) {
         let eid = self.ensure_entity(entity_name, "unknown", 0);
 
+        // The two maps are always written together, so one look answers for
+        // both. The entity's own list can hold most of the store's records:
+        // searching it for every link made linking quadratic (#466).
         let entities = self.memory_to_entities.entry(rid.to_string()).or_default();
         if !entities.contains(&eid) {
             entities.push(eid);
-        }
-
-        let memories = &mut self.entity_to_memories[eid as usize];
-        if !memories.contains(&rid.to_string()) {
-            memories.push(rid.to_string());
+            self.entity_to_memories[eid as usize].push(rid.to_string());
         }
     }
 

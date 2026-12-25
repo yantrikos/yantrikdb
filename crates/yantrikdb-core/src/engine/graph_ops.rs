@@ -761,15 +761,13 @@ impl YantrikDB {
         }
         let mut candidates = Vec::new();
 
+        let matcher = crate::graph::EntityMatcher::new(&entities);
         for (rid, text) in &memories {
-            let text_tokens = crate::graph::tokenize(text);
-            for entity in &entities {
-                if crate::graph::entity_matches_text(entity, &text_tokens) {
-                    candidates.push(LinkCandidate {
-                        rid: rid.clone(),
-                        entity: entity.clone(),
-                    });
-                }
+            for entity in matcher.matches(&crate::graph::tokenize(text)) {
+                candidates.push(LinkCandidate {
+                    rid: rid.clone(),
+                    entity: entity.to_string(),
+                });
             }
         }
 
@@ -779,20 +777,36 @@ impl YantrikDB {
             return Ok(0);
         }
 
-        // Phase 3: Lock conn, do INSERT OR IGNORE for each link, drop conn
+        // Phase 3: Lock conn, write the links that are missing (or carry a
+        // stale normalized name), drop conn. Nearly all of them are already
+        // there on a store that is only catching up, so look before writing,
+        // and write in one transaction rather than one per link.
         {
             let conn = self.conn.lock();
-            for c in &candidates {
-                conn.execute(
-                    "INSERT OR IGNORE INTO memory_entities \
-                     (memory_rid, entity_name, entity_name_norm) VALUES (?1, ?2, ?3)",
-                    params![
-                        c.rid,
-                        c.entity,
-                        crate::engine::thread::normalize_entity_name(&c.entity)
-                    ],
+            let mut missing = Vec::new();
+            {
+                let mut linked = conn.prepare_cached(
+                    "SELECT 1 FROM memory_entities \
+                     WHERE memory_rid = ?1 AND entity_name = ?2 AND entity_name_norm = ?3",
                 )?;
-                crate::engine::thread::repair_entity_norm(&conn, &c.rid, &c.entity)?;
+                for c in &candidates {
+                    let norm = crate::engine::thread::normalize_entity_name(&c.entity);
+                    if !linked.exists(params![c.rid, c.entity, norm])? {
+                        missing.push((c, norm));
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                for (c, norm) in &missing {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO memory_entities \
+                         (memory_rid, entity_name, entity_name_norm) VALUES (?1, ?2, ?3)",
+                        params![c.rid, c.entity, norm],
+                    )?;
+                    crate::engine::thread::repair_entity_norm(&tx, &c.rid, &c.entity)?;
+                }
+                tx.commit()?;
             }
         } // conn dropped
 
