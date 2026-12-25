@@ -105,6 +105,13 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Syncing no longer slows down with the square of the store (#466). After
+  every batch of synced changes, every known entity name was split and
+  compared against every active memory, and every existing link was written
+  again. Names are now looked up by their first word and only missing links
+  are written, with the same links as before. On a store of about 9,500
+  memories and 11,200 entities the step took 0.5 s instead of 29 s.
+  `backfill_memory_entities` and maintenance use the same code.
 - **Explain pool rows carry their score and its breakdown (#430).** A
   pool row in `recall_text(..., explain=True)` / `recall_explained`
   exposed only the quantized `score_q` and no contributions, so the
