@@ -759,6 +759,7 @@ impl YantrikDB {
                     Some(rid),
                     &serde_json::json!({
                         "rid": rid,
+                        "namespace": resolved_ns,
                         "updated_at_unix_micros": ts_micros,
                         "reason": reason,
                     }),
@@ -2727,6 +2728,42 @@ impl YantrikDB {
             }
             return Ok(());
         }
+    }
+
+    /// Put a live memory back to what it was before its first correction and
+    /// drop its revisions, ready for all of its corrections to be applied
+    /// again in order. `replayable` is how many corrections the caller holds.
+    ///
+    /// Returns false, changing nothing, when there are more revisions than
+    /// that: some of the history could not be rebuilt. The columns derived
+    /// from the metadata are restamped by the corrections that follow.
+    pub(crate) fn rewind_corrections(&self, rid: &str, replayable: usize) -> Result<bool> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let revisions: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM record_revisions WHERE rid = ?1",
+            params![rid],
+            |r| r.get(0),
+        )?;
+        if revisions as usize > replayable {
+            return Ok(false);
+        }
+        let _epoch = self.enter_correction_epoch(&conn);
+        let marker_prior = crate::engine::thread::marker_snapshot(&tx)?;
+        let rewound = tx.execute(
+            "UPDATE memories SET (text, metadata, importance, valence) = \
+                 (SELECT prior_text, prior_metadata, prior_importance, prior_valence \
+                  FROM record_revisions WHERE rid = ?1 ORDER BY revision_num LIMIT 1) \
+             WHERE rid = ?1 AND consolidation_status = 'active' \
+               AND EXISTS (SELECT 1 FROM record_revisions WHERE rid = ?1)",
+            params![rid],
+        )?;
+        if rewound > 0 {
+            tx.execute("DELETE FROM record_revisions WHERE rid = ?1", params![rid])?;
+        }
+        crate::engine::thread::marker_restore(&tx, &marker_prior)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Query the revision history for a single record (Issue #47).

@@ -31,7 +31,7 @@ pub(crate) fn decode_oplog_payload_with(
     }
 }
 use crate::hlc::HLCTimestamp;
-use crate::types::{ScoringRow, SynthesisAdmission};
+use crate::types::SynthesisAdmission;
 
 /// An oplog entry for replication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,8 +385,257 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
     })
 }
 
-/// Materialize a single op — replay its side effects on the local DB.
+/// Materialize a single op so that the store ends up the same whatever order
+/// the ops arrive in.
+///
+/// An op can arrive after ops that build on it: a peer that was offline
+/// reaches a hub late, or a store fills a gap left by an earlier sync. Each
+/// materializer updates rows that exist, so a correction, a resolution or an
+/// unlink that came first found nothing to change, and its effect was lost
+/// when the row finally arrived. The later ops are still in the oplog, so
+/// after applying `op` they are applied again, in the order they were made.
+///
+/// Every step is safe to repeat. The caller stores `op` only when this
+/// returns Ok, so a failure part-way is retried from the start.
 fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
+    if op.op_type == "correct" {
+        return apply_correction_in_order(db, op);
+    }
+    materialize_one(db, op)?;
+    match op.op_type.as_str() {
+        "record" | "record_with_rid" => {
+            if let Some(rid) = op.payload["rid"].as_str() {
+                settle_late_memory(db, rid)?;
+            }
+        }
+        "consolidate" => {
+            for rid in op.payload["source_rids"].as_array().into_iter().flatten() {
+                if let Some(rid) = rid.as_str() {
+                    settle_consolidation(db, rid, Some(op))?;
+                }
+            }
+            if let Some(rid) = op.payload["consolidated_rid"].as_str() {
+                settle_late_memory(db, rid)?;
+            }
+        }
+        "consolidation_restore" => {
+            for entry in op.payload["restored"].as_array().into_iter().flatten() {
+                if let Some(rid) = entry["rid"].as_str() {
+                    settle_consolidation(db, rid, Some(op))?;
+                }
+            }
+        }
+        "conflict_detect" => {
+            if let Some(id) = op.payload["conflict_id"].as_str() {
+                for later in held_ops(db, id, &["conflict_resolve"])? {
+                    materialize_one(db, &later)?;
+                }
+            }
+        }
+        "trigger_fire" | "trigger_deliver" | "trigger_ack" | "trigger_act" | "trigger_dismiss" => {
+            if let Some(id) = op.payload["trigger_id"].as_str() {
+                for later in held_ops(db, id, TRIGGER_STEPS)? {
+                    if later.key() > op.key() {
+                        materialize_one(db, &later)?;
+                    }
+                }
+            }
+        }
+        "link" => {
+            if let Some(source) = op.payload["source_rid"].as_str() {
+                for later in held_ops(db, source, &["unlink"])? {
+                    let same = ["target_rid", "link_type"]
+                        .iter()
+                        .all(|k| later.payload[*k] == op.payload[*k]);
+                    if same && later.key() > op.key() {
+                        materialize_one(db, &later)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+const TRIGGER_STEPS: &[&str] = &[
+    "trigger_deliver",
+    "trigger_ack",
+    "trigger_act",
+    "trigger_dismiss",
+];
+
+impl OplogEntry {
+    /// The order ops were made in, the same on every store.
+    fn key(&self) -> (&[u8], &str) {
+        (&self.hlc, &self.op_id)
+    }
+}
+
+/// The ops of these types already stored here for `target`, oldest first.
+fn held_ops(db: &YantrikDB, target: &str, op_types: &[&str]) -> Result<Vec<OplogEntry>> {
+    let rows = {
+        let conn = db.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT op_id, op_type, timestamp, target_rid, payload, actor_id, hlc, \
+                    embedding_hash, origin_actor, embedding \
+             FROM oplog WHERE target_rid = ?1 AND hlc IS NOT NULL \
+               AND op_type IN (SELECT value FROM json_each(?2)) \
+             ORDER BY hlc, op_id",
+        )?;
+        let rows = stmt.query_map(params![target, serde_json::to_string(op_types)?], |row| {
+            Ok((
+                OplogEntry {
+                    op_id: row.get(0)?,
+                    op_type: row.get(1)?,
+                    timestamp: row.get(2)?,
+                    target_rid: row.get(3)?,
+                    payload: serde_json::Value::Null,
+                    actor_id: row.get(5)?,
+                    hlc: row.get(6)?,
+                    embedding_hash: row.get(7)?,
+                    origin_actor: row.get(8)?,
+                    embedding: row.get(9)?,
+                },
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    rows.into_iter()
+        .map(|(mut op, stored)| {
+            op.payload = serde_json::from_str(&db.decode_oplog_payload(&stored)?)?;
+            Ok(op)
+        })
+        .collect()
+}
+
+/// A memory row has just been created from its op. Apply what the ops already
+/// stored here say about it: corrections, and consolidations it is a source
+/// of. (A forget, or losing a conflict, needs nothing: it left a tombstone
+/// row, so the late op created none.)
+fn settle_late_memory(db: &YantrikDB, rid: &str) -> Result<()> {
+    for op in held_ops(db, rid, &["correct"])? {
+        db.apply_replicated_correct(&op.payload, op.embedding.as_deref(), &op.origin_actor)?;
+    }
+    settle_consolidation(db, rid, None)
+}
+
+/// Put a memory in the consolidation it belongs to by the order the
+/// consolidations and their undoings were made in, not the order they
+/// arrived. `arriving` is the op being applied, which is not stored yet.
+fn settle_consolidation(db: &YantrikDB, rid: &str, arriving: Option<&OplogEntry>) -> Result<()> {
+    let summaries: Vec<String> = {
+        let conn = db.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT consolidation_rid FROM consolidation_members WHERE source_rid = ?1",
+        )?;
+        let rows = stmt.query_map(params![rid], |row| row.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    if summaries.is_empty() {
+        return Ok(());
+    }
+    let mut steps: Vec<OplogEntry> = arriving.into_iter().cloned().collect();
+    for summary in &summaries {
+        steps.extend(held_ops(
+            db,
+            summary,
+            &["consolidate", "consolidation_restore"],
+        )?);
+    }
+    steps.sort_by(|a, b| a.key().cmp(&b.key()));
+
+    // Where it should be, and the importance the last undoing gave it back.
+    let mut belongs: Option<&str> = None;
+    let mut restored_to: Option<f64> = None;
+    let mut known = std::collections::HashSet::new();
+    for op in &steps {
+        if op.op_type == "consolidate" {
+            let summary = op.payload["consolidated_rid"].as_str().unwrap_or_default();
+            let hides_it = !op.payload["additive"].as_bool().unwrap_or(false)
+                && op.payload["source_rids"]
+                    .as_array()
+                    .is_some_and(|sources| sources.iter().any(|s| s == rid));
+            if hides_it {
+                known.insert(summary);
+                belongs = belongs.or(Some(summary));
+            }
+        } else if belongs == op.payload["summary_rid"].as_str() {
+            let entry = op.payload["restored"]
+                .as_array()
+                .and_then(|all| all.iter().find(|entry| entry["rid"] == rid));
+            if let Some(importance) = entry.and_then(|entry| entry["importance"].as_f64()) {
+                belongs = None;
+                restored_to = Some(importance);
+            }
+        }
+    }
+
+    let conn = db.conn();
+    let tx = conn.unchecked_transaction()?;
+    let now: Option<Option<String>> = tx
+        .query_row(
+            "SELECT consolidated_into FROM memories              WHERE rid = ?1 AND consolidation_status IN ('active', 'consolidated')",
+            params![rid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match now {
+        Some(now) if now.as_deref() != belongs => {
+            if let Some(into) = &now {
+                if !known.contains(into.as_str()) {
+                    // Consolidated here by something no op describes.
+                    return Ok(());
+                }
+                tx.execute(
+                    "UPDATE memories                      SET consolidation_status = 'active', consolidated_into = NULL,                          importance = COALESCE(                              (SELECT prior_importance FROM consolidation_members                               WHERE consolidation_rid = ?2 AND source_rid = ?1),                              importance / 0.3)                      WHERE rid = ?1",
+                    params![rid, into],
+                )?;
+            }
+            if let Some(importance) = restored_to {
+                tx.execute(
+                    "UPDATE memories SET importance = ?2 WHERE rid = ?1",
+                    params![rid, importance],
+                )?;
+            }
+            if let Some(summary) = belongs {
+                demote_source(&tx, summary, rid)?;
+            }
+        }
+        _ => {}
+    }
+    tx.commit()?;
+    drop(conn);
+    db.cache_reload(rid)
+}
+
+/// Apply a correction so that the newest one made wins, not the newest one to
+/// arrive. If later corrections of the same memory are already here, the
+/// memory goes back to what it was before all of them and they are applied
+/// again in order, which also puts the revision history in order.
+fn apply_correction_in_order(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
+    let rid = op.payload["rid"].as_str().unwrap_or_default();
+    let mut all = held_ops(db, rid, &["correct"])?;
+    if !all.iter().any(|held| held.key() > op.key()) {
+        return materialize_one(db, op);
+    }
+    let held = all.len();
+    all.push(op.clone());
+    all.sort_by(|a, b| a.key().cmp(&b.key()));
+    if !db.rewind_corrections(rid, held)? {
+        // Some of the history has no op here to replay it from, so keep it,
+        // and only make sure the newest text ends up on top.
+        all.retain(|held| held.key() >= op.key());
+    }
+    for op in &all {
+        materialize_one(db, op)?;
+    }
+    Ok(())
+}
+
+/// Replay one op's side effects on the local DB.
+fn materialize_one(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
     match op.op_type.as_str() {
         // "record_with_rid" (cluster/replica apply path) logs a full-payload
         // op whose op_type differs from "record"; without this arm it fell
@@ -403,62 +652,11 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                 &op.origin_actor,
                 &op.hlc,
             )?;
-            // Update scoring cache with new record. created_at is carried as
-            // `created_at` (record) or `created_at_unix_micros`
-            // (record_with_rid) — accept either so the cache matches the
-            // durable row.
-            let created_at = op.payload["created_at"].as_f64().or_else(|| {
-                op.payload["created_at_unix_micros"]
-                    .as_f64()
-                    .map(|micros| micros / 1_000_000.0)
-            });
             let rid = op.payload["rid"].as_str().unwrap_or_default();
             if !rid.is_empty() {
-                let synthesis_descriptor: Option<(Option<String>, Option<String>, Option<String>)> =
-                    db.conn()
-                        .query_row(
-                            "SELECT synthesis_state, synthesis_axis, synthesis_granularity \
-                         FROM memories WHERE rid = ?1",
-                            params![rid],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                if let Some((synthesis_state, synthesis_axis, synthesis_granularity)) =
-                    synthesis_descriptor
-                {
-                    db.cache_insert(
-                        rid.to_string(),
-                        ScoringRow {
-                            created_at: created_at.unwrap_or(0.0),
-                            importance: op.payload["importance"].as_f64().unwrap_or(0.5),
-                            half_life: op.payload["half_life"].as_f64().unwrap_or(604800.0),
-                            last_access: created_at.unwrap_or(0.0),
-                            access_count: 0,
-                            valence: op.payload["valence"].as_f64().unwrap_or(0.0),
-                            consolidation_status: "active".to_string(),
-                            synthesis_state,
-                            synthesis_axis,
-                            synthesis_granularity,
-                            memory_type: op.payload["type"]
-                                .as_str()
-                                .unwrap_or("episodic")
-                                .to_string(),
-                            namespace: op.payload["namespace"]
-                                .as_str()
-                                .unwrap_or("default")
-                                .to_string(),
-                            certainty: op.payload["certainty"].as_f64().unwrap_or(0.8),
-                            domain: op.payload["domain"]
-                                .as_str()
-                                .unwrap_or("general")
-                                .to_string(),
-                            source: op.payload["source"].as_str().unwrap_or("user").to_string(),
-                            emotional_state: op.payload["emotional_state"]
-                                .as_str()
-                                .map(|s| s.to_string()),
-                        },
-                    );
-                }
+                // From the stored row, not the payload: the memory may have
+                // been forgotten or lost a conflict before it arrived.
+                db.cache_reload(rid)?;
                 db.cache_verify_syntheses(&synthesis_changes.verified);
                 db.cache_supersede_syntheses(&synthesis_changes.superseded);
                 db.cache_invalidate_syntheses(&synthesis_changes.invalidated);
@@ -495,7 +693,8 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             }
         }
         "forget" => {
-            let invalidated_syntheses = materialize_forget(&*db.conn(), &op.payload)?;
+            let invalidated_syntheses =
+                materialize_forget(&*db.conn(), db.encryption(), &op.payload, &op.origin_actor)?;
             // Remove from scoring cache + vec index + graph index
             let rid = op.payload["rid"].as_str().unwrap_or_default();
             if !rid.is_empty() {
@@ -546,65 +745,15 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             )?;
             // Cache: insert consolidated memory + mark sources
             let consolidated_rid = op.payload["consolidated_rid"].as_str().unwrap_or_default();
-            let text = op.payload["text"].as_str().unwrap_or("");
-            let typed_synthesis = op
-                .payload
-                .get("synthesis")
-                .is_some_and(|value| !value.is_null());
             let additive = op.payload["additive"].as_bool().unwrap_or(false);
-            if !typed_synthesis && !consolidated_rid.is_empty() && !text.is_empty() {
-                // #388: the cache row mirrors the durable row's source. It
-                // was hard-coded `user`, so a replica's recall source filter
-                // disagreed with the stored row until restart.
-                #[allow(clippy::type_complexity)]
-                let synthesis_descriptor: Option<(
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    String,
-                )> = db
-                    .conn()
-                    .query_row(
-                        "SELECT synthesis_state, synthesis_axis, synthesis_granularity, source \
-                         FROM memories WHERE rid = ?1",
-                        params![consolidated_rid],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
-                if let Some((synthesis_state, synthesis_axis, synthesis_granularity, row_source)) =
-                    synthesis_descriptor
-                {
-                    db.cache_insert(
-                        consolidated_rid.to_string(),
-                        ScoringRow {
-                            created_at: op.timestamp,
-                            importance: op.payload["importance"].as_f64().unwrap_or(0.5),
-                            half_life: op.payload["half_life"].as_f64().unwrap_or(604800.0),
-                            last_access: op.timestamp,
-                            access_count: 0,
-                            valence: op.payload["valence"].as_f64().unwrap_or(0.0),
-                            consolidation_status: "active".to_string(),
-                            synthesis_state,
-                            synthesis_axis,
-                            synthesis_granularity,
-                            memory_type: "semantic".to_string(),
-                            namespace: op.payload["namespace"]
-                                .as_str()
-                                .unwrap_or("default")
-                                .to_string(),
-                            certainty: 0.8,
-                            domain: "general".to_string(),
-                            source: row_source,
-                            emotional_state: None,
-                        },
-                    );
-                }
+            if !consolidated_rid.is_empty() {
+                db.cache_reload(consolidated_rid)?;
             }
             if !additive {
                 if let Some(source_rids) = op.payload["source_rids"].as_array() {
                     for rid_val in source_rids {
                         if let Some(rid) = rid_val.as_str() {
-                            db.cache_mark_consolidated(rid, 0.3);
+                            db.cache_reload(rid)?;
                         }
                     }
                 }
@@ -623,7 +772,12 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             materialize_conflict_detect(&*db.conn(), &op.payload, &op.hlc, &op.origin_actor)?
         }
         "conflict_resolve" => {
-            materialize_conflict_resolve(&*db.conn(), &op.payload)?;
+            materialize_conflict_resolve(
+                &*db.conn(),
+                db.encryption(),
+                &op.payload,
+                &op.origin_actor,
+            )?;
             // If keep_a or keep_b, remove the loser from cache + vec index
             let strategy = op.payload["strategy"].as_str().unwrap_or("");
             if strategy == "keep_a" || strategy == "keep_b" {
@@ -674,7 +828,7 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             materialize_link(&*db.conn(), &op.payload, &op.hlc, &op.origin_actor)?;
         }
         "unlink" => {
-            materialize_unlink(&*db.conn(), &op.payload)?;
+            materialize_unlink(&*db.conn(), &op.payload, &op.hlc)?;
         }
         "reinforce" | "think" => {
             // Local-only ops; skip during replication
@@ -1072,17 +1226,38 @@ fn materialize_record(
     // (a pre-#319 row re-delivered by a fixed peer gains its basis; a
     // stamped row is never rewritten by a replay).
     if inserted == 0 {
+        // A consolidation's op can create this row before its record op
+        // arrives, and that op does not carry the namespace, the type or the
+        // creation time. The record op is where they are stated.
+        tx.execute(
+            "UPDATE memories \
+             SET type = ?2, namespace = ?3, created_at = ?4, certainty = ?5, \
+                 domain = ?6, source = ?7, emotional_state = ?8 \
+             WHERE rid = ?1 AND consolidation_status != 'tombstoned'",
+            params![
+                rid,
+                mem_type,
+                namespace,
+                created_at,
+                certainty,
+                domain,
+                source,
+                emotional_state
+            ],
+        )?;
         if let Some(turn) = source_turn {
             tx.execute(
                 "UPDATE memories SET source_turn = ?1 \
-                 WHERE rid = ?2 AND source_turn IS NULL",
+                 WHERE rid = ?2 AND source_turn IS NULL \
+                   AND consolidation_status != 'tombstoned'",
                 params![turn, rid],
             )?;
         }
         if let Some(basis) = confidence_basis.as_deref() {
             tx.execute(
                 "UPDATE memories SET confidence_basis = ?1 \
-                 WHERE rid = ?2 AND confidence_basis IS NULL",
+                 WHERE rid = ?2 AND confidence_basis IS NULL \
+                   AND consolidation_status != 'tombstoned'",
                 params![basis, rid],
             )?;
         }
@@ -1090,7 +1265,8 @@ fn materialize_record(
         if let Some(key) = fact_key.as_deref() {
             tx.execute(
                 "UPDATE memories SET fact_key = ?1 \
-                 WHERE rid = ?2 AND fact_key IS NULL",
+                 WHERE rid = ?2 AND fact_key IS NULL \
+                   AND consolidation_status != 'tombstoned'",
                 params![key, rid],
             )?;
         }
@@ -1217,8 +1393,53 @@ fn materialize_relate(conn: &Connection, payload: &serde_json::Value, hlc: &[u8]
     Ok(changed != 0)
 }
 
+/// Mark a memory this store has not received yet as deleted: an empty
+/// tombstoned row under its rid. Does nothing if the rid has a row.
+#[allow(clippy::too_many_arguments)]
+fn leave_tombstone(
+    conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    rid: &str,
+    namespace: Option<&str>,
+    ts: f64,
+    reason: Option<&str>,
+    op_type: &str,
+    source_actor: &str,
+) -> Result<()> {
+    let marker_prior = crate::engine::thread::marker_snapshot(conn)?;
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO memories \
+         (rid, text, metadata, created_at, updated_at, last_access, namespace, \
+          consolidation_status, tombstone_reason) \
+         VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?5, 'tombstoned', ?6)",
+        params![
+            rid,
+            seal_for_store(enc, "")?,
+            seal_for_store(enc, "{}")?,
+            ts,
+            namespace.unwrap_or("default"),
+            reason,
+        ],
+    )?;
+    crate::engine::thread::marker_restore(conn, &marker_prior)?;
+    if inserted > 0 {
+        // So the audit does not report it as a memory from nowhere.
+        conn.execute(
+            "INSERT OR IGNORE INTO replication_apply_log (rid, op_type, source_actor, applied_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![rid, op_type, source_actor, crate::time::now_secs()],
+        )?;
+    }
+    Ok(())
+}
+
 /// Materialize a "forget" op: tombstone always wins.
-fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<Vec<String>> {
+fn materialize_forget(
+    conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    payload: &serde_json::Value,
+    source_actor: &str,
+) -> Result<Vec<String>> {
     let rid = payload["rid"].as_str().unwrap_or_default();
     let updated_at = payload["updated_at"]
         .as_f64()
@@ -1240,7 +1461,19 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
     let reason = payload["reason"].as_str();
 
     let tx = conn.unchecked_transaction()?;
-    // Tombstone always wins — even if the memory doesn't exist locally yet
+    // Tombstone always wins — even if the memory doesn't exist locally yet:
+    // a row is left in its place, so the record op that arrives later adds
+    // nothing. Without it the forgotten memory came back in full.
+    leave_tombstone(
+        &tx,
+        enc,
+        rid,
+        payload["namespace"].as_str(),
+        updated_at,
+        reason,
+        "forget",
+        source_actor,
+    )?;
     tx.execute(
         "UPDATE memories SET consolidation_status = 'tombstoned', updated_at = ?1, \
          tombstone_reason = COALESCE(tombstone_reason, ?2) WHERE rid = ?3",
@@ -1272,6 +1505,11 @@ fn materialize_forget(conn: &Connection, payload: &serde_json::Value) -> Result<
     tx.execute(
         "UPDATE record_links SET status = 'broken_target_forgotten' \
          WHERE target_rid = ?1 AND status = 'active'",
+        params![rid],
+    )?;
+    // The origin drops these in tombstone_inner.
+    tx.execute(
+        "DELETE FROM memory_entities WHERE memory_rid = ?1",
         params![rid],
     )?;
     // #389: the follower retires the forgotten record's pending triggers in
@@ -1383,14 +1621,16 @@ fn materialize_consolidate(
             if let Some(turn) = source_turn {
                 conn.execute(
                     "UPDATE memories SET source_turn = ?1 \
-                     WHERE rid = ?2 AND source_turn IS NULL",
+                     WHERE rid = ?2 AND source_turn IS NULL \
+                   AND consolidation_status != 'tombstoned'",
                     params![turn, consolidated_rid],
                 )?;
             }
             if let Some(basis) = confidence_basis.as_deref() {
                 conn.execute(
                     "UPDATE memories SET confidence_basis = ?1 \
-                     WHERE rid = ?2 AND confidence_basis IS NULL",
+                     WHERE rid = ?2 AND confidence_basis IS NULL \
+                   AND consolidation_status != 'tombstoned'",
                     params![basis, consolidated_rid],
                 )?;
             }
@@ -1416,30 +1656,37 @@ fn materialize_consolidate(
 
         // Mark source memories as consolidated (if they exist locally)
         if !additive {
-            // #291: capture this node's own pre-demotion value first, under
-            // the same `active` guard the demotion uses. A source that is
-            // absent here or no longer active is not demoted, and its
-            // membership row keeps prior_importance NULL (unknown).
-            conn.execute(
-                "UPDATE consolidation_members \
-                 SET prior_importance = \
-                     (SELECT importance FROM memories \
-                      WHERE rid = ?2 AND consolidation_status = 'active') \
-                 WHERE consolidation_rid = ?1 AND source_rid = ?2 \
-                   AND prior_importance IS NULL",
-                params![consolidated_rid, source_rid],
-            )?;
-            conn.execute(
-                "UPDATE memories \
-                 SET consolidation_status = 'consolidated', \
-                     consolidated_into = ?1, \
-                     importance = importance * 0.3 \
-                 WHERE rid = ?2 AND consolidation_status = 'active'",
-                params![consolidated_rid, source_rid],
-            )?;
+            demote_source(conn, consolidated_rid, source_rid)?;
         }
     }
 
+    Ok(())
+}
+
+/// Mark one source of a consolidation as consolidated into `summary_rid`.
+/// Does nothing when it is absent here or no longer active.
+fn demote_source(conn: &Connection, summary_rid: &str, source_rid: &str) -> Result<()> {
+    // #291: capture this node's own pre-demotion value first, under the same
+    // `active` guard the demotion uses. A source that is absent here or no
+    // longer active is not demoted, and its membership row keeps
+    // prior_importance NULL (unknown).
+    conn.execute(
+        "UPDATE consolidation_members \
+         SET prior_importance = \
+             (SELECT importance FROM memories \
+              WHERE rid = ?2 AND consolidation_status = 'active') \
+         WHERE consolidation_rid = ?1 AND source_rid = ?2 \
+           AND prior_importance IS NULL",
+        params![summary_rid, source_rid],
+    )?;
+    conn.execute(
+        "UPDATE memories \
+         SET consolidation_status = 'consolidated', \
+             consolidated_into = ?1, \
+             importance = importance * 0.3 \
+         WHERE rid = ?2 AND consolidation_status = 'active'",
+        params![summary_rid, source_rid],
+    )?;
     Ok(())
 }
 
@@ -1517,7 +1764,12 @@ fn materialize_conflict_detect(
 }
 
 /// Materialize a "conflict_resolve" op: update the conflict record.
-fn materialize_conflict_resolve(conn: &Connection, payload: &serde_json::Value) -> Result<()> {
+fn materialize_conflict_resolve(
+    conn: &Connection,
+    enc: Option<&crate::encryption::EncryptionProvider>,
+    payload: &serde_json::Value,
+    source_actor: &str,
+) -> Result<()> {
     let conflict_id = payload["conflict_id"].as_str().unwrap_or_default();
     if conflict_id.is_empty() {
         return Ok(());
@@ -1555,6 +1807,24 @@ fn materialize_conflict_resolve(conn: &Connection, payload: &serde_json::Value) 
     if strategy == "keep_a" || strategy == "keep_b" {
         if let Some(loser) = loser_rid {
             let ts = payload["resolved_at"].as_f64().unwrap_or(0.0);
+            // Not here yet: its record op must not bring the loser back.
+            let namespace: Option<String> = conn
+                .query_row(
+                    "SELECT namespace FROM memories WHERE rid = ?1",
+                    params![payload["winner_rid"].as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            leave_tombstone(
+                conn,
+                enc,
+                loser,
+                namespace.as_deref(),
+                ts,
+                None,
+                "conflict_resolve",
+                source_actor,
+            )?;
             conn.execute(
                 "UPDATE memories SET consolidation_status = 'tombstoned', updated_at = ?1
                  WHERE rid = ?2 AND consolidation_status = 'active'",
@@ -1635,7 +1905,24 @@ fn materialize_link(
             source_actor
         ],
     )?;
-
+    if !is_supersedes {
+        // Linked, unlinked and linked again: keep the newest link's identity,
+        // so the unlink in between, if it arrives last, leaves it alone.
+        conn.execute(
+            "UPDATE record_links \
+             SET link_id = ?4, created_at = ?5, hlc = ?6, origin_actor = ?7 \
+             WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = ?3 AND hlc < ?6",
+            params![
+                source_rid,
+                target_rid,
+                link_type,
+                link_id,
+                created_at,
+                edge_hlc,
+                source_actor
+            ],
+        )?;
+    }
     if is_supersedes {
         let fold = crate::engine::YantrikDB::refold_supersedes_target(conn, target_rid)?;
         if let (Some((winner_edge, winner_src)), false) = (&fold.winner, fold.losers.is_empty()) {
@@ -1667,6 +1954,22 @@ fn materialize_link(
         }
     }
 
+    // An end that was forgotten before the link arrived: the same status the
+    // forget gives a link it finds.
+    for (end, status) in [
+        (source_rid, "broken_source_forgotten"),
+        (target_rid, "broken_target_forgotten"),
+    ] {
+        conn.execute(
+            "UPDATE record_links SET status = ?4 \
+             WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = ?3 \
+               AND status = 'active' \
+               AND EXISTS (SELECT 1 FROM memories WHERE rid = ?5 \
+                           AND consolidation_status = 'tombstoned')",
+            params![source_rid, target_rid, link_type, status, end],
+        )?;
+    }
+
     let applied_at = crate::time::now_secs();
     let _ = conn.execute(
         "INSERT OR IGNORE INTO replication_apply_log (rid, op_type, source_actor, applied_at) \
@@ -1683,7 +1986,9 @@ fn materialize_link(
 /// `selection_state='retracted'`) and the target's projection re-folded —
 /// hard-deleting them made concurrent link/unlink arrival-order-dependent
 /// across replicas. Other link types keep hard-delete semantics.
-fn materialize_unlink(conn: &Connection, payload: &serde_json::Value) -> Result<()> {
+///
+/// An unlink only undoes links made before it: `hlc` is its own time.
+fn materialize_unlink(conn: &Connection, payload: &serde_json::Value, hlc: &[u8]) -> Result<()> {
     let source_rid = payload["source_rid"].as_str().unwrap_or_default();
     let target_rid = payload["target_rid"].as_str().unwrap_or_default();
     let link_type = payload["link_type"].as_str().unwrap_or_default();
@@ -1694,8 +1999,8 @@ fn materialize_unlink(conn: &Connection, payload: &serde_json::Value) -> Result<
         let n = conn.execute(
             "UPDATE record_links SET selection_state = 'retracted' \
              WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = ?3 \
-             AND selection_state != 'retracted'",
-            params![source_rid, target_rid, link_type],
+             AND selection_state != 'retracted' AND hlc < ?4",
+            params![source_rid, target_rid, link_type, hlc],
         )?;
         if n > 0 {
             crate::engine::YantrikDB::refold_supersedes_target(conn, target_rid)?;
@@ -1703,8 +2008,8 @@ fn materialize_unlink(conn: &Connection, payload: &serde_json::Value) -> Result<
     } else {
         conn.execute(
             "DELETE FROM record_links \
-             WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = ?3",
-            params![source_rid, target_rid, link_type],
+             WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = ?3 AND hlc < ?4",
+            params![source_rid, target_rid, link_type, hlc],
         )?;
     }
     Ok(())
@@ -1803,6 +2108,15 @@ fn materialize_trigger_fire(
                     "INSERT OR IGNORE INTO trigger_source_rids (trigger_id, rid) VALUES (?1, ?2)",
                     params![trigger_id, rid],
                 )?;
+                let forgotten: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM memories \
+                     WHERE rid = ?1 AND consolidation_status = 'tombstoned')",
+                    params![rid],
+                    |row| row.get(0),
+                )?;
+                if forgotten {
+                    crate::triggers::expire_triggers_for_forgotten(conn, rid)?;
+                }
             }
         }
     }
