@@ -9,6 +9,7 @@ mod helpers;
 use self::helpers::*;
 
 mod alias_migration;
+mod apply_order;
 mod backpressure_lifecycle;
 mod basics;
 mod batch_capacity;
@@ -85,6 +86,7 @@ mod sqlite_cache;
 mod stated_claims;
 mod stats_deadlock;
 mod storage_fts;
+mod sync_cursor;
 mod synthesis_idempotency;
 mod trace_entities;
 mod wal_size_limit;

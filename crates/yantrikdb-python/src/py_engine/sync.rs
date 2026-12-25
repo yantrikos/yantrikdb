@@ -7,6 +7,29 @@ use crate::py_types::*;
 
 use super::{py_vector, run_detached, PyYantrikDB};
 
+fn ops_to_list(
+    py: Python<'_>,
+    ops: &[yantrikdb_core::replication::OplogEntry],
+) -> PyResult<Vec<PyObject>> {
+    let mut result = Vec::with_capacity(ops.len());
+    for op in ops {
+        let dict = PyDict::new(py);
+        dict.set_item("op_id", &op.op_id)?;
+        dict.set_item("op_type", &op.op_type)?;
+        dict.set_item("timestamp", op.timestamp)?;
+        dict.set_item("target_rid", &op.target_rid)?;
+        dict.set_item("payload", json_to_py(py, &op.payload)?)?;
+        dict.set_item("actor_id", &op.actor_id)?;
+        dict.set_item("hlc", &op.hlc)?;
+        dict.set_item("embedding_hash", &op.embedding_hash)?;
+        dict.set_item("origin_actor", &op.origin_actor)?;
+        // v0.10 Item 3: exact embedding bytes for re-embedding corrections.
+        dict.set_item("embedding", &op.embedding)?;
+        result.push(dict.into());
+    }
+    Ok(result)
+}
+
 /// Convert a core `Task` into a Python dict.
 fn task_to_dict(py: Python<'_>, t: &yantrikdb_core::Task) -> PyResult<PyObject> {
     let d = PyDict::new(py);
@@ -307,23 +330,48 @@ impl PyYantrikDB {
             )
         })?;
 
-        let mut result = Vec::with_capacity(ops.len());
-        for op in &ops {
-            let dict = PyDict::new(py);
-            dict.set_item("op_id", &op.op_id)?;
-            dict.set_item("op_type", &op.op_type)?;
-            dict.set_item("timestamp", op.timestamp)?;
-            dict.set_item("target_rid", &op.target_rid)?;
-            dict.set_item("payload", json_to_py(py, &op.payload)?)?;
-            dict.set_item("actor_id", &op.actor_id)?;
-            dict.set_item("hlc", &op.hlc)?;
-            dict.set_item("embedding_hash", &op.embedding_hash)?;
-            dict.set_item("origin_actor", &op.origin_actor)?;
-            // v0.10 Item 3: exact embedding bytes for re-embedding corrections.
-            dict.set_item("embedding", &op.embedding)?;
-            result.push(dict.into());
+        ops_to_list(py, &ops)
+    }
+
+    /// The next ops for a peer, in the order they arrived in this store.
+    ///
+    /// `after_op_id` is the last op the peer took from this store (`None` the
+    /// first time). Returns `{"ops", "next", "has_more", "cursor_found"}`.
+    /// Apply `ops`, then store `next` (`{"hlc", "op_id"}`, or `None` when
+    /// there was nothing new) with `set_peer_cursor`, and call again while
+    /// `has_more`. `cursor_found` is False when this store does not hold
+    /// `after_op_id`; the page then starts from the beginning.
+    #[pyo3(signature = (after_op_id=None, exclude_actor=None, limit=1000))]
+    fn extract_ops_page(
+        slf: &Bound<'_, Self>,
+        after_op_id: Option<&str>,
+        exclude_actor: Option<&str>,
+        limit: usize,
+    ) -> PyResult<PyObject> {
+        let py = slf.py();
+        let page = Self::detached(slf, |db| {
+            yantrikdb_core::replication::extract_ops_page(
+                &db.conn(),
+                db.encryption(),
+                after_op_id,
+                exclude_actor,
+                limit,
+            )
+        })?;
+        let dict = PyDict::new(py);
+        dict.set_item("ops", ops_to_list(py, &page.ops)?)?;
+        match &page.next {
+            Some((hlc, op_id)) => {
+                let next = PyDict::new(py);
+                next.set_item("hlc", hlc)?;
+                next.set_item("op_id", op_id)?;
+                dict.set_item("next", next)?;
+            }
+            None => dict.set_item("next", py.None())?,
         }
-        Ok(result)
+        dict.set_item("has_more", page.has_more)?;
+        dict.set_item("cursor_found", page.cursor_found)?;
+        Ok(dict.into())
     }
 
     fn apply_ops(slf: &Bound<'_, Self>, ops: Vec<Bound<'_, PyDict>>) -> PyResult<PyObject> {
@@ -426,6 +474,36 @@ impl PyYantrikDB {
     ) -> PyResult<()> {
         Self::detached(slf, |db| {
             yantrikdb_core::replication::set_peer_watermark(&db.conn(), peer_actor, &hlc, op_id)
+        })
+    }
+
+    /// The op id to pass to the peer's `extract_ops_page`, or `None` to read
+    /// it from the beginning. Positions stored with `set_peer_watermark` are
+    /// not returned: that peer may have skipped ops before them.
+    fn get_peer_cursor(slf: &Bound<'_, Self>, peer_actor: &str) -> PyResult<Option<String>> {
+        Self::detached(slf, |db| {
+            yantrikdb_core::replication::get_peer_cursor(&db.conn(), peer_actor)
+        })
+    }
+
+    /// Store a page's `next` after applying the page.
+    fn set_peer_cursor(
+        slf: &Bound<'_, Self>,
+        peer_actor: &str,
+        hlc: Vec<u8>,
+        op_id: &str,
+    ) -> PyResult<()> {
+        Self::detached(slf, |db| {
+            yantrikdb_core::replication::set_peer_cursor(&db.conn(), peer_actor, &hlc, op_id)
+        })
+    }
+
+    /// Read one peer, or every peer, from the beginning at the next sync. Ops
+    /// already here are skipped. Returns how many positions were dropped.
+    #[pyo3(signature = (peer_actor=None))]
+    fn reset_peer_cursors(slf: &Bound<'_, Self>, peer_actor: Option<&str>) -> PyResult<usize> {
+        Self::detached(slf, |db| {
+            yantrikdb_core::replication::reset_peer_cursors(&db.conn(), peer_actor)
         })
     }
 
