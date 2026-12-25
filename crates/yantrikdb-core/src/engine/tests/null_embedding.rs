@@ -94,7 +94,10 @@ fn embedding_blob(db: &YantrikDB, rid: &str) -> Option<Vec<u8>> {
 fn think_tolerates_rows_without_a_vector() {
     let (db, _bare) = store_with_bare_rows(5);
     let result = db
-        .think(&ThinkConfig::default())
+        .think(&ThinkConfig {
+            run_consolidation: true,
+            ..ThinkConfig::default()
+        })
         .expect("think() must skip rows with no vector, not fail on them");
     assert!(
         result.consolidation_count >= 1,
@@ -517,8 +520,11 @@ fn encrypted_store_tolerates_rows_without_a_vector() {
         .collect();
     strip_vectors(&db, &bare);
 
-    db.think(&ThinkConfig::default())
-        .expect("think() on an encrypted store with rows lacking a vector");
+    db.think(&ThinkConfig {
+        run_consolidation: true,
+        ..ThinkConfig::default()
+    })
+    .expect("think() on an encrypted store with rows lacking a vector");
     assert!(db.archive(&bare[0]).unwrap());
     assert!(embedding_blob(&db, &bare[0]).is_none());
     assert!(db.hydrate(&bare[0]).unwrap());

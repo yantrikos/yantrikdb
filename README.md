@@ -6,7 +6,7 @@ and two contradictory facts come back ranked side by side with no signal that
 they disagree.
 
 YantrikDB is the engine that manages memories instead of just storing them —
-temporal decay, autonomous consolidation, contradiction detection, and a
+temporal decay, contradiction detection, consolidation on request, and a
 knowledge graph, in an embeddable Rust library with Python bindings.
 
 [![PyPI](https://img.shields.io/pypi/v/yantrikdb)](https://pypi.org/project/yantrikdb/)
@@ -91,7 +91,7 @@ results = db.recall("who leads the team?", top_k=3)
 db.relate("Alice", "Engineering", "leads")
 db.get_edges("Alice")
 
-db.think()  # consolidate, detect conflicts, mine patterns
+db.think()  # detect conflicts, evaluate triggers, learn from feedback
 
 db.close()
 ```
@@ -439,10 +439,17 @@ Resolution is conversational: the AI asks naturally, not programmatically.
 
 After many conversations, memories pile up. `think()` runs:
 
-1. **Consolidation** — merge similar memories, extract patterns
-2. **Conflict scan** — find contradictions across the knowledge base
-3. **Pattern mining** — cross-domain discovery ("work stress correlates with health entries")
-4. **Trigger evaluation** — proactive insights worth surfacing
+1. **Conflict scan** — find contradictions across the knowledge base
+2. **Trigger evaluation** — proactive insights worth surfacing, near-duplicates included
+3. **Consolidation**, off by default — merge similar memories: `think({"run_consolidation": True})`
+4. **Pattern mining**, off by default — cross-domain discovery ("work stress correlates with health entries"): `think({"run_pattern_mining": True})`
+
+Consolidation joins the texts of similar memories into one summary and takes
+the originals out of normal recall, so look first with
+`consolidate(db, dry_run=True)`. For a better summary, write the text yourself (or
+with a model) and pass it to `consolidate_cluster`.
+`restore_from_consolidation(db, summary_rid)` brings the originals back and
+leaves the summary beside them.
 
 ### Proactive Triggers
 

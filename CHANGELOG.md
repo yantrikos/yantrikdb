@@ -10,6 +10,22 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Upgrade notes
 
+- **`think()` no longer merges similar memories unless you ask.**
+  `run_consolidation` is now off by default, in `think()`, the maintenance
+  cycle, the cognitive tick, the REST `/think` route and the bundled MCP
+  tool. An automatic merge joined up to ten texts into one memory and took
+  the originals out of recall, and since `forget` now erases for good,
+  forgetting such a summary would take all of them.
+  - **To get the old behaviour:** `think({"run_consolidation": True})`,
+    `run_maintenance_cycle(run_consolidation=True)`, or in Rust the field of
+    the same name on `ThinkConfig`, `MaintenanceCycleConfig` and `TickConfig`
+    (new on the last two).
+  - `consolidate()` and `consolidate_cluster()` work as before.
+  - Existing summaries stay. `restore_from_consolidation(db, summary_rid)`
+    brings the originals of one back; after that, forgetting the summary
+    leaves them alone.
+  - `think()` raises the `consolidation_ready` trigger only when merging is
+    on. `redundancy` triggers still point out near-duplicates.
 - Recall scores and order change only on queries where the selective-match
   rule fires (see Changed); on every other query the rule changes nothing.
   `YANTRIKDB_SELECTIVE_MATCH=off` restores 0.30.0 scoring at the next

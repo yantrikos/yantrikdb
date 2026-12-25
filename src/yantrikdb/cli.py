@@ -139,7 +139,7 @@ def recall(db_path, embedding_dim, model_name, top_k, memory_type, as_json, quer
 @_db_option
 @_dim_option
 def think(db_path, embedding_dim):
-    """Run the cognition loop (consolidation, conflict scan, pattern mining)."""
+    """Run the cognition loop (triggers, conflict scan, learning)."""
     db = _open_db(db_path, embedding_dim)
     try:
         result = db.think()

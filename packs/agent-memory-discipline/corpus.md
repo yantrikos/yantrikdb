@@ -129,9 +129,9 @@ Leaving a wrong record in place and writing a right one next to it leaves
 retrieval to arbitrate between them by similarity, which it will do
 badly. Remove or supersede the wrong one so there is a single answer.
 
-## Consolidate at the end of substantial work, not after every exchange
+## Run maintenance at the end of substantial work, not after every exchange
 
-Consolidation and conflict detection cost real work and are only
+Conflict detection and maintenance cost real work and are only
 meaningful once enough has changed to be worth reconciling. Run them when
 a session changed state or ran long. A short read-only exchange does not
 need them.

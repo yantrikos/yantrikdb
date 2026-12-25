@@ -24,6 +24,7 @@ mod cognition_gates;
 mod confidence_basis_columns;
 mod conflict_links;
 mod consolidate_cluster;
+mod consolidation_opt_in;
 mod corrections;
 mod created_at;
 mod digest_changes;

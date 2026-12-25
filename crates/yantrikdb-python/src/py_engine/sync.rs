@@ -714,7 +714,8 @@ impl PyYantrikDB {
 
     /// Run one maintenance cycle — the sleep cycle (task 24). Drives the
     /// enabled hygiene passes once and returns a JSON summary string. The
-    /// heavier corpus-rewriting passes (split, repair) are opt-in. A host
+    /// heavier corpus-rewriting passes (split, repair) are opt-in, and so is
+    /// merging similar memories (`run_consolidation`). A host
     /// schedules this on a timer; the engine does not own one.
     #[pyo3(signature = (
         run_think = true,
@@ -728,7 +729,8 @@ impl PyYantrikDB {
         split_oversized = false,
         split_min_chars = 1500,
         repair_artifacts = false,
-        dry_run = false
+        dry_run = false,
+        run_consolidation = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_maintenance_cycle(
@@ -745,9 +747,11 @@ impl PyYantrikDB {
         split_min_chars: usize,
         repair_artifacts: bool,
         dry_run: bool,
+        run_consolidation: bool,
     ) -> PyResult<String> {
         let cfg = yantrikdb_core::MaintenanceCycleConfig {
             run_think,
+            run_consolidation,
             burn_down_conflicts,
             prune_triggers,
             max_pending_triggers,

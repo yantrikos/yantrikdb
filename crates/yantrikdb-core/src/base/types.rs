@@ -1628,6 +1628,15 @@ pub struct ThinkConfig {
     pub importance_threshold: f64,
     pub decay_threshold: f64,
     pub max_triggers: usize,
+    /// Merge similar memories into one summary and hide the originals.
+    ///
+    /// **Off by default since 0.31.** Without a caller-written text the
+    /// summary is the members' texts joined, under the mean of their
+    /// vectors, which matches no specific question well while the precise
+    /// memories behind it leave default recall. And because forgetting a
+    /// summary erases its members for good, what gets merged must be the
+    /// caller's choice. `consolidate()` and `consolidate_cluster()` are
+    /// unaffected.
     pub run_consolidation: bool,
     pub run_conflict_scan: bool,
     pub run_pattern_mining: bool,
@@ -1669,7 +1678,7 @@ impl Default for ThinkConfig {
             importance_threshold: 0.5,
             decay_threshold: 0.1,
             max_triggers: 10,
-            run_consolidation: true,
+            run_consolidation: false,
             run_conflict_scan: true,
             run_pattern_mining: false,
             consolidation_sim_threshold: 0.6,
