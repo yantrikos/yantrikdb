@@ -24,13 +24,13 @@
 //! Kept on purpose, because no rid leads to them: recall query logs
 //! (`recall_demand`), the conversation ring, session summaries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::Ordering;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::{now, YantrikDB};
+use super::YantrikDB;
 use crate::error::Result;
 
 const META_BACKFILL: &str = "erase_backfill_467";
@@ -370,51 +370,7 @@ impl YantrikDB {
             if corrected && !self.repeats(tx, &summary, &crate::graph::tokenize(&text), &said)? {
                 continue;
             }
-            let sources: Vec<(String, f64, &'static str)> = {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT m.rid, m.importance, c.prior_importance \
-                     FROM consolidation_members c JOIN memories m ON m.rid = c.source_rid \
-                     WHERE c.consolidation_rid = ?1 AND m.consolidated_into = ?1 \
-                       AND m.consolidation_status = 'consolidated'",
-                )?;
-                let rows = stmt.query_map([&summary], |r| {
-                    let (rid, now, prior): (_, f64, Option<f64>) =
-                        (r.get(0)?, r.get(1)?, r.get(2)?);
-                    Ok(match prior {
-                        Some(prior) => (rid, prior, "stored"),
-                        // Consolidated before the value was kept (v55).
-                        None => (rid, (now / 0.3).min(1.0), "inferred"),
-                    })
-                })?;
-                rows.collect::<std::result::Result<_, _>>()?
-            };
-            for (source, importance, _) in &sources {
-                tx.execute(
-                    "UPDATE memories SET consolidation_status = 'active', \
-                         consolidated_into = NULL, importance = ?2, updated_at = ?3 \
-                     WHERE rid = ?1",
-                    params![source, importance, now()],
-                )?;
-            }
-            if !sources.is_empty() {
-                let restored: Vec<Value> = sources
-                    .iter()
-                    .map(|(rid, importance, basis)| {
-                        json!({"rid": rid, "importance": importance, "basis": basis})
-                    })
-                    .collect();
-                self.log_op_in_tx(
-                    tx,
-                    "consolidation_restore",
-                    Some(&summary),
-                    &json!({"summary_rid": summary, "restored": restored}),
-                    None,
-                    None,
-                    self.search_state.load().generation as i64,
-                    None,
-                )?;
-            }
-            back.extend(sources.into_iter().map(|(rid, _, _)| rid));
+            back.extend(self.bring_back_sources(tx, &summary, &HashSet::new())?);
             gone.push(summary);
         }
         Ok((gone, back))
@@ -423,7 +379,7 @@ impl YantrikDB {
     /// Whether `says` has four words in a row from one of `texts`, or a word of
     /// theirs that no memory has any more, not counting `except`. The second
     /// cannot be told on an encrypted store, whose index holds ciphertext.
-    fn repeats(
+    pub(crate) fn repeats(
         &self,
         conn: &Connection,
         except: &str,
@@ -742,6 +698,7 @@ impl YantrikDB {
         if Self::get_meta(&self.conn(), META_BACKFILL)?.as_deref() == Some("pending") {
             let started = std::time::Instant::now();
             self.file_claim_ops_under_their_memory()?;
+            let settled = self.settle_lost_before_upgrade()?;
             let rids = self.forgotten_with_content()?;
             for batch in rids.chunks(200) {
                 self.erase_forgotten(batch)?;
@@ -749,6 +706,7 @@ impl YantrikDB {
             self.set_erase_marker(META_BACKFILL, "done")?;
             tracing::warn!(
                 memories = rids.len(),
+                lost_summaries_settled = settled,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "erased the content of memories forgotten before the upgrade (#467)"
             );

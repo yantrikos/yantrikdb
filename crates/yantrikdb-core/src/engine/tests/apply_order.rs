@@ -409,6 +409,45 @@ fn history() -> Vec<OplogEntry> {
     a.resolve_conflict(&conflict.conflict_id, "keep_a", None, None, None)
         .unwrap();
 
+    // A summary that loses: one source goes with it, one comes back (#472).
+    let said = [
+        rec(&a, "Alice Moreau lives in Berlin"),
+        rec(&a, "Alice Moreau plays the cello"),
+        rec(&a, "Alice Moreau lives in Lisbon"),
+    ];
+    let lives = |rid: &str, city: &str| {
+        let claim = serde_json::json!({
+            "src": "Alice Moreau", "rel_type": "lives_in", "dst": city,
+        });
+        a.attach_claims(rid, &[serde_json::from_value(claim).unwrap()])
+            .unwrap();
+    };
+    let lost = crate::consolidate::consolidate_cluster(
+        &a,
+        &said[..2],
+        "Alice Moreau lives in Berlin and plays the cello",
+        None,
+    )
+    .unwrap();
+    let lost = lost["consolidated_rid"].as_str().unwrap();
+    lives(lost, "Berlin");
+    lives(&said[2], "Lisbon");
+    let conflict = crate::conflict::create_conflict(
+        &a,
+        &ConflictType::IdentityFact,
+        &said[2],
+        lost,
+        Some("Alice Moreau"),
+        Some("lives_in"),
+        "city",
+    )
+    .unwrap();
+    a.resolve_conflict(&conflict.conflict_id, "keep_a", None, None, None)
+        .unwrap();
+    for (rid, status) in said.iter().zip(["tombstoned", "active", "active"]) {
+        assert_eq!(text_and_status(&a, rid).1, status);
+    }
+
     let fire = |rids: &[String]| {
         let trigger = Trigger {
             trigger_type: "decay_review".into(),

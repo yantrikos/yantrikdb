@@ -709,6 +709,10 @@ impl YantrikDB {
     /// Strategies:
     ///   - keep_a: tombstone memory_b, keep memory_a
     ///   - keep_b: tombstone memory_a, keep memory_b
+    ///
+    ///     When the loser is a consolidated summary, only the memories behind
+    ///     it that state the losing claim go with it; the others come back to
+    ///     recall. A summary made from the loser is undone in the same way.
     ///   - keep_both: mark resolved, keep both memories
     ///   - merge: create new memory (new_text required), tombstone both
     pub fn resolve_conflict(
@@ -766,7 +770,7 @@ impl YantrikDB {
                 // broken_target_forgotten instead of deleting it, so the audit
                 // trail survives while the edge leaves the active view.
                 self.link_provenance(winner, loser, LinkType::Supersedes)?;
-                self.forget_keep_text(loser, None)?;
+                self.forget_loser(&conflict, winner, loser)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
             }
@@ -783,7 +787,7 @@ impl YantrikDB {
                 // broken_target_forgotten instead of deleting it, so the audit
                 // trail survives while the edge leaves the active view.
                 self.link_provenance(winner, loser, LinkType::Supersedes)?;
-                self.forget_keep_text(loser, None)?;
+                self.forget_loser(&conflict, winner, loser)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
             }

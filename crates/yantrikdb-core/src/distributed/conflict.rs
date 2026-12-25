@@ -650,6 +650,9 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
             continue;
         }
         seen_pairs.insert(pair);
+        if !conflict_pair_eligible(db, &rid_a, &rid_b)? {
+            continue;
+        }
 
         if let Some(conflict) = create_conflict_if_absent(
             db,

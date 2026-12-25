@@ -73,6 +73,7 @@ pub(crate) mod savepoint;
 mod schema_induction_engine;
 mod selective;
 mod session;
+pub(crate) mod settle;
 mod skills;
 mod snippet;
 pub mod split;

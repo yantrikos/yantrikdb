@@ -712,6 +712,26 @@ impl YantrikDB {
             ts_micros,
             seq,
             erase,
+            None,
+        )
+    }
+
+    /// Tombstone the loser of a conflict, its text kept, and what goes with it.
+    pub(crate) fn tombstone_loser(&self, rid: &str, lost: &super::settle::Lost) -> Result<bool> {
+        self.foreign_commit_precheck()?;
+        let Some(_sync_guard) = self.write_router.try_enter_sync_writer() else {
+            return Err(crate::error::YantrikDbError::ForgetDeferredDuringReembed {
+                rid: rid.to_string(),
+            });
+        };
+        let reason = Some(super::settle::CONFLICT_LOST.to_string());
+        self.tombstone_all(
+            vec![(rid.to_string(), reason, false)],
+            None,
+            (now() * 1_000_000.0) as i64,
+            None,
+            false,
+            Some(lost),
         )
     }
 
@@ -731,14 +751,17 @@ impl YantrikDB {
             (now() * 1_000_000.0) as i64,
             None,
             true,
+            None,
         )?;
         Ok(())
     }
 
     /// Tombstone these memories and whatever goes with them, each given with
     /// its reason and whether a summary takes its sources along. `namespace`
-    /// is that of the first. True when the first was live until now. The
-    /// caller holds the sync-writer guard.
+    /// is that of the first. True when the first was live until now. `lost` is
+    /// the conflict that caused it, if one did. The caller holds the
+    /// sync-writer guard.
+    #[allow(clippy::too_many_arguments)]
     fn tombstone_all(
         &self,
         mut waiting: Vec<(String, Option<String>, bool)>,
@@ -746,6 +769,7 @@ impl YantrikDB {
         ts_micros: i64,
         seq: Option<u64>,
         erase: bool,
+        lost: Option<&super::settle::Lost>,
     ) -> Result<bool> {
         // Taken from the end.
         waiting.reverse();
@@ -784,6 +808,12 @@ impl YantrikDB {
                     waiting.extend(summaries.into_iter().map(|s| (s, reason.clone(), false)));
                     restored.extend(back);
                     erased.get_or_insert_with(Default::default).merge(content);
+                }
+                if let Some(lost) = lost.filter(|l| l.is_due(one.newly, gone.is_empty())) {
+                    let (with_it, back) = self.settle_around(&tx, &rid, lost)?;
+                    let reason = Some(super::settle::CONFLICT_LOST.to_string());
+                    waiting.extend(with_it.into_iter().map(|r| (r, reason.clone(), false)));
+                    restored.extend(back);
                 }
                 gone.push(one);
             }
@@ -863,6 +893,21 @@ impl YantrikDB {
             add(
                 "SELECT rid FROM memories \
                  WHERE consolidated_into = ?1 AND consolidation_status = 'consolidated'",
+                "summary_forgotten",
+                true,
+            )?;
+            // Also sources left behind a summary that lost a conflict because
+            // this one has them too, and such a loser itself.
+            add(
+                "SELECT m.rid FROM consolidation_members c \
+                 JOIN memories m ON m.rid = c.source_rid \
+                 LEFT JOIN memories t ON t.rid = m.consolidated_into \
+                 WHERE c.consolidation_rid = ?1 AND m.erased_at IS NULL \
+                   AND ((m.consolidation_status = 'consolidated' \
+                         AND t.consolidation_status = 'tombstoned' \
+                         AND t.tombstone_reason = 'conflict_lost') \
+                     OR (m.consolidation_status = 'tombstoned' \
+                         AND m.tombstone_reason = 'conflict_lost'))",
                 "summary_forgotten",
                 true,
             )?;
