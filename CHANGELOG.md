@@ -51,10 +51,12 @@ this file up to date; contributors are welcome to add an entry under
     the reason.
   - **What goes with it:** forgetting a consolidated summary also forgets the
     memories behind it; a synthesis goes with any of its sources.
-  - **What does not:** a consolidated summary that was made from a forgotten
-    memory and still quotes it. Forget the summary as well. Also recall query
-    logs, the conversation ring, session summaries, exported packs and
-    backups.
+  - **A summary of a forgotten memory** goes too, because it may repeat it, and
+    the other memories it was made from come back to recall with the importance
+    they had. A summary that someone corrected goes only if it repeats
+    something of the forgotten memory.
+  - **What does not:** recall query logs, the conversation ring, session
+    summaries, exported packs and backups.
   - **To keep the text:** `forget(rid, erase=False)` and
     `forget_with_reason(rid, reason, erase=False)` in Python,
     `forget_keep_text` in Rust. Settling a conflict keeps the text of the
@@ -63,7 +65,8 @@ this file up to date; contributors are welcome to add an entry under
     run this version. A store on an older one keeps its copy until it is
     upgraded.
   - **Upgrade (schema 58), cannot be undone:** the first open erases every
-    memory forgotten before the upgrade and rewrites the file once. This needs
+    memory forgotten before the upgrade, with the summaries made from it, and
+    rewrites the file once. This needs
     as much free disk space again as the file and took 13 s for 490 MB.
     `YANTRIKDB_DEFER_ERASE_SCRUB=1` leaves the rewrite to `scrub_erased()`. The
     losing side of a settled conflict, and the memories behind a summary that

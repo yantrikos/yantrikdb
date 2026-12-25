@@ -706,6 +706,49 @@ impl YantrikDB {
             });
         };
 
+        self.tombstone_all(
+            vec![(rid.to_string(), reason.map(str::to_string), true)],
+            namespace,
+            ts_micros,
+            seq,
+            erase,
+        )
+    }
+
+    /// Erase memories that were forgotten before the upgrade (#467), with the
+    /// summaries that repeat them. Not what was behind a summary: nobody was
+    /// told then that forgetting it would take that along.
+    pub(crate) fn erase_forgotten(&self, rids: &[String]) -> Result<()> {
+        let Some(_sync_guard) = self.write_router.try_enter_sync_writer() else {
+            return Err(crate::error::YantrikDbError::ForgetDeferredDuringReembed {
+                rid: rids[0].clone(),
+            });
+        };
+
+        self.tombstone_all(
+            rids.iter().map(|rid| (rid.clone(), None, false)).collect(),
+            None,
+            (now() * 1_000_000.0) as i64,
+            None,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Tombstone these memories and whatever goes with them, each given with
+    /// its reason and whether a summary takes its sources along. `namespace`
+    /// is that of the first. True when the first was live until now. The
+    /// caller holds the sync-writer guard.
+    fn tombstone_all(
+        &self,
+        mut waiting: Vec<(String, Option<String>, bool)>,
+        namespace: Option<&str>,
+        ts_micros: i64,
+        seq: Option<u64>,
+        erase: bool,
+    ) -> Result<bool> {
+        // Taken from the end.
+        waiting.reverse();
         // Every durable projection of a forget belongs to one transaction, the
         // memories forgotten along with this one included. A crash may leave
         // the in-memory indexes stale until reopen, but SQL can no longer
@@ -713,10 +756,10 @@ impl YantrikDB {
         // half an erase, or a forget without its replication intent.
         let mut gone: Vec<Tombstoned> = Vec::new();
         let mut erased: Option<super::erase::Erased> = None;
+        let mut restored: Vec<String> = Vec::new();
         {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
-            let mut waiting = vec![(rid.to_string(), reason.map(str::to_string), true)];
             let mut seen = std::collections::HashSet::new();
             while let Some((rid, reason, with_sources)) = waiting.pop() {
                 if !seen.insert(rid.clone()) {
@@ -733,8 +776,14 @@ impl YantrikDB {
                     erase,
                 )?;
                 if let Some(content) = content {
-                    erased.get_or_insert_with(Default::default).merge(content);
+                    // Before the summaries: a forgotten summary takes its
+                    // sources along, so they must not be brought back.
                     waiting.extend(Self::forgotten_with(&tx, &rid, with_sources)?);
+                    let (summaries, back) = self.dissolve_summaries_of(&tx, &rid, &content)?;
+                    let reason = Some("source_forgotten".to_string());
+                    waiting.extend(summaries.into_iter().map(|s| (s, reason.clone(), false)));
+                    restored.extend(back);
+                    erased.get_or_insert_with(Default::default).merge(content);
                 }
                 gone.push(one);
             }
@@ -770,6 +819,10 @@ impl YantrikDB {
                 self.cache_invalidate_syntheses(&one.invalidated);
             }
         }
+        // From the stored row: one of them may have been erased after all.
+        for rid in &restored {
+            self.cache_reload(rid)?;
+        }
         if let Some(erased) = erased {
             self.finish_erase(erased);
         }
@@ -802,7 +855,7 @@ impl YantrikDB {
         add(
             "SELECT DISTINCT d.synthesis_rid FROM synthesis_dependencies d \
              JOIN memories m ON m.rid = d.synthesis_rid \
-             WHERE d.source_rid = ?1 AND m.consolidation_status != 'tombstoned'",
+             WHERE d.source_rid = ?1 AND m.erased_at IS NULL",
             "source_forgotten",
             false,
         )?;
@@ -924,6 +977,8 @@ impl YantrikDB {
     /// stores: text, metadata, vector, revisions, and what was extracted from
     /// it. It cannot be brought back. The rid stays as an empty tombstone.
     /// Forgetting a consolidated summary also forgets the memories behind it.
+    /// Forgetting one of the memories behind a summary erases the summary too,
+    /// which may repeat it, and brings the others back to recall.
     /// Use [`Self::forget_keep_text`] to only take a memory out of recall.
     ///
     /// Stamped with engine-supplied `now()` — for byte-deterministic

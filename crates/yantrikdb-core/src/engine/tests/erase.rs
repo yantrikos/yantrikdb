@@ -365,18 +365,8 @@ fn use_everything(db: &YantrikDB) -> (Vec<&'static str>, Vec<String>) {
 
     settle(db);
     db.auto_relate(false, 10_000).unwrap();
-    // Everything but consolidation. A summary it writes is a memory of its own
-    // and outlives its sources: see `a_summary_outlives_a_source_it_quotes`.
-    db.think(&ThinkConfig {
-        run_consolidation: false,
-        ..Default::default()
-    })
-    .unwrap();
-    db.run_maintenance_cycle(&crate::engine::maintenance::MaintenanceCycleConfig {
-        run_think: false,
-        ..Default::default()
-    })
-    .unwrap();
+    db.think(&ThinkConfig::default()).unwrap();
+    db.run_maintenance_cycle(&Default::default()).unwrap();
     settle(db);
 
     let words = vec![
@@ -670,14 +660,10 @@ fn what_goes_with_a_memory_and_what_does_not() {
             )
             .unwrap()
     };
-    // One source: the summary was made from more than that, and stays.
-    s.forget(&sources[0]).unwrap();
-    assert_eq!(status(&sources[0]), ("tombstoned".into(), true));
-    assert_eq!(status(&sources[1]), ("consolidated".into(), false));
-    assert_eq!(status(&summary), ("active".into(), false));
     // The summary: to whoever forgets it, it is the memories behind it.
     s.forget(&summary).unwrap();
     assert_eq!(status(&summary), ("tombstoned".into(), true));
+    assert_eq!(status(&sources[0]), ("tombstoned".into(), true));
     assert_eq!(status(&sources[1]), ("tombstoned".into(), true));
 
     // A synthesis is invalid without any one of its sources, and goes. The
@@ -724,20 +710,89 @@ fn keeping_the_text_is_possible_and_can_be_changed() {
     assert!(!s.forget(&rid).unwrap());
 }
 
-/// The known limit, written down so that a change to it is a decision: only
-/// forgetting the summary removes what it says.
+/// A summary repeats its sources. Forgetting one of them undoes it: the
+/// summary goes, and the other sources are in recall again as they were.
 #[test]
-fn a_summary_outlives_a_source_it_quotes() {
-    let s = store();
-    let sources = [rec(&s, "the code is QUOTIUM"), rec(&s, "ask at the desk")];
-    let summary =
-        crate::consolidate::consolidate_cluster(&s, &sources, "the code is QUOTIUM; ask", None)
-            .unwrap();
+fn forgetting_one_source_undoes_the_summary() {
+    let (s, peer) = (store(), store());
+    let sources = [
+        rec(&s, "the code is QUOTIUM"),
+        rec(&s, "ask at the desk"),
+        rec(&s, "the desk opens at nine"),
+    ];
+    let first = crate::consolidate::consolidate_cluster(
+        &s,
+        &sources[..2],
+        "the code is QUOTIUM; ask at the desk",
+        None,
+    )
+    .unwrap();
+    let first = first["consolidated_rid"].as_str().unwrap().to_string();
+    // And a summary of that summary.
+    let second = crate::consolidate::consolidate_cluster(
+        &s,
+        &[first.clone(), sources[2].clone()],
+        "from nine, code QUOTIUM",
+        None,
+    )
+    .unwrap();
+    let second = second["consolidated_rid"].as_str().unwrap().to_string();
+    sync_bidirectional(&s, &peer).unwrap();
+    assert!(!columns_with(&peer, &["QUOTIUM"]).is_empty());
+
     s.forget(&sources[0]).unwrap();
-    assert!(!columns_with(&s, &["QUOTIUM"]).is_empty());
-    s.forget(summary["consolidated_rid"].as_str().unwrap())
+    sync_bidirectional(&s, &peer).unwrap();
+    for db in [&s, &peer] {
+        assert_gone(db, &["QUOTIUM"]);
+        for rid in [&first, &second] {
+            assert_eq!(
+                db.get(rid).unwrap().unwrap().consolidation_status,
+                "tombstoned"
+            );
+        }
+        for rid in &sources[1..] {
+            let m = db.get(rid).unwrap().unwrap();
+            assert_eq!(m.consolidation_status, "active");
+            assert!((m.importance - 0.9).abs() < 1e-9, "{}", m.importance);
+            assert_eq!(
+                db.scoring_cache.read()[rid].consolidation_status,
+                "active",
+                "back in recall"
+            );
+        }
+    }
+}
+
+/// What someone wrote into a summary is not in its sources, so it goes only if
+/// the summary does repeat the forgotten memory.
+#[test]
+fn a_corrected_summary_that_does_not_repeat_it_stays() {
+    for (correction, stays) in [
+        ("the desk moved to the second floor", true),
+        ("the desk moved, code still QUOTIUM", false),
+        ("the desk moved; ask for the blue key", false),
+    ] {
+        let s = store();
+        let sources = [
+            rec(&s, "code QUOTIUM: ask for the blue key"),
+            rec(&s, "the desk is on the first floor, ask for anything blue"),
+        ];
+        let summary = crate::consolidate::consolidate_cluster(
+            &s,
+            &sources,
+            "code QUOTIUM, first floor",
+            None,
+        )
         .unwrap();
-    assert_gone(&s, &["QUOTIUM"]);
+        let summary = summary["consolidated_rid"].as_str().unwrap();
+        s.correct(summary, Some(correction), None, None, None, "moved")
+            .unwrap();
+        s.forget(&sources[0]).unwrap();
+        let m = s.get(summary).unwrap().unwrap();
+        assert_eq!(m.consolidation_status == "active", stays, "{correction}");
+        let other = s.get(&sources[1]).unwrap().unwrap().consolidation_status;
+        assert_eq!(other == "consolidated", stays, "{correction}");
+    }
 }
 
 /// Settling a conflict tombstones the loser. Nobody asked to erase it.
@@ -814,7 +869,9 @@ fn a_store_that_still_has_the_text_cannot_bring_it_back() {
         // What it holds, and would pass on, is clean. Nothing is asked for
         // again.
         assert_eq!(apply_ops(&c, &old).unwrap().ops_applied, 0);
-        assert_eq!(all_ops(&c).len(), before.len() + forgets.len());
+        let sent: std::collections::HashSet<&String> =
+            before.iter().chain(&forgets).map(|op| &op.op_id).collect();
+        assert_eq!(all_ops(&c).len(), sent.len());
     }
 }
 
@@ -914,9 +971,9 @@ fn an_upgrade_erases_what_was_forgotten_before() {
         path,
         _dir,
     };
-    // Memories nobody named are not touched: only the summary was forgotten,
-    // not the two behind it, and the loser of a conflict was not forgotten.
-    let not_asked = ["SOURCIUM", "SYNTHESIUM"];
+    // The two memories behind the forgotten summary are not touched: nobody was
+    // told then that they would go. Nor is the loser of a conflict.
+    let not_asked = ["SOURCIUM"];
     let gone: Vec<&str> = words
         .iter()
         .copied()

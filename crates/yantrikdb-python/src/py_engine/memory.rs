@@ -999,8 +999,10 @@ impl PyYantrikDB {
     /// Its content is erased, here and on other stores as they sync: text,
     /// metadata, vector, revisions and what was extracted from it. This cannot
     /// be undone. Forgetting a consolidated summary also forgets the memories
-    /// behind it. `erase=False` only takes the memory out of recall and keeps
-    /// the text; forgetting it again without it erases it.
+    /// behind it. Forgetting one of those erases the summary, which may repeat
+    /// it, and brings the others back to recall. `erase=False` only takes the
+    /// memory out of recall and keeps the text; forgetting it again without it
+    /// erases it.
     #[pyo3(signature = (rid, *, erase=true))]
     fn forget(slf: &Bound<'_, Self>, rid: &str, erase: bool) -> PyResult<bool> {
         Self::detached(slf, |db| match erase {

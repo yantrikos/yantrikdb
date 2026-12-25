@@ -18,9 +18,11 @@
 //!   erase. Stores from before that get one rewrite, see
 //!   [`YantrikDB::scrub_erased`].
 //!
+//! A summary made from a forgotten memory goes too, and its other sources come
+//! back to recall: see [`YantrikDB::dissolve_summaries_of`].
+//!
 //! Kept on purpose, because no rid leads to them: recall query logs
-//! (`recall_demand`), the conversation ring, session summaries. A summary made
-//! by a consolidation outlives the memories it was made from.
+//! (`recall_demand`), the conversation ring, session summaries.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -48,6 +50,9 @@ pub(crate) struct Erased {
     names: Vec<String>,
     /// Extraction jobs closed without being run.
     closed_jobs: i64,
+    /// What the memory said, to recognise it in a summary. Only between the
+    /// erase and the end of its transaction; [`Erased::merge`] drops it.
+    texts: Vec<String>,
 }
 
 impl Erased {
@@ -268,6 +273,7 @@ impl YantrikDB {
         }
         self.erase_quoting_patterns(conn, rid, &texts)?;
         self.erase_extracted(conn, rid, &texts, &mut done)?;
+        done.texts = texts;
         Ok(Some(done))
     }
 
@@ -276,24 +282,34 @@ impl YantrikDB {
     /// that was only in this one, and stay as they are, with the rid in their
     /// evidence counted as forgotten.
     /// Mining writes a new description when it finds the pattern again.
+    ///
+    /// All patterns are looked at: the evidence they list is a sample, and one
+    /// may repeat the memory through a summary of it.
     fn erase_quoting_patterns(&self, conn: &Connection, rid: &str, texts: &[String]) -> Result<()> {
+        let linked: BTreeSet<String> = strings(
+            conn,
+            "SELECT pattern_id FROM pattern_evidence WHERE rid = ?1 \
+             UNION SELECT pattern_id FROM pattern_entities WHERE entity_name = ?1",
+            rid,
+        )?
+        .into_iter()
+        .collect();
         let patterns: Vec<[String; 4]> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT pattern_id, description, context, entity_names \
-                 FROM patterns WHERE pattern_id IN \
-                     (SELECT pattern_id FROM pattern_evidence WHERE rid = ?1 \
-                      UNION SELECT pattern_id FROM pattern_entities WHERE entity_name = ?1)",
+                "SELECT pattern_id, description, context, entity_names FROM patterns",
             )?;
-            let rows =
-                stmt.query_map([rid], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
+            let rows = stmt.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        if patterns.is_empty() {
-            return Ok(());
-        }
         let texts: Vec<Vec<String>> = texts.iter().map(|t| crate::graph::tokenize(t)).collect();
-        let quotes = |says: &str| self.quotes(conn, &crate::graph::tokenize(says), &texts);
         for [pattern_id, description, context, names] in patterns {
+            // On an encrypted store it cannot be told which words only this
+            // memory had, so what is linked to it goes whatever it says.
+            let linked = self.is_encrypted() && linked.contains(&pattern_id);
+            let quotes = |says: &str| {
+                let says = crate::graph::tokenize(says);
+                Ok((linked && !says.is_empty()) || self.repeats(conn, "", &says, &texts)?)
+            };
             if quotes(&description)? {
                 conn.execute(
                     "UPDATE patterns SET description = '' WHERE pattern_id = ?1",
@@ -320,20 +336,116 @@ impl YantrikDB {
         Ok(())
     }
 
-    /// Whether `says` has four words in a row from one of `texts`, or a word
-    /// that no other memory has. On an encrypted store the second cannot be
-    /// told, and any text counts as a quote.
-    fn quotes(&self, conn: &Connection, says: &[String], texts: &[Vec<String>]) -> Result<bool> {
-        if self.is_encrypted() {
-            return Ok(!says.is_empty());
+    /// Undo the summaries made from `rid`, which was just erased: put their
+    /// other sources back into recall and return the summaries, for the caller
+    /// to erase, with the sources that came back.
+    ///
+    /// The sources hold all that a summary was made from, so nothing is lost.
+    /// Not so when someone has corrected the summary: then it goes only if it
+    /// repeats something of the forgotten memory.
+    pub(crate) fn dissolve_summaries_of(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        rid: &str,
+        erased: &Erased,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let summaries: Vec<(String, String, bool)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT s.rid, s.text, \
+                        EXISTS (SELECT 1 FROM record_revisions r WHERE r.rid = s.rid) \
+                 FROM consolidation_members c JOIN memories s ON s.rid = c.consolidation_rid \
+                 WHERE c.source_rid = ?1 AND s.erased_at IS NULL",
+            )?;
+            let rows = stmt.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let said: Vec<Vec<String>> = erased
+            .texts
+            .iter()
+            .map(|text| crate::graph::tokenize(text))
+            .collect();
+        let (mut gone, mut back) = (Vec::new(), Vec::new());
+        for (summary, stored, corrected) in summaries {
+            let text = self.decrypt_text(&stored).unwrap_or_default();
+            if corrected && !self.repeats(tx, &summary, &crate::graph::tokenize(&text), &said)? {
+                continue;
+            }
+            let sources: Vec<(String, f64, &'static str)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT m.rid, m.importance, c.prior_importance \
+                     FROM consolidation_members c JOIN memories m ON m.rid = c.source_rid \
+                     WHERE c.consolidation_rid = ?1 AND m.consolidated_into = ?1 \
+                       AND m.consolidation_status = 'consolidated'",
+                )?;
+                let rows = stmt.query_map([&summary], |r| {
+                    let (rid, now, prior): (_, f64, Option<f64>) =
+                        (r.get(0)?, r.get(1)?, r.get(2)?);
+                    Ok(match prior {
+                        Some(prior) => (rid, prior, "stored"),
+                        // Consolidated before the value was kept (v55).
+                        None => (rid, (now / 0.3).min(1.0), "inferred"),
+                    })
+                })?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for (source, importance, _) in &sources {
+                tx.execute(
+                    "UPDATE memories SET consolidation_status = 'active', \
+                         consolidated_into = NULL, importance = ?2, updated_at = ?3 \
+                     WHERE rid = ?1",
+                    params![source, importance, now()],
+                )?;
+            }
+            if !sources.is_empty() {
+                let restored: Vec<Value> = sources
+                    .iter()
+                    .map(|(rid, importance, basis)| {
+                        json!({"rid": rid, "importance": importance, "basis": basis})
+                    })
+                    .collect();
+                self.log_op_in_tx(
+                    tx,
+                    "consolidation_restore",
+                    Some(&summary),
+                    &json!({"summary_rid": summary, "restored": restored}),
+                    None,
+                    None,
+                    self.search_state.load().generation as i64,
+                    None,
+                )?;
+            }
+            back.extend(sources.into_iter().map(|(rid, _, _)| rid));
+            gone.push(summary);
         }
+        Ok((gone, back))
+    }
+
+    /// Whether `says` has four words in a row from one of `texts`, or a word of
+    /// theirs that no memory has any more, not counting `except`. The second
+    /// cannot be told on an encrypted store, whose index holds ciphertext.
+    fn repeats(
+        &self,
+        conn: &Connection,
+        except: &str,
+        says: &[String],
+        texts: &[Vec<String>],
+    ) -> Result<bool> {
         for text in texts {
             if text.windows(4).any(|run| says.windows(4).any(|s| s == run)) {
                 return Ok(true);
             }
+            if self.is_encrypted() {
+                continue;
+            }
             let shared: BTreeSet<&String> = says.iter().filter(|w| text.contains(w)).collect();
             for word in shared {
-                if !self.words_are_elsewhere(conn, word)? {
+                let elsewhere = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM memories_fts f JOIN memories m ON m.rowid = f.rowid \
+                         WHERE memories_fts MATCH ?1 AND m.rid != ?2",
+                    )?
+                    .exists([&format!("\"{word}\"")[..], except])?;
+                if !elsewhere {
                     return Ok(true);
                 }
             }
@@ -631,19 +743,8 @@ impl YantrikDB {
             let started = std::time::Instant::now();
             self.file_claim_ops_under_their_memory()?;
             let rids = self.forgotten_with_content()?;
-            for batch in rids.chunks(500) {
-                let mut done = Erased::default();
-                {
-                    let conn = self.conn();
-                    let tx = conn.unchecked_transaction()?;
-                    for rid in batch {
-                        if let Some(one) = self.erase_in_tx(&tx, rid, now())? {
-                            done.merge(one);
-                        }
-                    }
-                    tx.commit()?;
-                }
-                self.finish_erase(done);
+            for batch in rids.chunks(200) {
+                self.erase_forgotten(batch)?;
             }
             self.set_erase_marker(META_BACKFILL, "done")?;
             tracing::warn!(
