@@ -256,6 +256,34 @@ and keeping the best 5 documents scores 85.0%, while retrieving 5 directly score
 Reproduce: [`python lme_recall_multik.py 500 24`](https://github.com/yantrikos/agent-memory-benchmark)
 (one retrieval per query at k=40, every prefix scored).
 
+### Why this isn't "just another memory MCP server"
+
+A [Nov 2026 analysis of the agent-memory space](https://morethanamachine.com/posts/agent-memory-tarpit/)
+estimates roughly 8,000 "agent memory" repos exist, with 57.6% of a sampled
+cohort holding zero stars — standalone memory servers are crowded, and most
+never get used because coding-agent hosts increasingly ship memory built in.
+Its own framing of what would actually matter: *"[Getting there] depends on
+write-time filtering, contradiction handling, and decay rather than the
+storage engine"* and *"saving the wrong fact causes more damage than
+forgetting one."* The piece was not written about YantrikDB and doesn't
+mention it; it's cited here because the bar it names is the one this project
+targets, not as an endorsement.
+
+Checked against that bar, honestly:
+
+- **Contradiction handling** — YantrikDB detects contradictions between
+  structured or recognized single-valued claims, including polarity and
+  temporal conflicts, and records them for review. Not a general
+  natural-language contradiction checker: arbitrary sentence pairs and
+  multi-valued relations are intentionally not flagged (see "Conflict
+  Detection & Resolution" below).
+- **Decay** — importance scores degrade per-memory over time by default, so
+  an unreviewed fact doesn't stay top-ranked indefinitely.
+- **Write-time filtering** — not yet true in the strict sense the piece
+  means. The conflict scan runs on `think()`, called after memories
+  accumulate or on an app's own schedule, not as a synchronous gate on every
+  write. Worth saying plainly rather than rounding up.
+
 ## Architecture
 
 ### Design Principles
