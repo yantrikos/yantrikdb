@@ -41,6 +41,42 @@ this file up to date; contributors are welcome to add an entry under
   the rule is on, and the tuning fingerprint gains `selective=(...)` and
   `pfilter=...`.
 
+- **`forget` now erases the content for good (#467).** It used to hide the
+  memory from recall and leave its text in the store file, in the search index
+  and in the operation log, from where stores that synced later received it.
+  - **What goes:** text, metadata, vectors, revisions, extracted names and
+    claims no other memory has, and the memory's content in the operation log,
+    triggers, conflicts and patterns. The bytes are zeroed in the file. The rid
+    stays as an empty tombstone with its reason, so do not put the content in
+    the reason.
+  - **What goes with it:** forgetting a consolidated summary also forgets the
+    memories behind it; a synthesis goes with any of its sources.
+  - **A summary of a forgotten memory** goes too, because it may repeat it, and
+    the other memories it was made from come back to recall with the importance
+    they had. A summary that someone corrected goes only if it repeats
+    something of the forgotten memory.
+  - **What does not:** recall query logs, the conversation ring, session
+    summaries, exported packs and backups.
+  - **To keep the text:** `forget(rid, erase=False)` and
+    `forget_with_reason(rid, reason, erase=False)` in Python,
+    `forget_keep_text` in Rust. Settling a conflict keeps the text of the
+    memory that lost.
+  - **On other stores:** they erase it when the forget reaches them, if they
+    run this version. A store on an older one keeps its copy until it is
+    upgraded.
+  - **Upgrade (schema 58), cannot be undone:** the first open erases every
+    memory forgotten before the upgrade, with the summaries made from it, and
+    rewrites the file once. This needs
+    as much free disk space again as the file and took 13 s for 490 MB.
+    `YANTRIKDB_DEFER_ERASE_SCRUB=1` leaves the rewrite to `scrub_erased()`. The
+    losing side of a settled conflict, and the memories behind a summary that
+    was forgotten earlier, are left as they are.
+  - SQLite older than 3.42 can no longer read the search index of the store
+    file. This concerns other programs that open it, not the engine.
+  - `forget` takes about 14 ms instead of 0.3 ms; writing and recall are
+    unchanged. New in `stats()`: `erased_memories`, `tombstoned_with_text`,
+    `erase_scrub_pending`, `erase_wal_pending`.
+
 ### Added
 
 - `YANTRIKDB_PERSON_FILTER` (default `on`, today's behaviour). `off` keeps

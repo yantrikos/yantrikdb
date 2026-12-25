@@ -831,6 +831,21 @@ pub struct RollupMembershipExample {
 /// Engine statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    /// Forgotten memories whose content is gone (#467).
+    #[serde(default)]
+    pub erased_memories: i64,
+    /// Tombstoned memories that still have their text: forgotten with the text
+    /// kept, or the losing side of a settled conflict.
+    #[serde(default)]
+    pub tombstoned_with_text: i64,
+    /// This store comes from before erasing and its file has not been
+    /// rewritten yet: old text may be in its free space. See `scrub_erased`.
+    #[serde(default)]
+    pub erase_scrub_pending: bool,
+    /// The last erase could not empty the WAL file, because something was
+    /// reading the store. The next erase, maintenance cycle or open does it.
+    #[serde(default)]
+    pub erase_wal_pending: bool,
     pub active_memories: i64,
     pub consolidated_memories: i64,
     pub tombstoned_memories: i64,

@@ -766,7 +766,7 @@ impl YantrikDB {
                 // broken_target_forgotten instead of deleting it, so the audit
                 // trail survives while the edge leaves the active view.
                 self.link_provenance(winner, loser, LinkType::Supersedes)?;
-                self.forget(loser)?;
+                self.forget_keep_text(loser, None)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
             }
@@ -783,7 +783,7 @@ impl YantrikDB {
                 // broken_target_forgotten instead of deleting it, so the audit
                 // trail survives while the edge leaves the active view.
                 self.link_provenance(winner, loser, LinkType::Supersedes)?;
-                self.forget(loser)?;
+                self.forget_keep_text(loser, None)?;
                 loser_tombstoned = true;
                 (Some(winner.to_string()), Some(loser.to_string()))
             }
@@ -860,8 +860,9 @@ impl YantrikDB {
                     self.link_provenance(&rid, source, LinkType::DerivedFrom)?;
                 }
 
-                self.forget(&conflict.memory_a)?;
-                self.forget(&conflict.memory_b)?;
+                // Settled, not asked to be forgotten: the text stays (#467).
+                self.forget_keep_text(&conflict.memory_a, None)?;
+                self.forget_keep_text(&conflict.memory_b, None)?;
                 loser_tombstoned = true;
 
                 (Some(rid), None)

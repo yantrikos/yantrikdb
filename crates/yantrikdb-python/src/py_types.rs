@@ -308,6 +308,10 @@ pub fn stats_to_dict(py: Python<'_>, s: &yantrikdb_core::Stats) -> PyResult<PyOb
     dict.set_item("active_memories", s.active_memories)?;
     dict.set_item("consolidated_memories", s.consolidated_memories)?;
     dict.set_item("tombstoned_memories", s.tombstoned_memories)?;
+    dict.set_item("erased_memories", s.erased_memories)?;
+    dict.set_item("tombstoned_with_text", s.tombstoned_with_text)?;
+    dict.set_item("erase_scrub_pending", s.erase_scrub_pending)?;
+    dict.set_item("erase_wal_pending", s.erase_wal_pending)?;
     dict.set_item("archived_memories", s.archived_memories)?;
     dict.set_item("edges", s.edges)?;
     dict.set_item("entities", s.entities)?;

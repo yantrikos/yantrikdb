@@ -993,8 +993,30 @@ impl PyYantrikDB {
         }
     }
 
-    fn forget(slf: &Bound<'_, Self>, rid: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.forget(rid))
+    /// Forget a memory for good. Returns True when it was live and is now
+    /// tombstoned, False when the rid is missing or already tombstoned.
+    ///
+    /// Its content is erased, here and on other stores as they sync: text,
+    /// metadata, vector, revisions and what was extracted from it. This cannot
+    /// be undone. Forgetting a consolidated summary also forgets the memories
+    /// behind it. Forgetting one of those erases the summary, which may repeat
+    /// it, and brings the others back to recall. `erase=False` only takes the
+    /// memory out of recall and keeps the text; forgetting it again without it
+    /// erases it.
+    #[pyo3(signature = (rid, *, erase=true))]
+    fn forget(slf: &Bound<'_, Self>, rid: &str, erase: bool) -> PyResult<bool> {
+        Self::detached(slf, |db| match erase {
+            true => db.forget(rid),
+            false => db.forget_keep_text(rid, None),
+        })
+    }
+
+    /// Rewrite the store file so that nothing deleted before is left in its
+    /// free space. Only a store from before 0.31 needs it, once, and does it by
+    /// itself when first opened unless YANTRIKDB_DEFER_ERASE_SCRUB=1. Needs as
+    /// much free disk space again as the file.
+    fn scrub_erased(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Self::detached(slf, |db| db.scrub_erased())
     }
 
     /// Forget a memory, recording the reason on the tombstone.
@@ -1007,8 +1029,20 @@ impl PyYantrikDB {
     /// and leaves the record active. `reason` is a required `str`;
     /// None is not accepted — to forget without recording a reason,
     /// use `forget`.
-    fn forget_with_reason(slf: &Bound<'_, Self>, rid: &str, reason: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.forget_with_reason(rid, Some(reason)))
+    ///
+    /// The content is erased as `forget` does, and `erase=False` means the
+    /// same. The reason stays, so it should not repeat the content.
+    #[pyo3(signature = (rid, reason, *, erase=true))]
+    fn forget_with_reason(
+        slf: &Bound<'_, Self>,
+        rid: &str,
+        reason: &str,
+        erase: bool,
+    ) -> PyResult<bool> {
+        Self::detached(slf, |db| match erase {
+            true => db.forget_with_reason(rid, Some(reason)),
+            false => db.forget_keep_text(rid, Some(reason)),
+        })
     }
 
     /// Fetch one memory by rid, or None.

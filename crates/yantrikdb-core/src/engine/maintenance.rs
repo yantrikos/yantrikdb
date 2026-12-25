@@ -264,6 +264,14 @@ impl YantrikDB {
             }
         }
 
+        // #467: an erase that a reader kept from emptying the WAL file.
+        if self
+            .erase_wal_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.truncate_wal();
+        }
+
         // Raise edge density: relate entities that co-occur in a memory.
         if config.auto_relate {
             match self.auto_relate(config.dry_run, config.max_auto_relate_edges) {

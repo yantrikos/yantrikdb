@@ -40,6 +40,7 @@ mod encrypted_apply_paths;
 mod encryption_canary;
 #[cfg(feature = "bundled-embedder")]
 mod entity_uuid_admission;
+mod erase;
 mod event_time_columns;
 mod event_time_recall;
 // The explain suite drives the full text path (record_text/

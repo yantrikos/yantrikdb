@@ -30,6 +30,16 @@ impl Drop for CorrectionEpochGuard<'_> {
     }
 }
 
+/// What tombstoning one memory changed, for the indexes in memory.
+struct Tombstoned {
+    rid: String,
+    /// It was live until now.
+    newly: bool,
+    namespace: Option<String>,
+    chunk_idxs: Vec<i64>,
+    invalidated: Vec<String>,
+}
+
 impl YantrikDB {
     pub(crate) fn invalidate_synthesis_dependents_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -632,7 +642,14 @@ impl YantrikDB {
         requested_at_unix_micros: i64,
         seq: Option<u64>,
     ) -> Result<()> {
-        self.tombstone_inner(rid, Some(namespace), reason, requested_at_unix_micros, seq)?;
+        self.tombstone_inner(
+            rid,
+            Some(namespace),
+            reason,
+            requested_at_unix_micros,
+            seq,
+            true,
+        )?;
         Ok(())
     }
 
@@ -655,6 +672,7 @@ impl YantrikDB {
         reason: Option<&str>,
         ts_micros: i64,
         seq: Option<u64>,
+        erase: bool,
     ) -> Result<bool> {
         // THE F1/F2 FORGET-RESURRECTION RACE, closed 2026-08-17.
         //
@@ -688,95 +706,89 @@ impl YantrikDB {
             });
         };
 
-        let ts_secs = (ts_micros as f64) / 1_000_000.0;
+        self.tombstone_all(
+            vec![(rid.to_string(), reason.map(str::to_string), true)],
+            namespace,
+            ts_micros,
+            seq,
+            erase,
+        )
+    }
 
-        // Every durable projection of a forget belongs to one transaction.
-        // A crash may leave the in-memory indexes stale until reopen, but SQL
-        // can no longer expose a tombstoned memory with live entity/chunk/link
-        // projections or without its replication intent.
-        let (was_newly_tombstoned, ns_to_bump, chunk_idxs, invalidated_syntheses): (
-            bool,
-            Option<String>,
-            Vec<i64>,
-            Vec<String>,
-        ) = {
+    /// Erase memories that were forgotten before the upgrade (#467), with the
+    /// summaries that repeat them. Not what was behind a summary: nobody was
+    /// told then that forgetting it would take that along.
+    pub(crate) fn erase_forgotten(&self, rids: &[String]) -> Result<()> {
+        let Some(_sync_guard) = self.write_router.try_enter_sync_writer() else {
+            return Err(crate::error::YantrikDbError::ForgetDeferredDuringReembed {
+                rid: rids[0].clone(),
+            });
+        };
+
+        self.tombstone_all(
+            rids.iter().map(|rid| (rid.clone(), None, false)).collect(),
+            None,
+            (now() * 1_000_000.0) as i64,
+            None,
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Tombstone these memories and whatever goes with them, each given with
+    /// its reason and whether a summary takes its sources along. `namespace`
+    /// is that of the first. True when the first was live until now. The
+    /// caller holds the sync-writer guard.
+    fn tombstone_all(
+        &self,
+        mut waiting: Vec<(String, Option<String>, bool)>,
+        namespace: Option<&str>,
+        ts_micros: i64,
+        seq: Option<u64>,
+        erase: bool,
+    ) -> Result<bool> {
+        // Taken from the end.
+        waiting.reverse();
+        // Every durable projection of a forget belongs to one transaction, the
+        // memories forgotten along with this one included. A crash may leave
+        // the in-memory indexes stale until reopen, but SQL can no longer
+        // expose a tombstoned memory with live entity/chunk/link projections,
+        // half an erase, or a forget without its replication intent.
+        let mut gone: Vec<Tombstoned> = Vec::new();
+        let mut erased: Option<super::erase::Erased> = None;
+        let mut restored: Vec<String> = Vec::new();
+        {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
-            let resolved_ns: Option<String> = match namespace {
-                Some(ns) => Some(ns.to_string()),
-                None => tx
-                    .query_row(
-                        "SELECT namespace FROM memories WHERE rid = ?1",
-                        params![rid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok(),
-            };
-            let changes = tx.execute(
-                "UPDATE memories SET consolidation_status = 'tombstoned', \
-                 updated_at = ?1, tombstone_reason = ?2 \
-                 WHERE rid = ?3 AND consolidation_status != 'tombstoned'",
-                params![ts_secs, reason, rid],
-            )?;
-            let was_newly_tombstoned = changes > 0;
-
-            let chunk_idxs: Vec<i64> = {
-                let mut stmt = tx.prepare("SELECT chunk_idx FROM memory_chunks WHERE rid = ?1")?;
-                let rows = stmt.query_map(params![rid], |r| r.get(0))?;
-                rows.collect::<std::result::Result<_, _>>()?
-            };
-            tx.execute("DELETE FROM memory_chunks WHERE rid = ?1", params![rid])?;
-            // #389: a pending trigger built from this record would keep
-            // listing its text. Unconditional (idempotent), so a trigger that
-            // was persisted against an already-tombstoned record is retired
-            // by the next forget of it too.
-            crate::triggers::expire_triggers_for_forgotten(&tx, rid)?;
-
-            let invalidated_syntheses = if was_newly_tombstoned {
-                Self::invalidate_synthesis_dependents_in_tx(&tx, rid)?
-            } else {
-                Vec::new()
-            };
-
-            if was_newly_tombstoned {
-                tx.execute(
-                    "DELETE FROM memory_entities WHERE memory_rid = ?1",
-                    params![rid],
-                )?;
-                tx.execute(
-                    "UPDATE record_links SET status = 'broken_source_forgotten' \
-                     WHERE source_rid = ?1 AND status = 'active'",
-                    params![rid],
-                )?;
-                tx.execute(
-                    "UPDATE record_links SET status = 'broken_target_forgotten' \
-                     WHERE target_rid = ?1 AND status = 'active'",
-                    params![rid],
-                )?;
-                self.log_op_in_tx(
+            let mut seen = std::collections::HashSet::new();
+            while let Some((rid, reason, with_sources)) = waiting.pop() {
+                if !seen.insert(rid.clone()) {
+                    continue;
+                }
+                // The caller's namespace is for the memory it named.
+                let namespace = namespace.filter(|_| gone.is_empty());
+                let (one, content) = self.tombstone_in_tx(
                     &tx,
-                    "forget",
-                    Some(rid),
-                    &serde_json::json!({
-                        "rid": rid,
-                        "namespace": resolved_ns,
-                        "updated_at_unix_micros": ts_micros,
-                        "reason": reason,
-                    }),
-                    None,
-                    None,
-                    self.search_state.load().generation as i64,
-                    None,
+                    &rid,
+                    namespace,
+                    reason.as_deref(),
+                    ts_micros,
+                    erase,
                 )?;
+                if let Some(content) = content {
+                    // Before the summaries: a forgotten summary takes its
+                    // sources along, so they must not be brought back.
+                    waiting.extend(Self::forgotten_with(&tx, &rid, with_sources)?);
+                    let (summaries, back) = self.dissolve_summaries_of(&tx, &rid, &content)?;
+                    let reason = Some("source_forgotten".to_string());
+                    waiting.extend(summaries.into_iter().map(|s| (s, reason.clone(), false)));
+                    restored.extend(back);
+                    erased.get_or_insert_with(Default::default).merge(content);
+                }
+                gone.push(one);
             }
             tx.commit()?;
-            (
-                was_newly_tombstoned,
-                resolved_ns,
-                chunk_idxs,
-                invalidated_syntheses,
-            )
-        };
+        }
 
         // Always emit a delta tombstone so search() filters it out even
         // before SQL has applied. Cluster followers may have the rid in
@@ -786,34 +798,188 @@ impl YantrikDB {
         // **Issue #41 brainstorm-4 §1.** Snapshot SearchState — the
         // tombstone lands on the active generation's DeltaIndex.
         let seq = self.assign_seq(seq);
-        self.search_state.load().vec_index.tombstone(rid, seq);
-        // Chunked embeddings: the index matches keys by exact string, so
-        // tombstoning the parent does NOT cover its `{rid}#c{idx}` window
-        // keys — each needs its own marker or the windows keep serving a
-        // dead record. Their durable rows were deleted in the transaction
-        // above; only the infallible index markers remain here.
-        for idx in chunk_idxs {
-            let key = crate::vector::chunk::chunk_key(rid, idx as usize);
-            self.search_state.load().vec_index.tombstone(&key, seq);
+        for one in &gone {
+            self.search_state.load().vec_index.tombstone(&one.rid, seq);
+            // Chunked embeddings: the index matches keys by exact string, so
+            // tombstoning the parent does NOT cover its `{rid}#c{idx}` window
+            // keys — a surviving one would keep matching queries after the
+            // record is gone from SQL.
+            for idx in &one.chunk_idxs {
+                let key = crate::vector::chunk::chunk_key(&one.rid, *idx as usize);
+                self.search_state.load().vec_index.tombstone(&key, seq);
+            }
+            if let Some(ns) = &one.namespace {
+                self.bump_visible_seq(ns, seq);
+            }
+            // Engine-internal index updates only when the row was newly
+            // tombstoned (replay-safe: no double-emit on idempotent re-apply).
+            if one.newly {
+                self.graph_index.write().unlink_memory(&one.rid);
+                self.cache_remove(&one.rid);
+                self.cache_invalidate_syntheses(&one.invalidated);
+            }
         }
-        if let Some(ns) = &ns_to_bump {
-            self.bump_visible_seq(ns, seq);
+        // From the stored row: one of them may have been erased after all.
+        for rid in &restored {
+            self.cache_reload(rid)?;
+        }
+        if let Some(erased) = erased {
+            self.finish_erase(erased);
         }
 
-        // Engine-internal index updates only when the row was newly tombstoned
-        // (replay-safe: no double-emit on idempotent re-apply).
-        if was_newly_tombstoned {
-            self.graph_index.write().unlink_memory(rid);
-            self.cache_remove(rid);
-            self.cache_invalidate_syntheses(&invalidated_syntheses);
-        }
-
-        Ok(was_newly_tombstoned)
+        Ok(gone[0].newly)
     }
 
-    /// Tombstone a memory. Returns `true` if the memory was found in a live
-    /// state and newly tombstoned; `false` if rid was missing or already
-    /// tombstoned (both treated as no-ops).
+    /// The memories that go with `rid` when it is erased, each with its reason
+    /// and whether its own hidden sources go too.
+    ///
+    /// - Syntheses made from it: they are invalid without it and never served
+    ///   again, but still quote it.
+    /// - The sources a consolidation hid behind it: to whoever forgets the
+    ///   summary, it *is* those memories. Not for a synthesis reached from one
+    ///   of its sources, whose other sources nobody asked to forget.
+    #[allow(clippy::type_complexity)]
+    fn forgotten_with(
+        tx: &rusqlite::Transaction<'_>,
+        rid: &str,
+        with_sources: bool,
+    ) -> Result<Vec<(String, Option<String>, bool)>> {
+        let mut out = Vec::new();
+        let mut add = |sql: &str, reason: &str, with_sources: bool| -> Result<()> {
+            let mut stmt = tx.prepare_cached(sql)?;
+            for row in stmt.query_map(params![rid], |r| r.get(0))? {
+                out.push((row?, Some(reason.to_string()), with_sources));
+            }
+            Ok(())
+        };
+        add(
+            "SELECT DISTINCT d.synthesis_rid FROM synthesis_dependencies d \
+             JOIN memories m ON m.rid = d.synthesis_rid \
+             WHERE d.source_rid = ?1 AND m.erased_at IS NULL",
+            "source_forgotten",
+            false,
+        )?;
+        if with_sources {
+            add(
+                "SELECT rid FROM memories \
+                 WHERE consolidated_into = ?1 AND consolidation_status = 'consolidated'",
+                "summary_forgotten",
+                true,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Tombstone one memory, erase it if asked, and log the forget op.
+    fn tombstone_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        rid: &str,
+        namespace: Option<&str>,
+        reason: Option<&str>,
+        ts_micros: i64,
+        erase: bool,
+    ) -> Result<(Tombstoned, Option<super::erase::Erased>)> {
+        let ts_secs = (ts_micros as f64) / 1_000_000.0;
+        let resolved_ns: Option<String> = match namespace {
+            Some(ns) => Some(ns.to_string()),
+            None => tx
+                .query_row(
+                    "SELECT namespace FROM memories WHERE rid = ?1",
+                    params![rid],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok(),
+        };
+        let newly = tx.execute(
+            "UPDATE memories SET consolidation_status = 'tombstoned', \
+             updated_at = ?1, tombstone_reason = ?2 \
+             WHERE rid = ?3 AND consolidation_status != 'tombstoned'",
+            params![ts_secs, reason, rid],
+        )? > 0;
+
+        let chunk_idxs: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT chunk_idx FROM memory_chunks WHERE rid = ?1")?;
+            let rows = stmt.query_map(params![rid], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        tx.execute("DELETE FROM memory_chunks WHERE rid = ?1", params![rid])?;
+        // #389: a pending trigger built from this record would keep
+        // listing its text. Unconditional (idempotent), so a trigger that
+        // was persisted against an already-tombstoned record is retired
+        // by the next forget of it too.
+        crate::triggers::expire_triggers_for_forgotten(tx, rid)?;
+
+        let invalidated = if newly {
+            Self::invalidate_synthesis_dependents_in_tx(tx, rid)?
+        } else {
+            Vec::new()
+        };
+        // Before the links below: it needs the memory's names. A memory that
+        // was forgotten with its text kept can still be erased later.
+        let erased = if erase {
+            self.erase_in_tx(tx, rid, ts_secs)?
+        } else {
+            None
+        };
+
+        if newly {
+            tx.execute(
+                "DELETE FROM memory_entities WHERE memory_rid = ?1",
+                params![rid],
+            )?;
+            tx.execute(
+                "UPDATE record_links SET status = 'broken_source_forgotten' \
+                 WHERE source_rid = ?1 AND status = 'active'",
+                params![rid],
+            )?;
+            tx.execute(
+                "UPDATE record_links SET status = 'broken_target_forgotten' \
+                 WHERE target_rid = ?1 AND status = 'active'",
+                params![rid],
+            )?;
+        }
+        if newly || erased.is_some() {
+            self.log_op_in_tx(
+                tx,
+                "forget",
+                Some(rid),
+                &serde_json::json!({
+                    "rid": rid,
+                    "namespace": resolved_ns,
+                    "updated_at_unix_micros": ts_micros,
+                    "reason": reason,
+                    "erase": erase,
+                }),
+                None,
+                None,
+                self.search_state.load().generation as i64,
+                None,
+            )?;
+        }
+        Ok((
+            Tombstoned {
+                rid: rid.to_string(),
+                newly,
+                namespace: resolved_ns,
+                chunk_idxs,
+                invalidated,
+            },
+            erased,
+        ))
+    }
+
+    /// Forget a memory for good. Returns `true` if the memory was found in a
+    /// live state and newly tombstoned; `false` if rid was missing or already
+    /// tombstoned.
+    ///
+    /// **The content is erased** (#467), here and, as they sync, on other
+    /// stores: text, metadata, vector, revisions, and what was extracted from
+    /// it. It cannot be brought back. The rid stays as an empty tombstone.
+    /// Forgetting a consolidated summary also forgets the memories behind it.
+    /// Forgetting one of the memories behind a summary erases the summary too,
+    /// which may repeat it, and brings the others back to recall.
+    /// Use [`Self::forget_keep_text`] to only take a memory out of recall.
     ///
     /// Stamped with engine-supplied `now()` — for byte-deterministic
     /// cluster-replicated tombstones use [`tombstone_with_rid`] instead.
@@ -841,8 +1007,22 @@ impl YantrikDB {
     /// - `None` records no reason (`tombstone_reason` stays NULL).
     ///   Callers with no reason to record use [`Self::forget`], which
     ///   is exactly this method with `None`.
+    /// - The reason is kept when the content is erased, so it should not
+    ///   repeat the content.
     #[tracing::instrument(skip(self))]
     pub fn forget_with_reason(&self, rid: &str, reason: Option<&str>) -> Result<bool> {
+        self.forget_as(rid, reason, true)
+    }
+
+    /// Take a memory out of recall but keep its text, revisions and ops, as
+    /// `forget` did before #467. Peers keep theirs too. Forgetting it again
+    /// with [`Self::forget`] erases it.
+    #[tracing::instrument(skip(self))]
+    pub fn forget_keep_text(&self, rid: &str, reason: Option<&str>) -> Result<bool> {
+        self.forget_as(rid, reason, false)
+    }
+
+    fn forget_as(&self, rid: &str, reason: Option<&str>, erase: bool) -> Result<bool> {
         if let Some(reason) = reason {
             if reason.trim().is_empty() {
                 return Err(YantrikDbError::InvalidInput(
@@ -857,7 +1037,7 @@ impl YantrikDB {
         let reason = reason.map(str::trim);
         self.foreign_commit_precheck()?;
         let ts_micros = (now() * 1_000_000.0) as i64;
-        self.tombstone_inner(rid, None, reason, ts_micros, None)
+        self.tombstone_inner(rid, None, reason, ts_micros, None, erase)
     }
 
     /// Current search-state generation. The generation bumps monotonically on

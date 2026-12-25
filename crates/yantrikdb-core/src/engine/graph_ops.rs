@@ -1211,7 +1211,9 @@ impl YantrikDB {
         // Log to oplog as "claim" operation
         self.log_op(
             "claim",
-            Some(&claim_id),
+            // Filed under the memory it came from, so that erasing the memory
+            // finds it (#467).
+            Some(source_memory_rid.unwrap_or(&claim_id)),
             &serde_json::json!({
                 "claim_id": claim_id,
                 "src": src_resolved,
@@ -2019,6 +2021,34 @@ impl super::YantrikDB {
              ON CONFLICT(namespace, rel_type, phrase) DO UPDATE SET \
              pair_count = ?4, active = ?5, last_seen = ?6",
             params![namespace, rel_type, phrase, pairs, active, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Bring the templates of one relation in line with the pairs that still
+    /// support them, after some were removed.
+    pub(crate) fn recount_relation_templates(
+        conn: &rusqlite::Connection,
+        namespace: &str,
+        rel_type: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE learned_relation_patterns AS p SET pair_count = \
+                 (SELECT COUNT(*) FROM learned_relation_pattern_support s \
+                  WHERE s.namespace = p.namespace AND s.rel_type = p.rel_type \
+                    AND s.phrase = p.phrase) \
+             WHERE namespace = ?1 AND rel_type = ?2",
+            params![namespace, rel_type],
+        )?;
+        conn.execute(
+            "UPDATE learned_relation_patterns SET active = pair_count >= ?3 \
+             WHERE namespace = ?1 AND rel_type = ?2",
+            params![namespace, rel_type, TEMPLATE_PROMOTION_PAIRS],
+        )?;
+        conn.execute(
+            "DELETE FROM learned_relation_patterns \
+             WHERE namespace = ?1 AND rel_type = ?2 AND pair_count = 0",
+            params![namespace, rel_type],
         )?;
         Ok(())
     }

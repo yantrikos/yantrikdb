@@ -2693,7 +2693,8 @@ mod restore_tests {
         let db = YantrikDB::new(":memory:", 8).unwrap();
         let rids = seed(&db, &[("alpha fact", 0.6), ("beta fact", 0.5)]);
         let summary = consolidated(&db, &rids);
-        assert!(db.forget(&rids[1]).unwrap());
+        // With its text kept: an erase undoes the summary by itself.
+        assert!(db.forget_keep_text(&rids[1], None).unwrap());
 
         let out = super::restore_from_consolidation(&db, &summary, false).unwrap();
         let restored: Vec<&str> = out["restored"]
