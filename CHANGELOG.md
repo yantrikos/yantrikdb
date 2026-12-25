@@ -8,7 +8,26 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.31.0 — 2026-12-25
+
 ### Upgrade notes
+
+**Back up the store before the first start.** That start cannot be undone:
+
+- The schema goes from 56 to 58. The content of every memory forgotten before
+  the upgrade is erased for good and the file is rewritten once.
+- Do not open the store with an older engine afterwards. 0.30.0 and earlier do
+  not refuse it, but what they forget keeps its text, and no later start erases
+  that.
+- If other processes have the store open, the file rewrite may have to wait.
+  `stats()["erase_scrub_pending"]` stays true until a later start or
+  `scrub_erased()` finishes it. Upgrade all processes that share a store
+  together.
+- Rust: `MaintenanceCycleConfig` and `TickConfig` gain the public field
+  `run_consolidation`. Code that builds them with a full struct literal must
+  set it.
+
+What behaves differently:
 
 - **`think()` no longer merges similar memories unless you ask.**
   `run_consolidation` is now off by default, in `think()`, the maintenance
@@ -29,8 +48,7 @@ this file up to date; contributors are welcome to add an entry under
 - Recall scores and order change only on queries where the selective-match
   rule fires (see Changed); on every other query the rule changes nothing.
   `YANTRIKDB_SELECTIVE_MATCH=off` restores 0.30.0 scoring at the next
-  process start. No schema change, no new API parameter, no change to
-  `RecallResult`.
+  process start. The rule needs no schema change and no new API parameter.
 - New stored state: when the rule raises a row, that row's impression is
   written with `weight_generation = -1`, a marker the ranking learner skips.
   0.30.0's learner does not know the marker, so before downgrading to
