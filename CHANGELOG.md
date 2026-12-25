@@ -105,6 +105,21 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- Synced changes now have the same effect whatever order they arrive in.
+  They can arrive out of order when a peer was offline while others synced
+  through a hub, or when a store fills a gap left by an earlier sync.
+  Before this:
+  - a forgotten memory came back, with its text, when its record arrived
+    after the forget; the losing side of a resolved conflict came back too;
+  - a correction that arrived before its memory was lost for good, and an
+    older correction that arrived last replaced the newer text;
+  - a memory merged into a summary showed up again beside it, and a
+    summary could land in the `default` namespace;
+  - an unlink, a conflict resolution or a trigger step that arrived before
+    the thing it changes was lost, and an old unlink removed a newer link.
+
+  A store that syncs a forget for a memory it never received now keeps an
+  empty tombstoned row for it. Forget ops carry the memory's namespace.
 - The credential vault no longer replaces its key when the key cannot be
   read (#460). A failed read counted as "no key yet", so
   `vault_encryption` and `set_passphrase` could write a new key over the

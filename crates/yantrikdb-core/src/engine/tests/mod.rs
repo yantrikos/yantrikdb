@@ -9,6 +9,7 @@ mod helpers;
 use self::helpers::*;
 
 mod alias_migration;
+mod apply_order;
 mod backpressure_lifecycle;
 mod basics;
 mod batch_capacity;
