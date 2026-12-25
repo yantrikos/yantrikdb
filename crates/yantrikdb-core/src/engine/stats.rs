@@ -77,6 +77,13 @@ impl YantrikDB {
             [],
             |row| row.get(0),
         )?;
+        let erased_memories: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM memories WHERE erased_at IS NOT NULL{ns_filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        let erase_scrub_pending =
+            Self::get_meta(&conn, "erase_scrub_467")?.as_deref() == Some("pending");
         let archived = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM memories WHERE storage_tier = 'cold'{}",
@@ -274,6 +281,12 @@ impl YantrikDB {
             active_memories: active,
             consolidated_memories: consolidated,
             tombstoned_memories: tombstoned,
+            erased_memories,
+            tombstoned_with_text: tombstoned - erased_memories,
+            erase_scrub_pending,
+            erase_wal_pending: self
+                .erase_wal_pending
+                .load(std::sync::atomic::Ordering::Relaxed),
             archived_memories: archived,
             edges,
             entities,
@@ -1379,7 +1392,23 @@ impl YantrikDB {
         Ok(())
     }
 
-    fn apply_materialize_record_post(&self, payload_json: &str) -> Result<()> {
+    pub(crate) fn apply_materialize_record_post(&self, payload_json: &str) -> Result<()> {
+        self.extract_from_new_record(payload_json)?;
+        self.recheck_erased(payload_json)
+    }
+
+    /// The memory may have been forgotten while this thread was working on
+    /// the text it had read before (#467).
+    fn recheck_erased(&self, payload_json: &str) -> Result<()> {
+        let payload: serde_json::Value = serde_json::from_str(payload_json)?;
+        if let Some(rid) = payload["rid"].as_str() {
+            let text = payload["text"].as_str().unwrap_or_default();
+            self.drop_if_erased(rid, &self.decrypt_text(text).unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
+    fn extract_from_new_record(&self, payload_json: &str) -> Result<()> {
         let payload: serde_json::Value = serde_json::from_str(payload_json).map_err(|e| {
             crate::error::YantrikDbError::InvalidInput(format!(
                 "materialize_record_post: payload parse failed: {e}"
@@ -1758,6 +1787,11 @@ impl YantrikDB {
     /// Idempotent on every loop step (INSERT OR IGNORE, ON CONFLICT DO UPDATE
     /// with mention_count guarded by `was_new_row`).
     fn apply_materialize_record_with_rid_post(&self, payload_json: &str) -> Result<()> {
+        self.link_named_entities(payload_json)?;
+        self.recheck_erased(payload_json)
+    }
+
+    fn link_named_entities(&self, payload_json: &str) -> Result<()> {
         let payload: serde_json::Value = serde_json::from_str(payload_json).map_err(|e| {
             crate::error::YantrikDbError::InvalidInput(format!(
                 "materialize_record_with_rid_post: payload parse failed: {e}"

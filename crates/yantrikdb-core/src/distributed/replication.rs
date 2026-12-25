@@ -337,6 +337,22 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
     let mut has_relate_or_record = false;
 
     for op in ops {
+        // An op about a memory erased here must not bring its content back,
+        // whoever still has it (#467). It is stored, and passed on, without.
+        let stripped = crate::engine::erase::guard_incoming(&db.conn(), &op.op_type, &op.payload)?
+            .map(|(op_type, payload)| OplogEntry {
+                op_type,
+                payload,
+                embedding: None,
+                embedding_hash: None,
+                ..op.clone()
+            });
+        let op = stripped.as_ref().unwrap_or(op);
+        // Older peers file a claim under its own id (#467).
+        let target_rid = match op.payload["source_memory_rid"].as_str() {
+            Some(rid) if op.op_type == "claim" => Some(rid),
+            _ => op.target_rid.as_deref(),
+        };
         // Check if we already have this op (idempotent)
         let exists: bool = db.conn().query_row(
             "SELECT COUNT(*) > 0 FROM oplog WHERE op_id = ?1",
@@ -377,7 +393,7 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
                 op.op_id,
                 op.op_type,
                 op.timestamp,
-                op.target_rid,
+                target_rid,
                 payload_str,
                 op.actor_id,
                 op.hlc,
@@ -387,6 +403,14 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
             ])?;
 
         applied += 1;
+    }
+
+    // Once for all the forgets of the batch.
+    if db
+        .erase_wal_pending
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        db.truncate_wal();
     }
 
     // Backfill memory_entities if any relate/record ops were applied.
@@ -692,8 +716,8 @@ fn materialize_one(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
             }
         }
         "forget" => {
-            let invalidated_syntheses =
-                materialize_forget(&*db.conn(), db.encryption(), &op.payload, &op.origin_actor)?;
+            let (invalidated_syntheses, erased) =
+                materialize_forget(db, &op.payload, &op.origin_actor)?;
             // Remove from scoring cache + vec index + graph index
             let rid = op.payload["rid"].as_str().unwrap_or_default();
             if !rid.is_empty() {
@@ -732,6 +756,37 @@ fn materialize_one(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                 db.purge_chunks(rid, _seq)?;
                 db.graph_index.write().unlink_memory(rid);
                 db.cache_invalidate_syntheses(&invalidated_syntheses);
+                if let Some(erased) = erased {
+                    db.finish_erase_in_memory(erased);
+                }
+            }
+        }
+        // A memory whose content was erased before it got here: leave its empty
+        // row, so that nothing else can. The forget op that follows, or came
+        // before, says the rest.
+        crate::engine::erase::OP_ERASED => {
+            if let Some(rid) = op.payload["rid"].as_str() {
+                let conn = db.conn();
+                let known: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM memories WHERE rid = ?1)",
+                    params![rid],
+                    |row| row.get(0),
+                )?;
+                if !known {
+                    let tx = conn.unchecked_transaction()?;
+                    leave_tombstone(
+                        &tx,
+                        db.encryption(),
+                        rid,
+                        op.payload["namespace"].as_str(),
+                        op.timestamp,
+                        None,
+                        crate::engine::erase::OP_ERASED,
+                        &op.origin_actor,
+                    )?;
+                    db.erase_in_tx(&tx, rid, op.timestamp)?;
+                    tx.commit()?;
+                }
             }
         }
         "consolidate" => {
@@ -1434,11 +1489,10 @@ fn leave_tombstone(
 
 /// Materialize a "forget" op: tombstone always wins.
 fn materialize_forget(
-    conn: &Connection,
-    enc: Option<&crate::encryption::EncryptionProvider>,
+    db: &YantrikDB,
     payload: &serde_json::Value,
     source_actor: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<crate::engine::erase::Erased>)> {
     let rid = payload["rid"].as_str().unwrap_or_default();
     let updated_at = payload["updated_at"]
         .as_f64()
@@ -1450,7 +1504,7 @@ fn materialize_forget(
         .unwrap_or(0.0);
 
     if rid.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
 
     // The forget op carries the caller's reason (tombstone_inner puts it
@@ -1459,13 +1513,14 @@ fn materialize_forget(
     // one never has it rewritten by a later op.
     let reason = payload["reason"].as_str();
 
+    let conn = db.conn();
     let tx = conn.unchecked_transaction()?;
     // Tombstone always wins — even if the memory doesn't exist locally yet:
     // a row is left in its place, so the record op that arrives later adds
     // nothing. Without it the forgotten memory came back in full.
     leave_tombstone(
         &tx,
-        enc,
+        db.encryption(),
         rid,
         payload["namespace"].as_str(),
         updated_at,
@@ -1506,6 +1561,13 @@ fn materialize_forget(
          WHERE target_rid = ?1 AND status = 'active'",
         params![rid],
     )?;
+    // While the memory's names are still there. The origin sends a forget of
+    // its own for each memory that goes with this one.
+    let erased = if crate::engine::erase::asks_to_erase(payload) {
+        db.erase_in_tx(&tx, rid, updated_at)?
+    } else {
+        None
+    };
     // The origin drops these in tombstone_inner.
     tx.execute(
         "DELETE FROM memory_entities WHERE memory_rid = ?1",
@@ -1518,7 +1580,7 @@ fn materialize_forget(
 
     // HNSW vec index removal is handled by the materialize_op dispatcher
 
-    Ok(invalidated_syntheses)
+    Ok((invalidated_syntheses, erased))
 }
 
 /// Materialize a "consolidate" op: insert into consolidation_members (set-union).

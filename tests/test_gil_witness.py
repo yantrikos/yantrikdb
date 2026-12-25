@@ -673,6 +673,7 @@ RELEASES = {
     "rebuild_vec_index": lambda db, c: db.rebuild_vec_index(),
     "rebuild_graph_index": lambda db, c: db.rebuild_graph_index(),
     "repair_tool_call_artifacts": lambda db, c: db.repair_tool_call_artifacts(),
+    "scrub_erased": lambda db, c: db.scrub_erased(),
     "refresh_embeddings": lambda db, c: db.refresh_embeddings(),
     "recalibrate_unused_importance": lambda db, c: db.recalibrate_unused_importance(),
     "split_oversized_episodes": lambda db, c: db.split_oversized_episodes(),

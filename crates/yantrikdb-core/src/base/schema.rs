@@ -26,7 +26,7 @@
 // v52 adds token_case_stats, the store's own lexicon for entity admission.
 // v56 adds memories.fact_key (named facts, base::fact_key) and its partial
 // lookup index.
-pub const SCHEMA_VERSION: i32 = 57;
+pub const SCHEMA_VERSION: i32 = 58;
 
 pub const SCHEMA_SQL: &str = "
 -- Memory records: the source of truth
@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS memories (
 
     -- v25 (RFC issue #9): cluster-replication determinism columns
     tombstone_reason TEXT,                     -- caller-supplied reason for tombstone_with_rid (NULL for live rows)
+    erased_at REAL,                            -- v58 (#467): when the content of a forgotten memory was removed; NULL = still there
     created_at_unix_micros INTEGER NOT NULL DEFAULT 0, -- caller-supplied i64 micros, materialized at leader for byte-deterministic follower replay
     embedding_model TEXT,                      -- engine-deterministic-surface version pin (e.g. 'bge-base-en-v1.5'); RFC 013 may swap for richer type
 
@@ -3482,4 +3483,10 @@ INSERT OR IGNORE INTO oplog_seq (op_id, origin_actor)
     WHERE hlc IS NOT NULL AND op_type NOT LIKE 'materialize\\_%' ESCAPE '\\'
     ORDER BY hlc, op_id;
 DELETE FROM sync_peers;
+";
+
+pub const MIGRATE_V57_TO_V58: &str = "
+-- v58 (#467): forgetting removes the content. Existing forgotten memories are
+-- erased after the open (engine::erase), which needs the keys.
+ALTER TABLE memories ADD COLUMN erased_at REAL;
 ";

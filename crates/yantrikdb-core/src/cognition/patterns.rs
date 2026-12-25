@@ -205,10 +205,9 @@ fn entity_label(db: &YantrikDB, conn: &rusqlite::Connection, name: &str) -> Stri
     if !crate::knowledge::graph::is_uuid_shaped(name) {
         return name.to_string();
     }
-    // Only ACTIVE rows. `forget()` does not scrub the text — it sets
-    // `consolidation_status = 'tombstoned'` and leaves the content in place —
-    // so an unfiltered read would print a forgotten record's text into a
-    // pattern description, which defeats the forget.
+    // Only ACTIVE rows. A tombstoned one can still have its text (forgotten
+    // with the text kept, or the losing side of a conflict), and an unfiltered
+    // read would print it into a pattern description.
     let stored: Option<String> = conn
         .query_row(
             "SELECT text FROM memories WHERE rid = ?1 AND consolidation_status = 'active'",
