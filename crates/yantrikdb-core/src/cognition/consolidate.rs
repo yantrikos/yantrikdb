@@ -66,6 +66,25 @@ pub(crate) fn compression_gist_cannot_seed(m: &MemoryWithEmbedding) -> bool {
         .unwrap_or(false)
 }
 
+/// The one documented consolidation opt-out: a record carrying
+/// `metadata.consolidation = "never"` is excluded from the automatic
+/// similarity scan, as both seed and member, so a high cosine score alone
+/// can never retire it into a summary. There is deliberately no alias: no
+/// `record_class` value and no `metadata.source` value opts a record out,
+/// because `source` is the provenance mechanism axis and `record_class` is
+/// caller vocabulary the engine does not interpret.
+///
+/// The opt-out governs the automatic scan only. The explicit entry points
+/// ([`consolidate_cluster`], [`summarize_cluster`], [`record_synthesis`])
+/// merge the rids they are handed: an explicit call is the caller's own
+/// instruction, and it still merges an opted-out record.
+fn consolidation_opted_out(m: &MemoryWithEmbedding) -> bool {
+    m.metadata
+        .get("consolidation")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("never"))
+}
+
 /// Find clusters of related memories using greedy agglomerative approach.
 ///
 /// Two memories can cluster together if:
@@ -117,7 +136,9 @@ pub fn find_clusters(
 
         // Seed selection only. A record rejected here is NOT marked used, so it
         // stays eligible as a member of a cluster some other record seeds.
-        if seed_excluded.is_some_and(|pred| pred(&memories[i])) {
+        if consolidation_opted_out(&memories[i])
+            || seed_excluded.is_some_and(|pred| pred(&memories[i]))
+        {
             continue;
         }
 
@@ -135,6 +156,9 @@ pub fn find_clusters(
         // correct and complete candidate set.
         for &j in &indices[seed_pos + 1..] {
             if used.contains(&j) {
+                continue;
+            }
+            if consolidation_opted_out(&memories[j]) {
                 continue;
             }
 
@@ -234,6 +258,11 @@ pub fn extractive_summary(memories: &[MemoryWithEmbedding]) -> String {
 ///
 /// Refuses an empty cluster, unknown rids, and members already consolidated
 /// (double-consolidating would orphan the first consolidation's members).
+///
+/// The `metadata.consolidation = "never"` opt-out does NOT apply here: it
+/// governs the automatic similarity scan, and an explicit call naming the
+/// rids is the caller's own instruction, so it still merges an opted-out
+/// record.
 pub fn consolidate_cluster(
     db: &YantrikDB,
     source_rids: &[String],
@@ -818,6 +847,11 @@ pub fn restore_from_consolidation(
             None,
         )?;
     }
+    // No edge retraction here: consolidation writes `DerivedFrom` lineage
+    // edges (summary -> source), which carry no correctness claim and do
+    // not demote a record in recall, so a restored source needs no unlink
+    // to surface again — and the edge stays true (the summary WAS derived
+    // from the source) after the restore.
     Ok(serde_json::json!({
         "summary_rid": summary_rid,
         "restored": restored,
@@ -1429,6 +1463,21 @@ fn commit_consolidation(
         let meta_obj = meta
             .as_object_mut()
             .expect("record_synthesis normalized metadata to an object");
+        let source_provenance: Vec<serde_json::Value> = source_rids
+            .iter()
+            .map(|source_rid| {
+                let source: String = db.conn().query_row(
+                    "SELECT source FROM memories WHERE rid = ?1",
+                    rusqlite::params![source_rid],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::json!({"rid": source_rid, "source": source}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        meta_obj.insert(
+            "source_provenance".into(),
+            serde_json::json!(source_provenance),
+        );
         meta_obj.insert("consolidated_from".into(), serde_json::json!(source_rids));
         meta_obj.insert("evidence_ids".into(), serde_json::json!(evidence_ids));
         meta_obj.insert("cluster_size".into(), serde_json::json!(cluster.len()));
@@ -1607,7 +1656,8 @@ fn commit_consolidation(
             }
         }
 
-        // 6. Insert consolidation_members (set-union CRDT) and mark sources
+        // 6. Insert consolidation_members (set-union CRDT), write the
+        // lineage edges, and mark sources
         {
             let conn = db.conn();
             let hlc_ts = db.tick_hlc();
@@ -1615,6 +1665,30 @@ fn commit_consolidation(
             let actor_id = db.actor_id().to_string();
 
             for source_rid in &source_rids {
+                // Lineage edge (summary -> source), destructive mode only.
+                // `DerivedFrom`, never `Supersedes`: a summary is not a
+                // newer value of its sources, so it must not pass the
+                // single-successor gate (a source already superseded by
+                // another record failed the whole commit here, after the
+                // summary row had landed, and every retry added another
+                // orphan summary) and must not demote the source in
+                // recall. Written through the internal link path, on this
+                // same connection, in the same pass as the membership row
+                // below: no `caller_used` ranking labels, no gate, and the
+                // edge commits with the membership it belongs to.
+                // `consolidation_members` and `metadata.consolidated_from`
+                // carry the same lineage for readers that do not walk
+                // edges.
+                if !additive {
+                    db.link_on(
+                        &conn,
+                        &consolidated_rid,
+                        &RecordLink {
+                            target_rid: source_rid.clone(),
+                            link_type: LinkType::DerivedFrom,
+                        },
+                    )?;
+                }
                 conn.execute(
                     "INSERT OR IGNORE INTO consolidation_members \
                      (consolidation_rid, source_rid, hlc, actor_id) \
@@ -1802,6 +1876,61 @@ mod tests {
             metadata,
             ..make_mem(rid, text, embedding, created_at, importance)
         }
+    }
+
+    #[test]
+    fn consolidation_never_records_do_not_cluster_on_cosine_similarity_alone() {
+        let vec = vec![1.0f32, 0.0, 0.0, 0.0];
+        let mems = vec![
+            make_mem_with_meta(
+                "opted-out-a",
+                "A record that must never be similarity-consolidated",
+                vec.clone(),
+                1.0,
+                0.8,
+                serde_json::json!({"consolidation": "never"}),
+            ),
+            make_mem_with_meta(
+                "opted-out-b",
+                "Another opted-out record with the same wording",
+                vec.clone(),
+                2.0,
+                0.8,
+                serde_json::json!({"consolidation": "never"}),
+            ),
+        ];
+        assert_eq!(
+            cosine_similarity(&mems[0].embedding, &mems[1].embedding),
+            1.0
+        );
+        assert!(find_clusters(&mems, None, 0.9, 7.0, 2, 10, None).is_empty());
+
+        // No alias: neither a `record_class` value nor
+        // `metadata.source == "correction"` opts a record out. Those keys
+        // are caller vocabulary and the provenance mechanism axis; the
+        // engine interprets only `metadata.consolidation`.
+        let alias_mems = vec![
+            make_mem_with_meta(
+                "ruling-a",
+                "A governance ruling with the standard house wording",
+                vec.clone(),
+                1.0,
+                0.8,
+                serde_json::json!({"record_class": "ruling"}),
+            ),
+            make_mem_with_meta(
+                "ruling-b",
+                "A different governance ruling with the same standard house wording",
+                vec,
+                2.0,
+                0.8,
+                serde_json::json!({"source": "correction"}),
+            ),
+        ];
+        assert!(
+            !find_clusters(&alias_mems, None, 0.9, 7.0, 2, 10, None).is_empty(),
+            "record_class/source must not act as a consolidation opt-out"
+        );
     }
 
     /// Issue #253. A compression gist (`pre_compression=true`) is written at

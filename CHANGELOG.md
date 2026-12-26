@@ -284,6 +284,38 @@ What behaves differently:
 - **`relationship_insight` finds hubs it used to miss (#431, #432).** It
   limited its candidate query to 10 rows before filtering entities, so ten
   id-like hubs could hide a real one ranked below them.
+### Behaviour changes (provenance port follow-up)
+
+- **Consolidation no longer writes `Supersedes` edges.** A summary is not a
+  newer value of its sources. Destructive consolidation now writes a
+  `DerivedFrom` lineage edge (summary → source) through the engine-internal
+  link path, in the same pass as the `consolidation_members` rows: no
+  single-successor gate and no `caller_used` ranking labels. Previously, a
+  source that already had a successor made consolidation fail mid-commit
+  with `SupersedeConflict` after the summary row had landed, leaving an
+  orphan summary with no membership rows on every pass; and the
+  `Supersedes` edge hid consolidated sources from
+  `recall(include_consolidated=true)`. Lineage remains available in
+  `consolidation_members` and `metadata.consolidated_from`.
+- **Consolidation opt-out is one documented key:**
+  `metadata.consolidation = "never"` excludes a record from the automatic
+  similarity scan (`consolidate()` / `think()`), as seed and as member.
+  There is no alias: no `record_class` value and no `metadata.source`
+  value opts a record out. Explicit calls (`consolidate_cluster`,
+  `summarize_cluster`, `record_synthesis`) do **not** honour the opt-out —
+  they merge the rids they are handed.
+- **`source_provenance` is out of the Consolidation idempotency digest.**
+  The engine stamps each source's stored `source` into summary metadata
+  under `source_provenance`; being engine-derived, it is excluded from the
+  tag-3 payload digest (#330's rule), so keyed summaries and
+  `record_synthesis` evidence claims written before the stamp existed
+  replay on an honest retry instead of failing with `IdempotencyConflict`.
+  The key remains in the stored metadata.
+- **`memories.origin_actor` is stamped on every write path** with the
+  writing engine's actor id — `record`, `record_text`, `record_batch`,
+  `record_queued`, and `record_with_rid` (pack import / cluster apply,
+  which previously left it NULL). Replication carries the stamp: a
+  follower's row keeps the leader's `origin_actor`.
 
 ## 0.30.0 — 2026-12-15
 

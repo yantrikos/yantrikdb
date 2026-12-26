@@ -560,6 +560,153 @@ fn a_source_importance_change_does_not_prevent_the_replay() {
     assert_eq!(second["consolidated_rid"], first["consolidated_rid"]);
 }
 
+/// PR 435 round 2, item 5: a `record_synthesis` evidence-v1 claim written
+/// BEFORE the engine stamped `source_provenance` into synthesis metadata
+/// was digested over metadata without that key. Rebuild that exact legacy
+/// state: stored row metadata stripped of the stamp, claim digest
+/// recomputed over the stripped metadata with its clocks read from the
+/// source rows (byte-identical to what the pre-stamp engine stored,
+/// because the digest construction agrees on metadata that has no such
+/// key, and neither engine ever digested clocks parsed out of JSON
+/// text). The honest retry, whose metadata
+/// the current engine rebuilds WITH the stamp, must still replay: the
+/// stamp is engine-derived and out of the Consolidation digest (#330).
+#[test]
+fn synthesis_written_before_source_provenance_still_replays() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["delta one", "delta two"]);
+    // Pin the source clocks, and pin them to values that do NOT survive a
+    // JSON text round trip under serde_json's default features (no
+    // `float_roundtrip`): 1766000000.0000021 serializes exactly, then the
+    // default parser lands one ULP low, at 1766000000.000002. A wall-clock
+    // seed hits such a value only sometimes (measured: about 12% of
+    // nanosecond-resolution epoch timestamps), which is how this test
+    // passed locally and on Linux/macOS CI and failed only on the Windows
+    // job of PR 435. The pinned clocks make the hazard deterministic on
+    // every platform instead of a coin flip on when CI happens to run.
+    for (rid, ts) in rids.iter().zip([1766000000.0000021, 1766000100.0000021]) {
+        db.conn()
+            .execute(
+                "UPDATE memories SET created_at = ?1 WHERE rid = ?2",
+                rusqlite::params![ts, rid],
+            )
+            .unwrap();
+    }
+
+    let first = synthesis(&db, &rids, SYNTH_TEXT, "k-pre-stamp").unwrap();
+    let rid = first["consolidated_rid"].as_str().unwrap().to_string();
+
+    let (stored_meta, key, created_at): (serde_json::Value, String, f64) = db
+        .conn()
+        .query_row(
+            "SELECT metadata, idempotency_key, created_at FROM memories WHERE rid = ?1",
+            rusqlite::params![rid],
+            |r| {
+                Ok((
+                    serde_json::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get(1)?,
+                    r.get(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert!(
+        stored_meta.get("source_provenance").is_some(),
+        "control: the current engine stamps source_provenance"
+    );
+    let mut stripped = stored_meta.clone();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("source_provenance");
+    db.conn()
+        .execute(
+            "UPDATE memories SET metadata = ?1 WHERE rid = ?2",
+            rusqlite::params![stripped.to_string(), rid],
+        )
+        .unwrap();
+
+    // The digest the pre-stamp engine stored for this claim: the same
+    // view the write path builds, over the stripped metadata. One care
+    // matters here, and it is the whole bug this test used to carry: the
+    // three clock fields must not be taken from the metadata parsed back
+    // out of SQLite text. The digest hashes exact f64 bits, and
+    // serde_json without `float_roundtrip` does not promise them back
+    // (see the pinned clocks above), so a reconstruction that reuses the
+    // parsed numbers can digest a payload no engine ever wrote, and the
+    // retry then conflicts for a reason that exists only inside this
+    // test. Neither real write does that round trip: the pre-stamp
+    // engine built the clocks in memory from the source rows' REAL
+    // `created_at`, and the retry rebuilds them from those same columns,
+    // so the faithful reconstruction reads the columns too. The other
+    // numbers in the metadata are integers (`cluster_size`,
+    // `synthesis_version`), which JSON text carries exactly.
+    let (first_mention_at, evidence_span_end_at): (f64, f64) = {
+        let mut first = f64::INFINITY;
+        let mut last = f64::NEG_INFINITY;
+        for source_rid in &rids {
+            let ts: f64 = db
+                .conn()
+                .query_row(
+                    "SELECT created_at FROM memories WHERE rid = ?1",
+                    rusqlite::params![source_rid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            first = first.min(ts);
+            last = last.max(ts);
+        }
+        (first, last)
+    };
+    {
+        let obj = stripped.as_object_mut().unwrap();
+        obj.insert(
+            "first_mention_at".into(),
+            serde_json::json!(first_mention_at),
+        );
+        obj.insert(
+            "evidence_span_end_at".into(),
+            serde_json::json!(evidence_span_end_at),
+        );
+        // Availability is the span end for a synthesis, exactly as
+        // `commit_consolidation` stamps it.
+        obj.insert(
+            "synthesis_available_at".into(),
+            serde_json::json!(evidence_span_end_at),
+        );
+    }
+    let emb = vec_seed(9.0, 8);
+    let view = crate::payload_digest::PayloadView {
+        variant: crate::payload_digest::PayloadVariant::Consolidation,
+        namespace: "default",
+        text: SYNTH_TEXT,
+        memory_type: "semantic",
+        importance: 0.5,
+        valence: 0.0,
+        half_life: 604800.0,
+        certainty: 0.8,
+        domain: "general",
+        source: "inference",
+        emotional_state: None,
+        metadata: &stripped,
+        embedding: Some(&emb),
+        created_at: Some(created_at),
+    };
+    let legacy_digest = crate::payload_digest::payload_digest(&view);
+    db.conn()
+        .execute(
+            "UPDATE idempotency_claims SET payload_digest = ?1 \
+             WHERE origin_actor = ?2 AND namespace = 'default' AND idempotency_key = ?3",
+            rusqlite::params![&legacy_digest[..], db.actor_id(), key],
+        )
+        .unwrap();
+
+    let second = synthesis(&db, &rids, SYNTH_TEXT, "k-pre-stamp")
+        .expect("an honest retry of a pre-stamp synthesis must replay, not conflict");
+    assert_eq!(second["idempotent_replay"], true);
+    assert_eq!(second["consolidated_rid"], first["consolidated_rid"]);
+}
+
 #[test]
 fn summary_refuses_a_changed_text_after_a_recall() {
     let db = YantrikDB::new(":memory:", 8).unwrap();
