@@ -149,12 +149,12 @@ fn only_an_open_vault_with_a_passphrase_takes_a_second_key() {
 fn it_works_inside_a_transaction_and_a_rolled_back_one_leaves_nothing() {
     let _serial = serial();
     let conn = vault();
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let outer = conn.unchecked_transaction().unwrap();
     wrap_for(&conn, "boot", &KEY).unwrap();
-    conn.execute_batch("ROLLBACK").unwrap();
+    outer.rollback().unwrap();
     assert_eq!(second_keys(&conn), 0);
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let outer = conn.unchecked_transaction().unwrap();
     wrap_for(&conn, "boot", &KEY).unwrap();
-    conn.execute_batch("COMMIT").unwrap();
+    outer.commit().unwrap();
     assert!(opens_for(&conn, "boot", &KEY).unwrap());
 }
