@@ -158,3 +158,84 @@ fn it_works_inside_a_transaction_and_a_rolled_back_one_leaves_nothing() {
     outer.commit().unwrap();
     assert!(opens_for(&conn, "boot", &KEY).unwrap());
 }
+
+/// Another vault's rows arrive between two reads of one opening (a file put back from a copy). Its
+/// key must not be held for this vault: the next passphrase would wrap it in the place of ours.
+#[test]
+fn rows_that_change_during_an_opening_never_leave_a_key_for_the_wrong_vault() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let _serial = serial();
+    let rows = |conn: &Connection| -> Vec<(String, String)> {
+        let mut all = conn
+            .prepare("SELECT key, value FROM vault_security")
+            .unwrap();
+        let read = all.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        read.map(|r| r.unwrap()).collect()
+    };
+    let put = |conn: &Connection, rows: &[(String, String)]| {
+        let whole = conn.unchecked_transaction().unwrap();
+        whole.execute("DELETE FROM vault_security", []).unwrap();
+        for (key, value) in rows {
+            write_row(&whole, key, value).unwrap();
+        }
+        whole.commit().unwrap();
+    };
+    let theirs = vault();
+    wrap_for(&theirs, "boot", &KEY).unwrap();
+    let theirs = rows(&theirs);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    init_tables(&conn);
+    for swap_at in 1..=4 {
+        conn.execute_batch("DELETE FROM vault_entries; DELETE FROM vault_security")
+            .unwrap();
+        lock();
+        set_passphrase(&conn, "one two three").unwrap();
+        let enc = vault_encryption(&conn).unwrap();
+        store(
+            &conn,
+            &enc,
+            "example.com",
+            "me",
+            "hunter2",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        wrap_for(&conn, "boot", &KEY).unwrap();
+        let ours = rows(&conn);
+        lock();
+
+        // SQLite asks before it prepares each read, so the swap falls between two of them.
+        let (other, theirs, mut reads) = (Connection::open(&path).unwrap(), theirs.clone(), 0);
+        let swap = move |asked: AuthContext<'_>| {
+            if matches!(
+                asked.action,
+                AuthAction::Read {
+                    table_name: "vault_security",
+                    column_name: "value"
+                }
+            ) {
+                reads += 1;
+                if reads == swap_at {
+                    put(&other, &theirs);
+                }
+            }
+            Authorization::Allow
+        };
+        #[allow(unused_mut)]
+        let mut opening = Connection::open(&path).unwrap();
+        let _ = opening.authorizer(Some(swap));
+        let _ = unlock_for(&opening, "boot", &KEY);
+        drop(opening);
+
+        put(&conn, &ours);
+        if vault_encryption(&conn).is_ok() {
+            assert_eq!(password(&conn), "hunter2", "the swap at read {swap_at}");
+        }
+    }
+}
