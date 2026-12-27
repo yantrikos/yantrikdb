@@ -28,11 +28,10 @@ const LONGEST_LABEL: usize = 32;
 pub fn wrap_for(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<()> {
     let row = row(label)?;
     atomically(conn, || {
-        let context =
-            context(conn, label)?.ok_or_else(|| refused("this vault has no passphrase"))?;
+        let this = Passphrase::of(conn)?.ok_or_else(|| refused("this vault has no passphrase"))?;
         let mut dek =
             held_key(conn)?.ok_or_else(|| refused("unlock the vault before adding a key to it"))?;
-        let sealed = EncryptionProvider::from_dek(key).encrypt_bytes_bound(&dek, &context);
+        let sealed = EncryptionProvider::from_dek(key).encrypt_bytes_bound(&dek, &this.seal(label));
         dek.fill(0);
         write_row(conn, &row, &B64.encode(sealed?))
     })
@@ -43,26 +42,20 @@ pub fn wrap_for(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<()> {
 /// False when there is no such key, when it is another one, and when the passphrase has changed
 /// since; an error only when the file could not be read.
 pub fn opens_for(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<bool> {
-    Ok(unwrap(conn, label, key)?
-        .map(|mut dek| dek.fill(0))
-        .is_some())
+    let opened = unwrap(conn, label, key)?;
+    Ok(opened.map(|(_, mut dek)| dek.fill(0)).is_some())
 }
 
 /// Open the vault with a second key, and keep the data key for this process, as
 /// [`super::unlock`] does with the passphrase.
 pub fn unlock_for(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<EncryptionProvider> {
-    // The salt first: should the passphrase change in between, the key is held for a vault that is
-    // no longer there, and not for the new one.
-    let salt = read_row(conn, "kdf_salt")?;
-    match (salt, unwrap(conn, label, key)?) {
-        (Some(salt), Some(mut dek)) => {
-            let provider = EncryptionProvider::from_dek(&dek);
-            hold_key(salt, dek);
-            dek.fill(0);
-            Ok(provider)
-        }
-        _ => Err(refused("this key does not open the vault")),
-    }
+    let Some((salt, mut dek)) = unwrap(conn, label, key)? else {
+        return Err(refused("this key does not open the vault"));
+    };
+    let provider = EncryptionProvider::from_dek(&dek);
+    hold_key(salt, dek);
+    dek.fill(0);
+    Ok(provider)
 }
 
 /// Remove every second key. Part of changing or removing the passphrase, and called inside its
@@ -75,37 +68,51 @@ pub(super) fn forget_all(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn unwrap(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+/// The data key, and the salt it was sealed together with. A key is held under that salt and never
+/// under one read on its own: had another vault's rows come in between, its key would stand for
+/// this vault, and the next change of the passphrase would wrap it in the place of the right one.
+fn unwrap(conn: &Connection, label: &str, key: &[u8; 32]) -> Result<Option<(String, [u8; 32])>> {
     let row = row(label)?;
-    let (Some(context), Some(sealed)) = (context(conn, label)?, read_row(conn, &row)?) else {
+    let (Some(this), Some(sealed)) = (Passphrase::of(conn)?, read_row(conn, &row)?) else {
         return Ok(None);
     };
     let Ok(sealed) = B64.decode(sealed) else {
         return Ok(None);
     };
-    let Ok(mut plain) = EncryptionProvider::from_dek(key).decrypt_bytes_bound(&sealed, &context)
-    else {
+    let provider = EncryptionProvider::from_dek(key);
+    let Ok(mut plain) = provider.decrypt_bytes_bound(&sealed, &this.seal(label)) else {
         return Ok(None);
     };
     let dek = <[u8; 32]>::try_from(plain.as_slice()).ok();
     plain.fill(0);
-    Ok(dek)
+    Ok(dek.map(|dek| (this.salt, dek)))
 }
 
-/// What a second key is sealed together with: its label and the passphrase's own rows as they are
-/// now, each with its length, so that no two sets of values read the same. `None` when the vault
-/// has no passphrase.
-fn context(conn: &Connection, label: &str) -> Result<Option<Vec<u8>>> {
-    let (Some(salt), Some(wrapped)) = (read_row(conn, "kdf_salt")?, read_row(conn, "dek_wrapped")?)
-    else {
-        return Ok(None);
-    };
-    let mut context = DOMAIN.to_vec();
-    for part in [label, &salt, &wrapped] {
-        context.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        context.extend_from_slice(part.as_bytes());
+/// The passphrase's own rows as they are now.
+struct Passphrase {
+    salt: String,
+    wrapped: String,
+}
+
+impl Passphrase {
+    /// `None` when the vault has no passphrase.
+    fn of(conn: &Connection) -> Result<Option<Passphrase>> {
+        let (salt, wrapped) = (read_row(conn, "kdf_salt")?, read_row(conn, "dek_wrapped")?);
+        Ok(salt
+            .zip(wrapped)
+            .map(|(salt, wrapped)| Passphrase { salt, wrapped }))
     }
-    Ok(Some(context))
+
+    /// What a second key of this passphrase is sealed together with: its label and these rows, each
+    /// with its length, so that no two sets of values read the same.
+    fn seal(&self, label: &str) -> Vec<u8> {
+        let mut seal = DOMAIN.to_vec();
+        for part in [label, &self.salt, &self.wrapped] {
+            seal.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            seal.extend_from_slice(part.as_bytes());
+        }
+        seal
+    }
 }
 
 fn row(label: &str) -> Result<String> {
