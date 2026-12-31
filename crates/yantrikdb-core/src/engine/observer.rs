@@ -686,7 +686,8 @@ impl YantrikDB {
         self.observer_prune_for(DEFAULT_OBSERVER_NAMESPACE)
     }
 
-    /// Prune events older than the configured retention period in one namespace.
+    /// Prune events older than the configured retention period (and any
+    /// expired sliding-window rate timestamps) in one namespace.
     ///
     /// Same guarded path as the intake, so the registry's `buffer_len` follows
     /// the buffer it describes — but a namespace that owns no storage is not
@@ -694,17 +695,128 @@ impl YantrikDB {
     /// which registered every name it was asked about: with `max_namespaces=2`,
     /// two prunes of unknown scopes filled the store, and a host that prunes
     /// from a stale list could not write at all afterwards.
+    ///
+    /// Returns the number of events removed from the event buffer.
     pub fn observer_prune_for(&self, namespace: &str) -> Result<usize> {
+        let ts = now();
         let pruned = self.update_observer_in_scoped(
             namespace,
             ScopeAccess::ExistingOnly,
             |buffer, state| {
-                let cutoff = now() - state.config.retention_secs;
+                let cutoff = ts - state.config.retention_secs;
                 let pruned = buffer.prune_before(cutoff);
+                state.counters.prune(ts);
                 (pruned, pruned > 0)
             },
         )?;
         Ok(pruned.unwrap_or(0))
+    }
+
+    /// Prune expired sliding-window timestamps (`EventCounters::recent_timestamps`)
+    /// across every observer scope in this store (#381).
+    ///
+    /// Walks every namespace registered in `event_observer_scopes`, plus the
+    /// legacy unsuffixed `default` key if a pre-registry store holds one.
+    /// Config-only scopes and scopes with no stale timestamps are skipped
+    /// without opening a write transaction or touching `event_observer_scopes`,
+    /// so idle scopes neither churn WAL nor rewrite `last_write_at`, and empty
+    /// transactions never fire the commit hook (CONCURRENCY.md Rule 10).
+    ///
+    /// Each scope that actually has stale timestamps is updated inside its own
+    /// `SavepointGuard` (`BEGIN IMMEDIATE`), re-reading the state row inside
+    /// the transaction so concurrent `observe_in` / `observe_batch_in` calls
+    /// (in-process or cross-process) cannot lose events, while releasing the
+    /// connection lock between scopes (CONCURRENCY.md Rule 4).
+    ///
+    /// One unreadable scope never blocks cleanup of the remaining scopes: all
+    /// scopes are visited before any per-scope error is returned.
+    ///
+    /// When `dry_run` is true, returns the count of stale timestamps that
+    /// would be removed without mutating the store.
+    pub fn observer_prune_timestamps(&self, dry_run: bool) -> Result<usize> {
+        let (total_pruned, mut errors) = self.observer_prune_timestamps_with_errors(dry_run)?;
+        if let Some((_, err)) = errors.drain(..).next() {
+            return Err(err);
+        }
+        Ok(total_pruned)
+    }
+
+    /// Like [`Self::observer_prune_timestamps`], but returns both the count of
+    /// timestamps pruned from healthy scopes and any per-scope failures so
+    /// [`Self::run_maintenance_cycle`] can report both accurately.
+    pub(crate) fn observer_prune_timestamps_with_errors(
+        &self,
+        dry_run: bool,
+    ) -> Result<(usize, Vec<(String, crate::error::YantrikDbError)>)> {
+        let ts = now();
+
+        let scopes: Vec<String> = {
+            let conn = self.conn();
+            let registry = load_registry(&conn)?;
+            let mut names: Vec<String> = registry.scopes.keys().cloned().collect();
+            if !registry.scopes.contains_key(DEFAULT_OBSERVER_NAMESPACE)
+                && Self::get_meta(&conn, OBSERVER_STATE_META_KEY)?.is_some()
+            {
+                names.push(DEFAULT_OBSERVER_NAMESPACE.to_owned());
+            }
+            names
+        };
+
+        let mut total_pruned = 0usize;
+        let mut errors = Vec::new();
+        for namespace in scopes {
+            match self.prune_scope_timestamps(&namespace, ts, dry_run) {
+                Ok(n) => total_pruned += n,
+                Err(e) => errors.push((namespace, e)),
+            }
+        }
+        Ok((total_pruned, errors))
+    }
+
+    fn prune_scope_timestamps(&self, namespace: &str, ts: f64, dry_run: bool) -> Result<usize> {
+        let state_key = observer_key(OBSERVER_STATE_META_KEY, namespace);
+
+        // Read the raw state JSON under a tight lock, then parse off-lock
+        // (CONCURRENCY.md Rule 4). Config-only and already-clean scopes return
+        // here without ever opening a write transaction.
+        let Some(json) = Self::get_meta(&self.conn(), &state_key)? else {
+            return Ok(0);
+        };
+        let preview_state: ObserverState =
+            serde_json::from_str(&json).map_err(meta_decode_error)?;
+        let stale_preview = preview_state.counters.stale_timestamp_count(ts);
+        if dry_run || stale_preview == 0 {
+            return Ok(stale_preview);
+        }
+
+        // Atomic read-modify-write under `BEGIN IMMEDIATE` so concurrent
+        // writers cannot lose events between our read and our write.
+        let conn = self.conn();
+        let guard = super::savepoint::SavepointGuard::new(&conn, "observer_prune_timestamps")?;
+        let pruned = (|| -> Result<usize> {
+            let Some(json) = Self::get_meta(&conn, &state_key)? else {
+                return Ok(0);
+            };
+            let mut state: ObserverState =
+                serde_json::from_str(&json).map_err(meta_decode_error)?;
+            let removed = state.counters.prune_stale(ts);
+            if removed == 0 {
+                return Ok(0);
+            }
+            let state_json = serde_json::to_string(&state).map_err(meta_encode_error)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![state_key, state_json],
+            )?;
+            Ok(removed)
+        })()?;
+
+        if pruned > 0 {
+            guard.release()?;
+        }
+        // When `pruned == 0`, dropping the unreleased guard rolls back without
+        // committing an empty transaction (CONCURRENCY.md Rule 10).
+        Ok(pruned)
     }
 
     /// Disable an event kind in `default`.
@@ -1555,6 +1667,385 @@ mod tests {
         assert!(
             fresh.observe_in("beta", opened()).is_err(),
             "the registered scope used the only non-default slot"
+        );
+    }
+
+    /// Regression (#381): maintenance prunes expired `recent_timestamps` across
+    /// all registered idle scopes (and quiet kinds inside active scopes), honors
+    /// `dry_run`, skips config-only scopes without creating state rows, leaves
+    /// registry `last_write_at`/`buffer_len` untouched, and is idempotent.
+    #[test]
+    fn maintenance_cycle_prunes_stale_timestamps_across_idle_scopes() {
+        let db = test_db();
+        let now_ts = crate::engine::now();
+        // Older than the 300s rate window, well inside the 30-day buffer retention.
+        let stale_ts = now_ts - 600.0;
+        let fresh_ts = now_ts;
+
+        let stale_open =
+            |id: u16| SystemEvent::new(stale_ts, SystemEventData::AppOpened { app_id: id });
+        let stale_typing = |id: u16| {
+            SystemEvent::new(
+                stale_ts,
+                SystemEventData::UserTyping {
+                    app_id: id,
+                    duration_ms: 10,
+                    characters: 5,
+                },
+            )
+        };
+        let fresh_open =
+            |id: u16| SystemEvent::new(fresh_ts, SystemEventData::AppOpened { app_id: id });
+
+        // Idle default scope: 3 stale timestamps across two kinds.
+        db.observe_batch(vec![stale_open(1), stale_open(2), stale_typing(1)])
+            .unwrap();
+        // Idle named scope `alpha`: 4 stale timestamps.
+        db.observe_batch_in(
+            "alpha",
+            vec![stale_open(1), stale_open(2), stale_open(3), stale_typing(2)],
+        )
+        .unwrap();
+        // Scope `beta`: 2 stale timestamps + 1 fresh timestamp (out-of-order: fresh
+        // first, stale second, so maintenance must still evict the stale entries
+        // even though the front of the deque is fresh).
+        db.observe_batch_in("beta", vec![fresh_open(1), stale_open(2), stale_typing(3)])
+            .unwrap();
+        // Config-only scope `gamma`: registered in `event_observer_scopes`, owns
+        // no state document. Maintenance must not create one.
+        let mut gamma_cfg = db.load_observer_config_for("gamma").unwrap();
+        gamma_cfg.max_events_per_sec = 50.0;
+        db.save_observer_config_for("gamma", &gamma_cfg).unwrap();
+
+        let expected_stale = 3 + 4 + 2;
+        let registry_before = registry_json(&db);
+        let meta_before = meta_snapshot(&db);
+
+        let minimal_cycle = |dry_run: bool| crate::MaintenanceCycleConfig {
+            run_think: false,
+            run_consolidation: false,
+            burn_down_conflicts: false,
+            prune_triggers: false,
+            recalibrate_importance: false,
+            backfill_entities: false,
+            auto_relate: false,
+            split_oversized: false,
+            repair_artifacts: false,
+            dry_run,
+            ..Default::default()
+        };
+
+        // Dry run reports the exact count without mutating anything.
+        let dry_report = db.run_maintenance_cycle(&minimal_cycle(true)).unwrap();
+        assert!(dry_report.errors.is_empty(), "{:?}", dry_report.errors);
+        assert_eq!(dry_report.observer_timestamps_pruned, Some(expected_stale));
+        assert_eq!(
+            meta_snapshot(&db),
+            meta_before,
+            "dry_run maintenance must leave meta byte-for-byte unchanged"
+        );
+
+        // Wet run prunes every stale timestamp across all scopes.
+        let wet_report = db.run_maintenance_cycle(&minimal_cycle(false)).unwrap();
+        assert!(wet_report.errors.is_empty(), "{:?}", wet_report.errors);
+        assert_eq!(wet_report.observer_timestamps_pruned, Some(expected_stale));
+
+        let default_state = db.load_observer_state().unwrap();
+        assert_eq!(default_state.counters.recent_timestamp_count(), 0);
+        assert_eq!(default_state.counters.total(EventKind::AppOpened), 2);
+        assert_eq!(default_state.counters.total(EventKind::UserTyping), 1);
+
+        let alpha_state = db.load_observer_state_for("alpha").unwrap();
+        assert_eq!(alpha_state.counters.recent_timestamp_count(), 0);
+        assert_eq!(alpha_state.counters.total(EventKind::AppOpened), 3);
+        assert_eq!(alpha_state.counters.total(EventKind::UserTyping), 1);
+        assert_eq!(
+            db.observer_summary_for("alpha").unwrap().buffer_size,
+            4,
+            "pruning rate timestamps must never drop retained buffer events"
+        );
+
+        let beta_state = db.load_observer_state_for("beta").unwrap();
+        assert_eq!(
+            beta_state.counters.recent_timestamp_count(),
+            1,
+            "beta's fresh timestamp must survive while stale entries are evicted"
+        );
+        assert_eq!(beta_state.counters.total(EventKind::AppOpened), 2);
+        assert_eq!(beta_state.counters.total(EventKind::UserTyping), 1);
+
+        assert!(
+            !meta_keys_with_prefix(&db, "event_observer_state")
+                .iter()
+                .any(|k| k == "event_observer_state:gamma"),
+            "config-only scope must not gain a state row during maintenance"
+        );
+        assert_eq!(
+            registry_json(&db),
+            registry_before,
+            "pruning stale timestamps is not an accepted write and must not touch the registry"
+        );
+
+        // Second cycle is a no-op.
+        let second_report = db.run_maintenance_cycle(&minimal_cycle(false)).unwrap();
+        assert_eq!(second_report.observer_timestamps_pruned, Some(0));
+    }
+
+    /// Pre-registry stores hold `event_observer_state` without an
+    /// `event_observer_scopes` key. Maintenance must still prune their stale
+    /// timestamps without creating a registry row.
+    #[test]
+    fn maintenance_prunes_legacy_default_scope_without_registry() {
+        let db = test_db();
+        let stale_ts = crate::engine::now() - 600.0;
+        let mut legacy = crate::observer::ObserverState::new();
+        legacy.counters.record(EventKind::AppOpened, stale_ts);
+        legacy.counters.record(EventKind::UserTyping, stale_ts);
+        let json = serde_json::to_string(&legacy).unwrap();
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![super::OBSERVER_STATE_META_KEY, json],
+            )
+            .unwrap();
+        assert!(
+            registry_json(&db).is_empty(),
+            "precondition: no registry row"
+        );
+
+        assert_eq!(db.observer_prune_timestamps(false).unwrap(), 2);
+        let after = db.load_observer_state().unwrap();
+        assert_eq!(after.counters.recent_timestamp_count(), 0);
+        assert_eq!(after.counters.total(EventKind::AppOpened), 1);
+        assert_eq!(after.counters.total(EventKind::UserTyping), 1);
+        assert!(
+            registry_json(&db).is_empty(),
+            "pruning a legacy default state must not manufacture a registry row"
+        );
+    }
+
+    /// `observer_prune_for` prunes expired rate timestamps alongside expired
+    /// buffer events, while continuing to return the buffer-event prune count.
+    #[test]
+    fn observer_prune_for_also_prunes_stale_counter_timestamps() {
+        let db = test_db();
+        let stale_ts = crate::engine::now() - 600.0;
+        db.observe_batch_in(
+            "alpha",
+            vec![
+                SystemEvent::new(stale_ts, SystemEventData::AppOpened { app_id: 1 }),
+                SystemEvent::new(
+                    stale_ts,
+                    SystemEventData::UserTyping {
+                        app_id: 1,
+                        duration_ms: 10,
+                        characters: 5,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            db.load_observer_state_for("alpha")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            2
+        );
+
+        // Events are younger than the 30-day retention window so 0 buffer rows
+        // are removed, yet both expired rate-window timestamps are cleared.
+        assert_eq!(db.observer_prune_for("alpha").unwrap(), 0);
+        let state = db.load_observer_state_for("alpha").unwrap();
+        assert_eq!(state.counters.recent_timestamp_count(), 0);
+        assert_eq!(state.counters.total(EventKind::AppOpened), 1);
+        assert_eq!(state.counters.total(EventKind::UserTyping), 1);
+    }
+
+    /// Concurrent intake and maintenance timestamp pruning across two engine
+    /// instances on the same file must not lose any accepted events.
+    #[test]
+    fn concurrent_observe_and_timestamp_prune_do_not_lose_events() {
+        const BATCHES: usize = 30;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer_prune_race.db");
+
+        let writer = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+        let maintainer = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+
+        let now_ts = crate::engine::now();
+        let stale_ts = now_ts - 600.0;
+        // Seed stale entries so maintenance has real write work to perform.
+        writer
+            .observe_batch_in(
+                "alpha",
+                vec![
+                    SystemEvent::new(
+                        stale_ts,
+                        SystemEventData::ErrorOccurred {
+                            app_id: 1,
+                            error_type: "old".to_string(),
+                        },
+                    ),
+                    SystemEvent::new(stale_ts, SystemEventData::UserIdle { duration_ms: 100 }),
+                ],
+            )
+            .unwrap();
+
+        let writer_handle = std::thread::spawn(move || {
+            for i in 0..BATCHES {
+                let ts = crate::engine::now();
+                // Push a fresh event followed by an out-of-order stale event so
+                // every batch leaves real stale work for `observer_prune_timestamps`
+                // to contend on inside `SavepointGuard`, rather than only on
+                // iteration 0.
+                writer
+                    .observe_batch_in(
+                        "alpha",
+                        vec![
+                            SystemEvent::new(ts, SystemEventData::AppOpened { app_id: i as u16 }),
+                            SystemEvent::new(
+                                ts - 600.0,
+                                SystemEventData::ErrorOccurred {
+                                    app_id: i as u16,
+                                    error_type: "lagged".to_string(),
+                                },
+                            ),
+                        ],
+                    )
+                    .unwrap();
+            }
+        });
+        let maintainer_handle = std::thread::spawn(move || {
+            for _ in 0..BATCHES {
+                maintainer.observer_prune_timestamps(false).unwrap();
+            }
+            maintainer
+        });
+
+        writer_handle.join().unwrap();
+        let maintainer = maintainer_handle.join().unwrap();
+        // Final sweep after the writer finishes clears any stale entry from the
+        // last batch.
+        maintainer.observer_prune_timestamps(false).unwrap();
+
+        let reader = YantrikDB::new(path.to_str().unwrap(), 8).unwrap();
+        let state = reader.load_observer_state_for("alpha").unwrap();
+        assert_eq!(
+            state.counters.total(EventKind::AppOpened),
+            BATCHES as u64,
+            "every concurrent intake event must survive maintenance pruning"
+        );
+        assert_eq!(
+            state.counters.total(EventKind::ErrorOccurred),
+            (BATCHES + 1) as u64,
+            "seeded and concurrent all-time totals must remain intact"
+        );
+        assert_eq!(
+            reader.observer_summary_for("alpha").unwrap().buffer_size,
+            BATCHES * 2 + 2,
+            "state and buffer must agree on all accepted events"
+        );
+        assert_eq!(
+            state.counters.stale_timestamp_count(crate::engine::now()),
+            0,
+            "stale timestamps must be cleared"
+        );
+    }
+
+    /// Regression (#478 review): one corrupt scope state must not prevent later
+    /// scopes from being pruned, and its failure must still surface in
+    /// `report.errors` (and as `Err` from direct `observer_prune_timestamps`).
+    #[test]
+    fn maintenance_cycle_continues_past_corrupt_scope_and_reports_error() {
+        let db = test_db();
+        let stale_ts = crate::engine::now() - 600.0;
+        let stale_open =
+            |id: u16| SystemEvent::new(stale_ts, SystemEventData::AppOpened { app_id: id });
+
+        db.observe_batch_in("a", vec![stale_open(1)]).unwrap();
+        db.observe_batch_in("b", vec![stale_open(1), stale_open(2)])
+            .unwrap();
+        db.observe_batch_in("c", vec![stale_open(1), stale_open(2), stale_open(3)])
+            .unwrap();
+
+        // Corrupt scope `a` (visited first in BTreeMap order).
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('event_observer_state:a', '{invalid json')",
+                [],
+            )
+            .unwrap();
+
+        let minimal_cycle = |dry_run: bool| crate::MaintenanceCycleConfig {
+            run_think: false,
+            run_consolidation: false,
+            burn_down_conflicts: false,
+            prune_triggers: false,
+            recalibrate_importance: false,
+            backfill_entities: false,
+            auto_relate: false,
+            split_oversized: false,
+            repair_artifacts: false,
+            dry_run,
+            ..Default::default()
+        };
+
+        // Dry run counts healthy scopes `b` + `c`, reports `a`'s failure, and writes nothing.
+        let meta_before = meta_snapshot(&db);
+        let dry = db.run_maintenance_cycle(&minimal_cycle(true)).unwrap();
+        assert_eq!(dry.observer_timestamps_pruned, Some(5));
+        assert!(
+            dry.errors
+                .iter()
+                .any(|e| e.contains("observer_timestamps") && e.contains("a:")),
+            "dry_run must report corrupt scope `a`: {:?}",
+            dry.errors
+        );
+        assert_eq!(meta_snapshot(&db), meta_before);
+
+        // Wet run prunes `b` and `c` despite `a` failing, and surfaces `a` in report.errors.
+        let wet = db.run_maintenance_cycle(&minimal_cycle(false)).unwrap();
+        assert_eq!(wet.observer_timestamps_pruned, Some(5));
+        assert!(
+            wet.errors
+                .iter()
+                .any(|e| e.contains("observer_timestamps") && e.contains("a:")),
+            "wet run must report corrupt scope `a`: {:?}",
+            wet.errors
+        );
+        assert_eq!(
+            db.load_observer_state_for("b")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "scope `b` must be pruned even when `a` is unreadable"
+        );
+        assert_eq!(
+            db.load_observer_state_for("c")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "scope `c` must be pruned even when `a` is unreadable"
+        );
+
+        // Direct `observer_prune_timestamps` also cleans remaining healthy
+        // scopes before returning the error.
+        db.observe_batch_in("b", vec![stale_open(9)]).unwrap();
+        assert!(
+            db.observer_prune_timestamps(false).is_err(),
+            "direct call must still surface the corrupt scope error"
+        );
+        assert_eq!(
+            db.load_observer_state_for("b")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "direct call must still prune healthy scopes after a failing scope"
         );
     }
 }
