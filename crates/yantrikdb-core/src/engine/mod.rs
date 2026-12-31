@@ -62,6 +62,7 @@ mod query_dsl;
 mod recall;
 mod receptivity;
 mod record;
+pub(crate) use record::normalize_namespace;
 pub mod reembed;
 pub mod reextract;
 pub mod repair;

@@ -1656,6 +1656,24 @@ pub struct ThinkConfig {
     /// entities). Guards against merging semantically similar sentences that
     /// refer to different subjects.
     pub consolidation_require_entity_overlap: bool,
+    /// Optional namespace scope for the consolidation phase **only** (#462).
+    ///
+    /// Every other `think()` phase (triggers, conflict scans, pattern mining,
+    /// personality) remains store-wide. When `Some(ns)`:
+    /// - `ns` is passed through `normalize_namespace` (`""` / whitespace means
+    ///   `"default"`, never store-wide);
+    /// - only memories in that namespace are scanned and counted against
+    ///   `min_active_memories`;
+    /// - pagination uses a per-namespace cursor
+    ///   (`consolidation_scan_offset:{ns}`, including `default`), separate from
+    ///   the store-wide `consolidation_scan_offset`;
+    /// - the store-wide `consolidation_ready` trigger check is skipped so a
+    ///   scoped caller does not receive a trigger it cannot clear.
+    ///
+    /// `None` keeps store-wide consolidation. Defaults on deserialize so a
+    /// `ThinkConfig` serialized before this field existed still loads.
+    #[serde(default)]
+    pub consolidation_namespace: Option<String>,
     pub min_active_memories: i64,
     pub run_personality: bool,
     /// **v0.7.23 prototype.** When true, `think()` extracts simple
@@ -1687,6 +1705,7 @@ impl Default for ThinkConfig {
             consolidation_min_cluster: 2,
             consolidation_limit: 5,
             consolidation_require_entity_overlap: true,
+            consolidation_namespace: None,
             min_active_memories: 10,
             run_personality: true,
             extract_attribute_claims: false,
