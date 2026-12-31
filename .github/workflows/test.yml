@@ -15,8 +15,9 @@ jobs:
     # 24-hour workflow ceiling. (Note: this bounds a job once it STARTS — it
     # does not bound time spent `queued` waiting for a runner, which is why the
     # unschedulable macos-13 entry below was removed rather than merely capped.)
-    # 45 min is well above the slowest healthy run (~18 min on Windows).
-    timeout-minutes: 45
+    # Healthy Windows runs took 31-44 min in December 2026, and one that was only
+    # slow was cancelled at the former cap of 45.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

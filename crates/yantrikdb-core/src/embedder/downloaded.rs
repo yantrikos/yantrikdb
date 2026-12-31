@@ -184,10 +184,77 @@ fn extract_tarball_to(bytes: &[u8], dest_dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// How many times to attempt the artifact download before giving up.
+/// How many failed attempts at the artifact download end it. An attempt that
+/// was only too slow is not a failure (see [`SPEED_RESTARTS`]).
 /// 4 attempts with 1s/2s/4s backoff — bounded so a genuinely offline
 /// caller waits ~7s, not minutes.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
+
+/// How often a crawling download is started again on a fresh connection.
+///
+/// Counted apart from [`DOWNLOAD_ATTEMPTS`]: on a line that is slow every time,
+/// the restarts run out, there is no speed limit any more, and every attempt is
+/// still left for real failures. A new store that cannot get the model stays on
+/// the bundled one for good, so slowness alone must never end the download.
+const SPEED_RESTARTS: u32 = 3;
+
+/// When an attempt at the download is given up.
+///
+/// ureq sets no read timeout of its own, so a connection that went silent
+/// blocked the first `with_default()` on a machine forever. And a bad path to
+/// the CDN can deliver at 20 KB/s what the next connection delivers at 40 MB/s,
+/// which would make the 28 MB default model take over 20 minutes.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// No byte for this long is a failed attempt.
+    silence: std::time::Duration,
+    /// Fewer than `min_bytes` in a `window` is a crawl.
+    window: std::time::Duration,
+    min_bytes: usize,
+    /// The wait after the first failure; it doubles for each one after.
+    backoff: std::time::Duration,
+}
+
+impl Patience {
+    const DEFAULT: Self = Self {
+        silence: std::time::Duration::from_secs(60),
+        window: std::time::Duration::from_secs(15),
+        min_bytes: 15 * 64 * 1024, // 64 KB/s
+        backoff: std::time::Duration::from_secs(1),
+    };
+}
+
+/// Read a whole body of `expected` bytes, if the server said how many.
+/// `None` when it crawls and `pace` is given.
+fn read_body(
+    mut body: impl std::io::Read,
+    expected: Option<usize>,
+    pace: Option<Patience>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(64 * 1024 * 1024);
+    let mut buf = vec![0u8; 64 * 1024];
+    let (mut since, mut at_start) = (std::time::Instant::now(), 0);
+    loop {
+        let n = match body.read(&mut buf) {
+            Ok(0) => return Ok(Some(bytes)),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        bytes.extend_from_slice(&buf[..n]);
+        let Some(pace) = pace.filter(|p| since.elapsed() >= p.window) else {
+            continue;
+        };
+        // All of it is here: however slow the end was, nothing is left to win.
+        if expected == Some(bytes.len()) {
+            continue;
+        }
+        if bytes.len() - at_start < pace.min_bytes {
+            return Ok(None);
+        }
+        (since, at_start) = (std::time::Instant::now(), bytes.len());
+    }
+}
 
 /// Fetch the artifact, retrying only what is worth retrying.
 ///
@@ -201,8 +268,9 @@ const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// on a healthy asset.
 ///
 /// WHAT IS RETRIED, and what deliberately is not:
-/// - transport errors (reset, truncated read, DNS, timeout) — retried,
-///   because they say nothing about whether the asset exists;
+/// - transport errors (reset, truncated read, DNS, timeout, silence) —
+///   retried, because they say nothing about whether the asset exists;
+/// - a crawling connection — started again, see [`SPEED_RESTARTS`];
 /// - HTTP 5xx and 429 — retried, transient by definition;
 /// - HTTP 4xx other than 429 — NOT retried. A 404 means the release asset
 ///   is missing or the tag is wrong, and hammering it wastes the caller's
@@ -212,61 +280,83 @@ const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// remains the sole authority, so a retry can never smuggle in a
 /// truncated body — a short read either fails here or fails the digest.
 fn download_with_retry(url: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
+    download_with_patience(url, Patience::DEFAULT)
+}
 
-    let mut last_err = String::new();
-    for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        let outcome = ureq::get(url)
+fn download_with_patience(url: &str, patience: Patience) -> Result<Vec<u8>> {
+    // No pooling. ureq clears the read timeout of a connection it keeps and does
+    // not set it again on reuse, so a retry over the kept github.com connection
+    // (the asset URL redirects) could wait forever for its answer.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(patience.silence)
+        .max_idle_connections(0)
+        .build();
+    let (mut failures, mut restarts) = (0, 0);
+    loop {
+        let outcome = agent
+            .get(url)
             .set(
                 "User-Agent",
                 concat!("yantrikdb/", env!("CARGO_PKG_VERSION")),
             )
             .call();
 
-        let retryable = match &outcome {
-            Ok(_) => false,
-            // A status response reached us: retry only 429/5xx.
-            Err(ureq::Error::Status(code, _)) => *code == 429 || *code >= 500,
-            // Never got a usable response — always worth another try.
-            Err(ureq::Error::Transport(_)) => true,
-        };
-
-        match outcome {
+        let error = match outcome {
             Ok(resp) => {
-                let mut bytes = Vec::with_capacity(64 * 1024 * 1024);
-                match resp.into_reader().read_to_end(&mut bytes) {
-                    Ok(_) => return Ok(bytes),
+                let expected = resp.header("Content-Length").and_then(|n| n.parse().ok());
+                let pace = (restarts < SPEED_RESTARTS).then_some(patience);
+                match read_body(resp.into_reader(), expected, pace) {
+                    Ok(Some(bytes)) => return Ok(bytes),
+                    Ok(None) => {
+                        restarts += 1;
+                        tracing::warn!(
+                            target: "yantrikdb::embedder::download",
+                            url = url,
+                            restart = restarts,
+                            of = SPEED_RESTARTS,
+                            "artifact download is crawling; starting again on a fresh connection"
+                        );
+                        continue;
+                    }
                     // A truncated body is the exact failure this exists
                     // for, and it only shows up mid-stream — so the read
                     // has to be inside the retry, not just the call.
-                    Err(e) => last_err = format!("read body: {e}"),
+                    Err(e) => format!("read body: {e}"),
                 }
             }
             Err(e) => {
-                last_err = format!("download {url}: {e}");
-                if !retryable {
-                    return Err(YantrikDbError::InvalidInput(last_err));
+                // A status response reached us: retry only 429/5xx. Without
+                // a usable response, another try is always worth it.
+                let terminal = matches!(
+                    &e,
+                    ureq::Error::Status(code, _) if *code != 429 && *code < 500
+                );
+                let error = format!("download {url}: {e}");
+                if terminal {
+                    return Err(YantrikDbError::InvalidInput(error));
                 }
+                error
             }
-        }
+        };
 
-        if attempt < DOWNLOAD_ATTEMPTS {
-            let backoff = std::time::Duration::from_secs(1 << (attempt - 1));
-            tracing::warn!(
-                target: "yantrikdb::embedder::download",
-                url = url,
-                attempt,
-                of = DOWNLOAD_ATTEMPTS,
-                backoff_secs = backoff.as_secs(),
-                error = %last_err,
-                "artifact download failed; retrying"
-            );
-            std::thread::sleep(backoff);
+        failures += 1;
+        if failures == DOWNLOAD_ATTEMPTS {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "{error} (after {DOWNLOAD_ATTEMPTS} attempts)"
+            )));
         }
+        let backoff = patience.backoff * (1 << (failures - 1));
+        tracing::warn!(
+            target: "yantrikdb::embedder::download",
+            url = url,
+            attempt = failures,
+            of = DOWNLOAD_ATTEMPTS,
+            backoff_secs = backoff.as_secs(),
+            error = %error,
+            "artifact download failed; retrying"
+        );
+        std::thread::sleep(backoff);
     }
-    Err(YantrikDbError::InvalidInput(format!(
-        "{last_err} (after {DOWNLOAD_ATTEMPTS} attempts)"
-    )))
 }
 
 /// Download the asset, verify SHA-256, extract into the cache dir.
@@ -696,6 +786,144 @@ mod tests {
         let total: u64 = (1..DOWNLOAD_ATTEMPTS).map(|a| 1u64 << (a - 1)).sum();
         assert_eq!(total, 7, "expected 1s+2s+4s of backoff, got {total}s");
         assert!(total <= 10, "an offline caller must not wait minutes");
+    }
+
+    /// How the test server delivers the artifact.
+    #[derive(Clone, Copy)]
+    enum Serve {
+        Whole,
+        TenBytesThenSilence,
+        TenBytesThenHangUp,
+        Crawl,
+    }
+
+    /// Serve an artifact over real sockets and fetch it with a short patience.
+    /// Like GitHub, one server redirects to another and both keep connections
+    /// open (one server alone would hide a retry over the kept connection). The
+    /// `n`th delivery goes as `plan[n]`, the last entry from there on; once one
+    /// has begun, connections opened before it never answer again, as when a
+    /// network path dies. The fetch runs on its own thread, so one that blocks
+    /// fails the test instead of hanging it. Checks the bytes and returns how
+    /// many deliveries it took.
+    fn deliveries(plan: &'static [Serve]) -> usize {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // Crawling, this takes over three seconds: long enough that a busy
+        // machine cannot take it for a whole delivery.
+        let body = b"0123456789".repeat(300);
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (front, cdn) = (bind(), bind());
+        let url = format!("http://{}/redirect", front.local_addr().unwrap());
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/model.tar.gz\r\nContent-Length: 0\r\n\r\n",
+            cdn.local_addr().unwrap()
+        );
+        let started = std::sync::Arc::new(AtomicUsize::new(0));
+        for listener in [front, cdn] {
+            let (body, count, redirect) = (body.clone(), started.clone(), redirect.clone());
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let (mut conn, body) = (conn.unwrap(), body.clone());
+                    let (count, redirect) = (count.clone(), redirect.clone());
+                    let opened_at = count.load(Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let mut request = [0u8; 4096];
+                        let how = loop {
+                            let n = conn.read(&mut request).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            if count.load(Ordering::SeqCst) > opened_at {
+                                std::thread::sleep(Duration::from_secs(60));
+                                return;
+                            }
+                            if !request[..n].starts_with(b"GET /redirect") {
+                                break plan
+                                    [count.fetch_add(1, Ordering::SeqCst).min(plan.len() - 1)];
+                            }
+                            let _ = conn.write_all(redirect.as_bytes());
+                        };
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let _ = conn.write_all(head.as_bytes());
+                        match how {
+                            Serve::Whole => drop(conn.write_all(&body)),
+                            Serve::TenBytesThenSilence => drop(conn.write_all(&body[..10])),
+                            Serve::TenBytesThenHangUp => {
+                                let _ = conn.write_all(&body[..10]);
+                                return;
+                            }
+                            Serve::Crawl => {
+                                for part in body.chunks(10) {
+                                    if conn.write_all(part).is_err() {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(60));
+                    });
+                }
+            });
+        }
+
+        let patience = Patience {
+            silence: Duration::from_millis(1500),
+            window: Duration::from_millis(200),
+            min_bytes: body.len(),
+            backoff: Duration::from_millis(1),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(download_with_patience(&url, patience)));
+        let got = rx
+            .recv_timeout(Duration::from_secs(40))
+            .expect("the download must not block")
+            .expect("the artifact must arrive");
+        assert!(got == body, "the artifact must arrive intact");
+        started.load(Ordering::SeqCst)
+    }
+
+    // A busy machine can cost an extra delivery, never save one, so these
+    // compare with `>=`.
+
+    #[test]
+    fn a_silent_download_is_given_up_and_retried() {
+        assert!(deliveries(&[Serve::TenBytesThenSilence, Serve::Whole]) >= 2);
+    }
+
+    #[test]
+    fn a_crawling_download_is_restarted_on_a_fresh_connection() {
+        assert!(deliveries(&[Serve::Crawl, Serve::Whole]) >= 2);
+    }
+
+    /// A line that is slow every time still gets the whole artifact.
+    #[test]
+    fn a_line_that_is_always_slow_still_gets_the_artifact() {
+        assert!(deliveries(&[Serve::Crawl]) > SPEED_RESTARTS as usize);
+    }
+
+    /// And the restarts for speed use up none of the attempts for failures. Two
+    /// hang-ups leave one attempt spare for a stall of the test machine.
+    #[test]
+    fn a_slow_line_keeps_every_attempt_for_real_failures() {
+        use Serve::{Crawl, TenBytesThenHangUp as HangUp};
+        assert!(deliveries(&[Crawl, Crawl, Crawl, HangUp, HangUp, Crawl]) >= 6);
+    }
+
+    /// A stall right before the last byte must not throw a complete body away.
+    /// The window is zero, so every read counts as slow and no clock is involved.
+    #[test]
+    fn a_complete_body_is_kept_however_slow_its_end_was() {
+        let pace = Patience {
+            window: std::time::Duration::ZERO,
+            ..Patience::DEFAULT
+        };
+        let read = |expected| read_body(&b"ab"[..], expected, Some(pace)).unwrap();
+        assert_eq!(read(Some(2)), Some(b"ab".to_vec()));
+        assert_eq!(read(Some(3)), None, "control: an unfinished one is a crawl");
     }
 
     /// Two fetches in one process must never share an extraction dir: the
