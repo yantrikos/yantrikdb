@@ -30,6 +30,10 @@
 //! wraps the existing key and deletes the plaintext row, so the entries survive and the exposure
 //! does not.
 
+mod second_key;
+
+pub use second_key::{opens_for, unlock_for, wrap_for};
+
 use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -251,6 +255,7 @@ pub fn set_passphrase(conn: &Connection, passphrase: &str) -> Result<()> {
         write_row(conn, "kdf_salt", &salt_b64)?;
         write_row(conn, "dek_wrapped", &B64.encode(&wrapped))?;
         write_row(conn, "kdf", "argon2id")?;
+        second_key::forget_all(conn)?;
 
         // The whole point. Until this row is gone the file still contains the key.
         conn.execute("DELETE FROM vault_security WHERE key = 'vault_dek'", [])?;
@@ -625,6 +630,7 @@ pub fn remove_pin(conn: &Connection) -> Result<()> {
         conn.execute("DELETE FROM vault_security WHERE key = 'dek_wrapped'", [])?;
         conn.execute("DELETE FROM vault_security WHERE key = 'kdf_salt'", [])?;
         conn.execute("DELETE FROM vault_security WHERE key = 'kdf'", [])?;
+        second_key::forget_all(conn)?;
         Ok(salt)
     })?;
     if let Some(salt) = salt {
@@ -689,7 +695,7 @@ mod tests {
     /// The unwrapped keys live in one process-wide table and `lock()` clears all of it, so tests
     /// that touch it run one at a time; in parallel, one test's `lock()` emptied another's vault
     /// between its `set_passphrase` and its read (seen on Windows CI).
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
         SERIAL
             .lock()
