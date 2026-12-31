@@ -531,23 +531,28 @@ impl EventCounters {
     ///
     /// Evicts stale timestamps across every tracked kind, not only `kind`:
     /// inside an active scope, a kind that goes quiet would otherwise keep its
-    /// whole sliding window until that same kind fired again (#381). Because
-    /// there are at most `EventKind::ALL.len()` (16) buckets and each timestamp
-    /// is pushed once and popped at most once, front eviction across all
-    /// buckets remains amortized O(1) per call.
+    /// whole sliding window until that same kind fired again (#381). The
+    /// eviction cutoff is clamped to `crate::time::now_secs()` so a single
+    /// event carrying a future timestamp from a skewed clock cannot wipe live
+    /// windows (or reset the intake rate limiter) for the rest of the scope.
+    /// Because there are at most `EventKind::ALL.len()` (16) buckets and each
+    /// timestamp is pushed once and popped at most once, front eviction across
+    /// all buckets remains amortized O(1) per call.
     pub fn record(&mut self, kind: EventKind, timestamp: f64) {
         *self.totals.entry(kind).or_insert(0) += 1;
         self.recent_timestamps
             .entry(kind)
             .or_default()
             .push_back(timestamp);
-        if let Some(cutoff) = self.stale_cutoff(timestamp) {
-            self.recent_timestamps.retain(|_, timestamps| {
-                while timestamps.front().is_some_and(|&t| t < cutoff) {
-                    timestamps.pop_front();
-                }
-                !timestamps.is_empty()
-            });
+        if timestamp.is_finite() {
+            if let Some(cutoff) = self.stale_cutoff(timestamp.min(crate::time::now_secs())) {
+                self.recent_timestamps.retain(|_, timestamps| {
+                    while timestamps.front().is_some_and(|&t| t < cutoff) {
+                        timestamps.pop_front();
+                    }
+                    !timestamps.is_empty()
+                });
+            }
         }
     }
 
@@ -1433,6 +1438,80 @@ mod tests {
         // Non-finite clocks must be a no-op, never wiping valid entries.
         assert_eq!(counters.prune_stale(f64::NAN), 0);
         assert_eq!(counters.recent_timestamp_count(), 2);
+    }
+
+    #[test]
+    fn test_counters_future_timestamp_does_not_evict_other_kinds_or_reset_rate_limit() {
+        let now_t = crate::time::now_secs();
+        let mut counters = EventCounters::new(300.0);
+
+        for _ in 0..50 {
+            counters.record(EventKind::AppOpened, now_t);
+        }
+        let rate_before = counters.rate(EventKind::AppOpened, now_t);
+        assert!((rate_before - 50.0 / 300.0).abs() < 1e-9);
+
+        // One event dated a day ahead must not evict live windows of other kinds.
+        counters.record(EventKind::UserIdle, now_t + 86_400.0);
+        assert!(
+            (counters.rate(EventKind::AppOpened, now_t) - rate_before).abs() < 1e-9,
+            "future timestamp must not clear another kind's live rate window"
+        );
+        assert_eq!(counters.recent_timestamp_count(), 51);
+
+        // Non-finite event timestamps must not trigger eviction via f64::NAN.min(now).
+        let mut older = EventCounters::new(10.0);
+        older.record(EventKind::AppOpened, ts(0.0));
+        older.record(EventKind::UserIdle, f64::NAN);
+        assert_eq!(
+            older.count_in_window(EventKind::AppOpened, ts(0.0), ts(0.0)),
+            1,
+            "NaN timestamp must not clamp to real clock and evict existing entries"
+        );
+
+        // End-to-end rate limiter check: a single future-dated event must not
+        // reset the scope's rate limiter for subsequent real-time events.
+        let mut buffer = EventBuffer::new(1000);
+        let config = ObserverConfig {
+            max_events_per_sec: 1.0,
+            rate_window_secs: 10.0,
+            ..Default::default()
+        };
+        let mut state = ObserverState::with_config(config);
+        for i in 0..11 {
+            assert!(observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: i }),
+                &mut buffer,
+                &mut state,
+            ));
+        }
+        assert!(
+            !observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: 99 }),
+                &mut buffer,
+                &mut state,
+            ),
+            "precondition: scope is rate-limited at now_t"
+        );
+
+        // Future event passes total_rate(now_t + 86400), but must not clear the
+        // live window that gates subsequent now_t events.
+        let _ = observe_event(
+            SystemEvent::new(
+                now_t + 86_400.0,
+                SystemEventData::UserIdle { duration_ms: 1 },
+            ),
+            &mut buffer,
+            &mut state,
+        );
+        assert!(
+            !observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: 100 }),
+                &mut buffer,
+                &mut state,
+            ),
+            "a single future-dated event must not reset the scope's rate limiter"
+        );
     }
 
     // ── Circadian Histogram ──

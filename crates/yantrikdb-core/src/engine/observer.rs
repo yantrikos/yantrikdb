@@ -728,9 +728,26 @@ impl YantrikDB {
     /// (in-process or cross-process) cannot lose events, while releasing the
     /// connection lock between scopes (CONCURRENCY.md Rule 4).
     ///
+    /// One unreadable scope never blocks cleanup of the remaining scopes: all
+    /// scopes are visited before any per-scope error is returned.
+    ///
     /// When `dry_run` is true, returns the count of stale timestamps that
     /// would be removed without mutating the store.
     pub fn observer_prune_timestamps(&self, dry_run: bool) -> Result<usize> {
+        let (total_pruned, mut errors) = self.observer_prune_timestamps_with_errors(dry_run)?;
+        if let Some((_, err)) = errors.drain(..).next() {
+            return Err(err);
+        }
+        Ok(total_pruned)
+    }
+
+    /// Like [`Self::observer_prune_timestamps`], but returns both the count of
+    /// timestamps pruned from healthy scopes and any per-scope failures so
+    /// [`Self::run_maintenance_cycle`] can report both accurately.
+    pub(crate) fn observer_prune_timestamps_with_errors(
+        &self,
+        dry_run: bool,
+    ) -> Result<(usize, Vec<(String, crate::error::YantrikDbError)>)> {
         let ts = now();
 
         let scopes: Vec<String> = {
@@ -746,10 +763,14 @@ impl YantrikDB {
         };
 
         let mut total_pruned = 0usize;
+        let mut errors = Vec::new();
         for namespace in scopes {
-            total_pruned += self.prune_scope_timestamps(&namespace, ts, dry_run)?;
+            match self.prune_scope_timestamps(&namespace, ts, dry_run) {
+                Ok(n) => total_pruned += n,
+                Err(e) => errors.push((namespace, e)),
+            }
         }
-        Ok(total_pruned)
+        Ok((total_pruned, errors))
     }
 
     fn prune_scope_timestamps(&self, namespace: &str, ts: f64, dry_run: bool) -> Result<usize> {
@@ -1930,6 +1951,101 @@ mod tests {
             state.counters.stale_timestamp_count(crate::engine::now()),
             0,
             "stale timestamps must be cleared"
+        );
+    }
+
+    /// Regression (#478 review): one corrupt scope state must not prevent later
+    /// scopes from being pruned, and its failure must still surface in
+    /// `report.errors` (and as `Err` from direct `observer_prune_timestamps`).
+    #[test]
+    fn maintenance_cycle_continues_past_corrupt_scope_and_reports_error() {
+        let db = test_db();
+        let stale_ts = crate::engine::now() - 600.0;
+        let stale_open =
+            |id: u16| SystemEvent::new(stale_ts, SystemEventData::AppOpened { app_id: id });
+
+        db.observe_batch_in("a", vec![stale_open(1)]).unwrap();
+        db.observe_batch_in("b", vec![stale_open(1), stale_open(2)])
+            .unwrap();
+        db.observe_batch_in("c", vec![stale_open(1), stale_open(2), stale_open(3)])
+            .unwrap();
+
+        // Corrupt scope `a` (visited first in BTreeMap order).
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('event_observer_state:a', '{invalid json')",
+                [],
+            )
+            .unwrap();
+
+        let minimal_cycle = |dry_run: bool| crate::MaintenanceCycleConfig {
+            run_think: false,
+            run_consolidation: false,
+            burn_down_conflicts: false,
+            prune_triggers: false,
+            recalibrate_importance: false,
+            backfill_entities: false,
+            auto_relate: false,
+            split_oversized: false,
+            repair_artifacts: false,
+            dry_run,
+            ..Default::default()
+        };
+
+        // Dry run counts healthy scopes `b` + `c`, reports `a`'s failure, and writes nothing.
+        let meta_before = meta_snapshot(&db);
+        let dry = db.run_maintenance_cycle(&minimal_cycle(true)).unwrap();
+        assert_eq!(dry.observer_timestamps_pruned, Some(5));
+        assert!(
+            dry.errors
+                .iter()
+                .any(|e| e.contains("observer_timestamps") && e.contains("a:")),
+            "dry_run must report corrupt scope `a`: {:?}",
+            dry.errors
+        );
+        assert_eq!(meta_snapshot(&db), meta_before);
+
+        // Wet run prunes `b` and `c` despite `a` failing, and surfaces `a` in report.errors.
+        let wet = db.run_maintenance_cycle(&minimal_cycle(false)).unwrap();
+        assert_eq!(wet.observer_timestamps_pruned, Some(5));
+        assert!(
+            wet.errors
+                .iter()
+                .any(|e| e.contains("observer_timestamps") && e.contains("a:")),
+            "wet run must report corrupt scope `a`: {:?}",
+            wet.errors
+        );
+        assert_eq!(
+            db.load_observer_state_for("b")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "scope `b` must be pruned even when `a` is unreadable"
+        );
+        assert_eq!(
+            db.load_observer_state_for("c")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "scope `c` must be pruned even when `a` is unreadable"
+        );
+
+        // Direct `observer_prune_timestamps` also cleans remaining healthy
+        // scopes before returning the error.
+        db.observe_batch_in("b", vec![stale_open(9)]).unwrap();
+        assert!(
+            db.observer_prune_timestamps(false).is_err(),
+            "direct call must still surface the corrupt scope error"
+        );
+        assert_eq!(
+            db.load_observer_state_for("b")
+                .unwrap()
+                .counters
+                .recent_timestamp_count(),
+            0,
+            "direct call must still prune healthy scopes after a failing scope"
         );
     }
 }

@@ -317,9 +317,16 @@ impl YantrikDB {
         // Reclaim expired observer rate-window timestamps across registered
         // scopes (#381). Pure space hygiene: timestamps older than window_secs
         // cannot affect any future rate query, and scopes with nothing stale
-        // perform zero writes.
-        match self.observer_prune_timestamps(config.dry_run) {
-            Ok(n) => report.observer_timestamps_pruned = Some(n),
+        // perform zero writes. One unreadable scope never blocks the rest.
+        match self.observer_prune_timestamps_with_errors(config.dry_run) {
+            Ok((n, scope_errors)) => {
+                report.observer_timestamps_pruned = Some(n);
+                for (ns, err) in scope_errors {
+                    report
+                        .errors
+                        .push(format!("observer_timestamps: {ns}: {err}"));
+                }
+            }
             Err(e) => report.errors.push(format!("observer_timestamps: {e}")),
         }
 
