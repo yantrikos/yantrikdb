@@ -528,15 +528,40 @@ impl EventCounters {
     }
 
     /// Record an event occurrence.
+    ///
+    /// Evicts stale timestamps across every tracked kind, not only `kind`:
+    /// inside an active scope, a kind that goes quiet would otherwise keep its
+    /// whole sliding window until that same kind fired again (#381). The
+    /// eviction cutoff is clamped to `crate::time::now_secs()` so a single
+    /// event carrying a future timestamp from a skewed clock cannot wipe live
+    /// windows (or reset the intake rate limiter) for the rest of the scope.
+    /// Because there are at most `EventKind::ALL.len()` (16) buckets and each
+    /// timestamp is pushed once and popped at most once, front eviction across
+    /// all buckets remains amortized O(1) per call.
     pub fn record(&mut self, kind: EventKind, timestamp: f64) {
         *self.totals.entry(kind).or_insert(0) += 1;
-        let timestamps = self.recent_timestamps.entry(kind).or_default();
-        timestamps.push_back(timestamp);
-        // Evict stale timestamps
-        let cutoff = timestamp - self.window_secs;
-        while timestamps.front().map_or(false, |&t| t < cutoff) {
-            timestamps.pop_front();
+        self.recent_timestamps
+            .entry(kind)
+            .or_default()
+            .push_back(timestamp);
+        if timestamp.is_finite() {
+            if let Some(cutoff) = self.stale_cutoff(timestamp.min(crate::time::now_secs())) {
+                self.recent_timestamps.retain(|_, timestamps| {
+                    while timestamps.front().is_some_and(|&t| t < cutoff) {
+                        timestamps.pop_front();
+                    }
+                    !timestamps.is_empty()
+                });
+            }
         }
+    }
+
+    fn stale_cutoff(&self, now: f64) -> Option<f64> {
+        if !now.is_finite() || !self.window_secs.is_finite() || self.window_secs < 0.0 {
+            return None;
+        }
+        let cutoff = now - self.window_secs;
+        cutoff.is_finite().then_some(cutoff)
     }
 
     /// Get total count for a kind (all-time).
@@ -568,14 +593,47 @@ impl EventCounters {
         EventKind::ALL.iter().map(|&k| self.rate(k, now)).sum()
     }
 
+    /// Prune stale timestamps across all kinds and drop empty kind buckets,
+    /// returning the number of timestamps removed.
+    ///
+    /// Uses `retain` rather than popping only from the front so out-of-order
+    /// caller timestamps cannot pin older entries behind a newer front.
+    /// Preserves every rate query at `t >= now` identically because entries
+    /// with `t < now - window_secs` can never fall inside `[t - window_secs, t]`.
+    pub fn prune_stale(&mut self, now: f64) -> usize {
+        let Some(cutoff) = self.stale_cutoff(now) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        self.recent_timestamps.retain(|_, timestamps| {
+            let before = timestamps.len();
+            timestamps.retain(|&t| t.partial_cmp(&cutoff) != Some(std::cmp::Ordering::Less));
+            removed += before - timestamps.len();
+            !timestamps.is_empty()
+        });
+        removed
+    }
+
     /// Prune stale timestamps across all kinds.
     pub fn prune(&mut self, now: f64) {
-        let cutoff = now - self.window_secs;
-        for timestamps in self.recent_timestamps.values_mut() {
-            while timestamps.front().map_or(false, |&t| t < cutoff) {
-                timestamps.pop_front();
-            }
-        }
+        let _ = self.prune_stale(now);
+    }
+
+    /// Count timestamps older than `now - window_secs` across all kinds.
+    pub fn stale_timestamp_count(&self, now: f64) -> usize {
+        let Some(cutoff) = self.stale_cutoff(now) else {
+            return 0;
+        };
+        self.recent_timestamps
+            .values()
+            .flat_map(|ts| ts.iter())
+            .filter(|&&t| t < cutoff)
+            .count()
+    }
+
+    /// Total number of timestamps currently retained across all kinds.
+    pub fn recent_timestamp_count(&self) -> usize {
+        self.recent_timestamps.values().map(VecDeque::len).sum()
     }
 
     /// Get all kinds that have been observed, with their totals.
@@ -1295,6 +1353,165 @@ mod tests {
         let rate = counters.rate(EventKind::AppOpened, ts(15.0));
         // Only 2 events in window [5.0, 15.0]
         assert!((rate - 2.0 / 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_counters_record_evicts_quiet_kinds() {
+        let mut counters = EventCounters::new(10.0);
+
+        for i in 0..5 {
+            counters.record(EventKind::AppOpened, ts(i as f64));
+        }
+        assert_eq!(counters.recent_timestamp_count(), 5);
+
+        // A different kind arrives after AppOpened's entire window has elapsed:
+        // AppOpened must not retain its stale window until AppOpened fires again.
+        counters.record(EventKind::UserTyping, ts(20.0));
+
+        assert_eq!(
+            counters.total(EventKind::AppOpened),
+            5,
+            "all-time total must survive sliding-window eviction"
+        );
+        assert_eq!(
+            counters.recent_timestamp_count(),
+            1,
+            "stale timestamps from quiet kinds must be evicted on active writes"
+        );
+        assert_eq!(counters.stale_timestamp_count(ts(20.0)), 0);
+
+        let serialized = serde_json::to_value(&counters).unwrap();
+        let recent = serialized["recent_timestamps"].as_object().unwrap();
+        assert!(
+            !recent.contains_key("AppOpened"),
+            "empty kind buckets must be removed from serialized state: {recent:?}"
+        );
+        assert!(recent.contains_key("UserTyping"));
+    }
+
+    #[test]
+    fn test_counters_prune_stale_handles_out_of_order_and_preserves_future_rates() {
+        let mut counters = EventCounters::new(20.0);
+
+        // Out-of-order entry behind a newer front in AppOpened, plus a kind
+        // still fresh at ts(105.0) (cutoff 85.0) that becomes stale by ts(110.0)
+        // (cutoff 90.0), plus a kind still fresh at ts(110.0).
+        counters.record(EventKind::AppOpened, ts(100.0));
+        counters.record(EventKind::AppOpened, ts(10.0));
+        counters.record(EventKind::UserTyping, ts(88.0));
+        counters.record(EventKind::ErrorOccurred, ts(105.0));
+
+        let now_t = ts(110.0);
+        // cutoff = ts(90.0): ts(10.0) and ts(88.0) are stale; ts(100.0) and ts(105.0) are fresh.
+        assert_eq!(counters.stale_timestamp_count(now_t), 2);
+
+        let before_110: Vec<f64> = EventKind::ALL
+            .iter()
+            .map(|&k| counters.rate(k, now_t))
+            .collect();
+        let before_115: Vec<f64> = EventKind::ALL
+            .iter()
+            .map(|&k| counters.rate(k, ts(115.0)))
+            .collect();
+
+        assert_eq!(counters.prune_stale(now_t), 2);
+        assert_eq!(counters.stale_timestamp_count(now_t), 0);
+        assert_eq!(counters.recent_timestamp_count(), 2);
+
+        let after_110: Vec<f64> = EventKind::ALL
+            .iter()
+            .map(|&k| counters.rate(k, now_t))
+            .collect();
+        let after_115: Vec<f64> = EventKind::ALL
+            .iter()
+            .map(|&k| counters.rate(k, ts(115.0)))
+            .collect();
+        assert_eq!(
+            after_110, before_110,
+            "pruning stale timestamps must not alter any rate at t == now"
+        );
+        assert_eq!(
+            after_115, before_115,
+            "pruning stale timestamps must not alter any rate at t > now"
+        );
+
+        // Non-finite clocks must be a no-op, never wiping valid entries.
+        assert_eq!(counters.prune_stale(f64::NAN), 0);
+        assert_eq!(counters.recent_timestamp_count(), 2);
+    }
+
+    #[test]
+    fn test_counters_future_timestamp_does_not_evict_other_kinds_or_reset_rate_limit() {
+        let now_t = crate::time::now_secs();
+        let mut counters = EventCounters::new(300.0);
+
+        for _ in 0..50 {
+            counters.record(EventKind::AppOpened, now_t);
+        }
+        let rate_before = counters.rate(EventKind::AppOpened, now_t);
+        assert!((rate_before - 50.0 / 300.0).abs() < 1e-9);
+
+        // One event dated a day ahead must not evict live windows of other kinds.
+        counters.record(EventKind::UserIdle, now_t + 86_400.0);
+        assert!(
+            (counters.rate(EventKind::AppOpened, now_t) - rate_before).abs() < 1e-9,
+            "future timestamp must not clear another kind's live rate window"
+        );
+        assert_eq!(counters.recent_timestamp_count(), 51);
+
+        // Non-finite event timestamps must not trigger eviction via f64::NAN.min(now).
+        let mut older = EventCounters::new(10.0);
+        older.record(EventKind::AppOpened, ts(0.0));
+        older.record(EventKind::UserIdle, f64::NAN);
+        assert_eq!(
+            older.count_in_window(EventKind::AppOpened, ts(0.0), ts(0.0)),
+            1,
+            "NaN timestamp must not clamp to real clock and evict existing entries"
+        );
+
+        // End-to-end rate limiter check: a single future-dated event must not
+        // reset the scope's rate limiter for subsequent real-time events.
+        let mut buffer = EventBuffer::new(1000);
+        let config = ObserverConfig {
+            max_events_per_sec: 1.0,
+            rate_window_secs: 10.0,
+            ..Default::default()
+        };
+        let mut state = ObserverState::with_config(config);
+        for i in 0..11 {
+            assert!(observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: i }),
+                &mut buffer,
+                &mut state,
+            ));
+        }
+        assert!(
+            !observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: 99 }),
+                &mut buffer,
+                &mut state,
+            ),
+            "precondition: scope is rate-limited at now_t"
+        );
+
+        // Future event passes total_rate(now_t + 86400), but must not clear the
+        // live window that gates subsequent now_t events.
+        let _ = observe_event(
+            SystemEvent::new(
+                now_t + 86_400.0,
+                SystemEventData::UserIdle { duration_ms: 1 },
+            ),
+            &mut buffer,
+            &mut state,
+        );
+        assert!(
+            !observe_event(
+                SystemEvent::new(now_t, SystemEventData::AppOpened { app_id: 100 }),
+                &mut buffer,
+                &mut state,
+            ),
+            "a single future-dated event must not reset the scope's rate limiter"
+        );
     }
 
     // ── Circadian Histogram ──

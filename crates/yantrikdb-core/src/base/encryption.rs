@@ -8,7 +8,7 @@
 ///   - In-memory indexes (HNSW, scoring cache, graph) operate on plaintext.
 ///   - Only the SQLite persistence layer stores ciphertext.
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -32,11 +32,23 @@ impl EncryptionProvider {
 
     /// Encrypt raw bytes. Returns nonce || ciphertext (with auth tag).
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_bytes_bound(plaintext, &[])
+    }
+
+    /// As [`Self::encrypt_bytes`], and bound to `context`: it decrypts only with the same one.
+    /// The context is not stored; whoever decrypts has to bring it.
+    pub(crate) fn encrypt_bytes_bound(&self, plaintext: &[u8], context: &[u8]) -> Result<Vec<u8>> {
         let nonce_bytes: [u8; NONCE_LEN] = rand::thread_rng().gen();
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = self
             .cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: context,
+                },
+            )
             .map_err(|_| YantrikDbError::Encryption("encrypt failed".into()))?;
         let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
@@ -46,13 +58,24 @@ impl EncryptionProvider {
 
     /// Decrypt raw bytes (expects nonce || ciphertext format).
     pub fn decrypt_bytes(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_bytes_bound(data, &[])
+    }
+
+    /// The other half of [`Self::encrypt_bytes_bound`].
+    pub(crate) fn decrypt_bytes_bound(&self, data: &[u8], context: &[u8]) -> Result<Vec<u8>> {
         if data.len() < NONCE_LEN {
             return Err(YantrikDbError::Encryption("ciphertext too short".into()));
         }
         let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
         let nonce = Nonce::from_slice(nonce_bytes);
         self.cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: context,
+                },
+            )
             .map_err(|_| YantrikDbError::Encryption("decrypt failed (wrong key?)".into()))
     }
 

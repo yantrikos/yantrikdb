@@ -8,6 +8,13 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- Rust: `vault::wrap_for`, `opens_for` and `unlock_for`. A program that holds
+  a key of its own can open a protected vault with it, beside the passphrase.
+  Changing or removing the passphrase removes every such key, and one left
+  behind by an older engine opens nothing.
+
 ## 0.31.0 — 2026-12-25
 
 ### Upgrade notes
