@@ -8,6 +8,26 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+## 0.32.0 — 2027-01-01
+
+### Upgrade notes
+
+- The database format does not change (schema 58), and there is nothing to do
+  on the first start.
+- Coming from 0.30.0 or earlier, read the notes for 0.31.0 below first: that
+  step erases forgotten memories for good.
+- New entities get the type `person` much more rarely (#434, below). Code that
+  looks for `person` entities will find fewer new ones; existing ones keep
+  their type.
+- An existing store can have the better keyword search that comes with this now:
+  set `YANTRIKDB_PERSON_FILTER=off`. Its old labels otherwise still drop the
+  words of names wrongly taken for people from the search. With a cross-encoder
+  re-ranking the results, try it on your own searches first: short keyword
+  queries got slightly worse there in our test, whole questions did not.
+- Rust: `ThinkConfig` gains the public field `consolidation_namespace` and
+  `MaintenanceCycleReport` the public field `observer_timestamps_pruned`. Code
+  that builds them with a full struct literal must set them.
+
 ### Added
 
 - The copy of the key that an unlocked vault holds is kept out of swap (Linux,
@@ -23,8 +43,7 @@ this file up to date; contributors are welcome to add an entry under
   `namespace`, and Rust gains `consolidate_in()`: merging similar memories can
   be limited to one namespace, with its own scan position and
   `min_active_memories` count (#462). Every other phase of `think()` still
-  covers the whole store. Rust: code that builds `ThinkConfig` with a full
-  struct literal must set the new field.
+  covers the whole store.
 - The maintenance cycle removes expired observer timestamps from idle
   namespaces and reports the count as `observer_timestamps_pruned` (#381).
 
