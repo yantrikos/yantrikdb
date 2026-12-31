@@ -10,6 +10,13 @@ use super::{map_err, to_py, PyYantrikDB};
 impl PyYantrikDB {
     // ── Cognition loop (V3) ──
 
+    /// Run the cognition loop (trigger checks, conflict scan, optional
+    /// consolidation, pattern mining, personality).
+    ///
+    /// Pass `config={"consolidation_namespace": "<ns>"}` to restrict the
+    /// consolidation phase only (plus its `min_active_memories` gate and scan
+    /// cursor) to a single namespace; every other phase stays store-wide.
+    /// `""` normalises to `"default"`, and `None` / omitted stays store-wide.
     #[pyo3(signature = (config=None))]
     fn think(slf: &Bound<'_, Self>, config: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
         let py = slf.py();
@@ -62,13 +69,16 @@ impl PyYantrikDB {
             if let Ok(Some(v)) = d.get_item("consolidation_require_entity_overlap") {
                 c.consolidation_require_entity_overlap = v.extract()?;
             }
+            if let Ok(Some(v)) = d.get_item("consolidation_namespace") {
+                c.consolidation_namespace = v.extract()?;
+            }
             // Reject unrecognized keys. This dict was the ONE binding surface
             // where a misspelled or unsupported knob was silently absorbed —
             // the dry-run incident shape: two documented ThinkConfig fields
             // (the pair added above) were unreachable from Python for months
             // and nothing ever said so. A typo must be an error, not a
             // silently-default run.
-            const KNOWN: [&str; 15] = [
+            const KNOWN: [&str; 16] = [
                 "importance_threshold",
                 "decay_threshold",
                 "max_triggers",
@@ -84,6 +94,7 @@ impl PyYantrikDB {
                 "extract_attribute_claims",
                 "consolidation_min_cluster",
                 "consolidation_require_entity_overlap",
+                "consolidation_namespace",
             ];
             for key in d.keys() {
                 let k: String = key.extract()?;
