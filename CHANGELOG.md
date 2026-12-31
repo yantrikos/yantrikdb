@@ -39,9 +39,10 @@ this file up to date; contributors are welcome to add an entry under
 ### Fixed
 
 - The first use of a downloaded embedder, `with_default()` included, no longer
-  waits forever on a silent connection or for a very long time on a crawling
-  one. Such an attempt is restarted on a fresh connection, up to three times;
-  the last attempt has no speed limit, so a slow line still gets the model.
+  waits forever on a silent connection, or for a very long time on a crawling
+  one. A crawling download is started again on a fresh connection, up to three
+  times; after that there is no speed limit, so being slow never costs a new
+  store the model.
 - An event kind that goes quiet no longer keeps its expired timestamps in the
   observer state while other kinds in the namespace stay active (#381).
 
