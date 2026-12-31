@@ -21,7 +21,11 @@ pub(super) struct HeldKey {
 enum Place {
     /// From the system rather than the allocator: giving it back ends the lock and everything else
     /// asked for it, and changes nothing about memory the host program uses.
-    Page(NonNull<Key>),
+    Page {
+        key: NonNull<Key>,
+        /// The process that asked for the lock. A child made by `fork` does not inherit it.
+        process: u32,
+    },
     /// The system gave no page, or has none to give (the browser).
     Heap(Box<Key>),
 }
@@ -49,12 +53,15 @@ impl HeldKey {
             left_out_of_core_dumps: system::leave_out_of_core_dumps(page),
         };
         #[cfg(test)]
-        let protection = tests::less_what_is_refused(protection);
+        let protection = tests::less_what_is_refused(page, protection);
         // Written only once the page is as protected as it is going to be.
         // SAFETY: the page is ours, writable, and larger than a key.
         unsafe { page.write(*key) };
         HeldKey {
-            place: Place::Page(page),
+            place: Place::Page {
+                key: page,
+                process: std::process::id(),
+            },
             protection,
         }
     }
@@ -62,13 +69,21 @@ impl HeldKey {
     pub(super) fn key(&self) -> &Key {
         match &self.place {
             // SAFETY: `new` wrote a key here, and the page is ours until `drop`.
-            Place::Page(page) => unsafe { page.as_ref() },
+            Place::Page { key, .. } => unsafe { key.as_ref() },
             Place::Heap(key) => key,
         }
     }
 
     pub(super) fn protection(&self) -> KeyProtection {
-        self.protection
+        match self.place {
+            // Asked only for a page: the browser has none, and no process id either.
+            Place::Page { process, .. } if process != std::process::id() => KeyProtection {
+                locked_in_memory: false,
+                // A child does inherit this one.
+                ..self.protection
+            },
+            _ => self.protection,
+        }
     }
 }
 
@@ -76,7 +91,7 @@ impl Drop for HeldKey {
     /// Overwritten first, while the page is still locked.
     fn drop(&mut self) {
         let key: *mut Key = match &mut self.place {
-            Place::Page(page) => page.as_ptr(),
+            Place::Page { key, .. } => key.as_ptr(),
             Place::Heap(key) => &mut **key,
         };
         // Volatile, because the compiler may leave out a plain write to memory that is freed next.
@@ -86,8 +101,8 @@ impl Drop for HeldKey {
         #[cfg(test)]
         tests::given_up(self.key());
 
-        if let Place::Page(page) = self.place {
-            system::give_back(page);
+        if let Place::Page { key, .. } = self.place {
+            system::give_back(key);
         }
     }
 }

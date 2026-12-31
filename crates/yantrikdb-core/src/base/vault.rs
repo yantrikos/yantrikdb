@@ -26,9 +26,9 @@
 //! # What holding the key in memory leaves open
 //!
 //! Each held key has a memory page of its own where the system gives one, and the system is asked
-//! to keep it out of swap (Linux, macOS, Windows) and out of core dumps (Linux only). An unlock never fails over it:
-//! [`key_protection`] says what was granted. This reduces where the key can end up. It does not
-//! cover:
+//! to keep it out of swap (Linux, macOS, Windows) and out of core dumps (Linux only). An unlock
+//! never fails over it: [`key_protection`] says what was granted. This reduces where the key can
+//! end up. It does not cover:
 //!
 //! - the copies made in ordinary memory while the key is unwrapped or a cipher is in use. They are
 //!   short-lived, but most are not overwritten, so their bytes can stay until the memory is used
@@ -207,8 +207,11 @@ pub struct KeyProtection {
 /// How the keys this process holds are protected in memory, or `None` when it holds none.
 ///
 /// Each answer is true only if it is true of every held key. A vault opens and works the same
-/// either way; the module's text says what neither covers. In a child made by `fork` this still
-/// describes the parent's keys.
+/// either way; the module's text says what neither covers.
+///
+/// A child made by `fork` has a copy of each key without its lock, and `locked_in_memory` is false
+/// there. A host that calls `munlockall()` also ends the locks, and that is not noticed here:
+/// `locked_in_memory` stays true.
 pub fn key_protection() -> Option<KeyProtection> {
     let guard = UNLOCKED.lock().ok()?;
     guard
