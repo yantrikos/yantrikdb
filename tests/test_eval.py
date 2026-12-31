@@ -227,14 +227,25 @@ class TestHarness:
         assert count > 0, "memory_entities should be populated after session loading"
 
     def test_entity_types_classified(self, loaded_db):
-        """After loading sessions, entities should have classified types."""
+        """After loading sessions, entities should have classified types.
+
+        #434 contract: `person` is typed only through a person-person relation
+        (and a name-shaped endpoint). The synthetic sessions relate Sarah only
+        through work/project/dataset verbs (`leads`, `discovered`, ...), none
+        of which is a person-person relation — so the old `person` expectation
+        here was the pre-#434 shape/work-verb heuristic, not a contract this
+        fixture satisfies. Fake-but-real person-person typing is verified
+        separately by adding a `knows` relation to this function-scoped DB.
+        """
         db, _, _ = loaded_db
-        # Sarah should be classified as person
         result = db._conn.execute(
             "SELECT entity_type FROM entities WHERE name = 'Sarah'"
         ).fetchone()
         assert result is not None
-        assert result["entity_type"] == "person"
+        assert result["entity_type"] == "unknown", (
+            "#434: no person-person relation for Sarah in this fixture; "
+            f"work verbs must leave her unknown, got {result['entity_type']!r}"
+        )
 
         # FAISS should be classified as tech
         result = db._conn.execute(
@@ -242,3 +253,12 @@ class TestHarness:
         ).fetchone()
         assert result is not None
         assert result["entity_type"] == "tech"
+
+        # Positive path: a person-person relation types both name-shaped
+        # endpoints `person` and upgrades their existing `unknown` rows.
+        db.relate("Sarah", "Zelda", rel_type="knows")
+        for name in ("Sarah", "Zelda"):
+            etype = db._conn.execute(
+                "SELECT entity_type FROM entities WHERE name = ?", (name,)
+            ).fetchone()["entity_type"]
+            assert etype == "person", f"{name} must type person through 'knows', got {etype!r}"
