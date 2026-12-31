@@ -19,6 +19,37 @@ this file up to date; contributors are welcome to add an entry under
   a key of its own can open a protected vault with it, beside the passphrase.
   Changing or removing the passphrase removes every such key, and one left
   behind by an older engine opens nothing.
+- `think()` takes `consolidation_namespace`, `consolidate()` in Python takes
+  `namespace`, and Rust gains `consolidate_in()`: merging similar memories can
+  be limited to one namespace, with its own scan position and
+  `min_active_memories` count (#462). Every other phase of `think()` still
+  covers the whole store. Rust: code that builds `ThinkConfig` with a full
+  struct literal must set the new field.
+- The maintenance cycle removes expired observer timestamps from idle
+  namespaces and reports the count as `observer_timestamps_pruned` (#381).
+
+### Changed
+
+- **Entity typing: no `person` from name shape alone (#434).** `classify_entity_type`
+  no longer types a two-word Title-Case name as `person` — on a production store
+  96–97 % of the entities typed that way were project, tool or phrase names
+  (`Recovery State`, `Json Snapshot`). `classify_with_relationship` types an
+  endpoint `person` only through a person-person relation, and only when that
+  endpoint is name-shaped (`is_name_shaped`: one or two capitalised words the
+  tech/prefix blocklists do not claim). Home-place, employment, project and
+  concept relations keep their destination type but no longer force the
+  subject to `person`. Forward-only: existing entity labels are unchanged (no
+  re-typing, no migration).
+
+### Fixed
+
+- The first use of a downloaded embedder, `with_default()` included, no longer
+  waits forever on a silent connection, or for a very long time on a crawling
+  one. A crawling download is started again on a fresh connection, up to three
+  times; after that there is no speed limit, so being slow never costs a new
+  store the model.
+- An event kind that goes quiet no longer keeps its expired timestamps in the
+  observer state while other kinds in the namespace stay active (#381).
 
 ## 0.31.0 — 2026-12-25
 
@@ -148,17 +179,6 @@ What behaves differently:
   forget op now writes `tombstone_reason` on the receiving store.
 
 ### Changed
-
-- **Entity typing: no `person` from name shape alone (#434).** `classify_entity_type`
-  no longer types a two-word Title-Case name as `person` — on a production store
-  96–97 % of the entities typed that way were project, tool or phrase names
-  (`Recovery State`, `Json Snapshot`). `classify_with_relationship` types an
-  endpoint `person` only through a person-person relation, and only when that
-  endpoint is name-shaped (`is_name_shaped`: one or two capitalised words the
-  tech/prefix blocklists do not claim). Home-place, employment, project and
-  concept relations keep their destination type but no longer force the
-  subject to `person`. Forward-only: existing entity labels are unchanged (no
-  re-typing, no migration).
 
 - **Recall's selective-match floor.** When the user's own keyword groups
   (two or more) match 1 to 4 records together, those records, if already
