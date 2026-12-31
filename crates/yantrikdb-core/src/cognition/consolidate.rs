@@ -925,6 +925,19 @@ pub fn mean_embedding(memories: &[MemoryWithEmbedding]) -> Vec<f32> {
     result
 }
 
+/// Meta key for a consolidation scan cursor.
+///
+/// `None` (store-wide) keeps the legacy bare key; `Some(ns)` — including
+/// `Some("default")` — uses a per-namespace suffix because the bare key is an
+/// offset into the all-namespace scan order and cannot be reused for one
+/// namespace (#462).
+fn consolidation_scan_offset_key(namespace: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match namespace {
+        None => std::borrow::Cow::Borrowed(CONSOLIDATION_SCAN_OFFSET_META),
+        Some(ns) => std::borrow::Cow::Owned(format!("{CONSOLIDATION_SCAN_OFFSET_META}:{ns}")),
+    }
+}
+
 /// Find clusters of memories that are candidates for consolidation.
 ///
 /// When `require_entity_overlap` is true, candidate pairs must share at least
@@ -940,6 +953,7 @@ pub fn find_consolidation_candidates(
 ) -> Result<Vec<Vec<MemoryWithEmbedding>>> {
     find_consolidation_candidates_page(
         db,
+        None,
         sim_threshold,
         time_window_days,
         min_cluster_size,
@@ -952,12 +966,16 @@ pub fn find_consolidation_candidates(
 
 /// Scan one stable, time-ordered page of consolidation inputs.
 ///
+/// `namespace` restricts the candidate query to one already-normalized
+/// namespace when `Some`, or scans all namespaces when `None`.
 /// `offset` belongs to the maintenance cursor, while `scan_limit` is the
 /// number of new rows examined by this page. A small look-behind keeps
 /// clusters that straddle adjacent pages discoverable without preventing the
 /// cursor from moving through a large corpus.
+#[allow(clippy::too_many_arguments)]
 fn find_consolidation_candidates_page(
     db: &YantrikDB,
+    namespace: Option<&str>,
     sim_threshold: f64,
     time_window_days: f64,
     min_cluster_size: usize,
@@ -995,35 +1013,60 @@ fn find_consolidation_candidates_page(
     );
     let raw_rows: Vec<RawRow> = {
         let conn = db.conn();
-        let sql = "SELECT rid, type, text, embedding, created_at, importance, valence, \
-             half_life, last_access, metadata, namespace \
-             FROM memories \
-             WHERE consolidation_status = 'active' \
-             AND storage_tier = 'hot' \
-             AND type IN ('episodic', 'semantic') \
-             AND embedding IS NOT NULL \
-             ORDER BY namespace ASC, created_at ASC, rid ASC \
-             LIMIT ?1 OFFSET ?2";
-        let mut stmt = conn.prepare(&sql)?;
-        let mapped = stmt.query_map(
-            rusqlite::params![page_limit as i64, page_offset as i64],
-            |row| {
-                Ok((
-                    row.get::<_, String>("rid")?,
-                    row.get::<_, String>("type")?,
-                    row.get::<_, String>("text")?,
-                    row.get::<_, Vec<u8>>("embedding")?,
-                    row.get::<_, f64>("created_at")?,
-                    row.get::<_, f64>("importance")?,
-                    row.get::<_, f64>("valence")?,
-                    row.get::<_, f64>("half_life")?,
-                    row.get::<_, f64>("last_access")?,
-                    row.get::<_, String>("metadata")?,
-                    row.get::<_, String>("namespace")?,
-                ))
-            },
-        )?;
-        let collected: std::result::Result<Vec<RawRow>, _> = mapped.collect();
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawRow> {
+            Ok((
+                row.get::<_, String>("rid")?,
+                row.get::<_, String>("type")?,
+                row.get::<_, String>("text")?,
+                row.get::<_, Vec<u8>>("embedding")?,
+                row.get::<_, f64>("created_at")?,
+                row.get::<_, f64>("importance")?,
+                row.get::<_, f64>("valence")?,
+                row.get::<_, f64>("half_life")?,
+                row.get::<_, f64>("last_access")?,
+                row.get::<_, String>("metadata")?,
+                row.get::<_, String>("namespace")?,
+            ))
+        };
+        let collected: std::result::Result<Vec<RawRow>, _> = match namespace {
+            Some(ns) => {
+                let mut stmt = conn.prepare(
+                    "SELECT rid, type, text, embedding, created_at, importance, valence, \
+                     half_life, last_access, metadata, namespace \
+                     FROM memories \
+                     WHERE consolidation_status = 'active' \
+                     AND storage_tier = 'hot' \
+                     AND type IN ('episodic', 'semantic') \
+                     AND embedding IS NOT NULL \
+                     AND namespace = ?1 \
+                     ORDER BY namespace ASC, created_at ASC, rid ASC \
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let mapped = stmt.query_map(
+                    rusqlite::params![ns, page_limit as i64, page_offset as i64],
+                    map_row,
+                )?;
+                mapped.collect()
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT rid, type, text, embedding, created_at, importance, valence, \
+                     half_life, last_access, metadata, namespace \
+                     FROM memories \
+                     WHERE consolidation_status = 'active' \
+                     AND storage_tier = 'hot' \
+                     AND type IN ('episodic', 'semantic') \
+                     AND embedding IS NOT NULL \
+                     ORDER BY namespace ASC, created_at ASC, rid ASC \
+                     LIMIT ?1 OFFSET ?2",
+                )?;
+                let mapped = stmt.query_map(
+                    rusqlite::params![page_limit as i64, page_offset as i64],
+                    map_row,
+                )?;
+                mapped.collect()
+            }
+        };
         collected?
     }; // conn, stmt, mapped all dropped here before Phase 2
     let scanned_count = raw_rows.len();
@@ -1153,9 +1196,45 @@ fn find_consolidation_candidates_page(
     Ok((result, scanned_count))
 }
 
-/// Run the full consolidation pipeline.
+/// Run the full consolidation pipeline across all namespaces.
+///
+/// To restrict consolidation to a single namespace, use [`consolidate_in`].
 pub fn consolidate(
     db: &YantrikDB,
+    sim_threshold: f64,
+    time_window_days: f64,
+    min_cluster_size: usize,
+    limit: usize,
+    require_entity_overlap: bool,
+    dry_run: bool,
+) -> Result<Vec<serde_json::Value>> {
+    consolidate_in(
+        db,
+        None,
+        sim_threshold,
+        time_window_days,
+        min_cluster_size,
+        limit,
+        require_entity_overlap,
+        dry_run,
+    )
+}
+
+/// Run the consolidation pipeline, optionally scoped to a single namespace (#462).
+///
+/// When `namespace` is `Some(ns)`, `ns` is passed through
+/// `normalize_namespace` (so `""` / whitespace targets `"default"`, never the
+/// whole store). Candidate scanning, eligible-row counting, and the durable
+/// scan-offset cursor (`consolidation_scan_offset:{ns}`) are all scoped to
+/// that namespace so a tenant pass neither processes foreign namespaces nor
+/// perturbs the store-wide `consolidation_scan_offset` cursor.
+///
+/// When `namespace` is `None`, behaviour is store-wide and uses the bare
+/// `consolidation_scan_offset` cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn consolidate_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
     sim_threshold: f64,
     time_window_days: f64,
     min_cluster_size: usize,
@@ -1166,6 +1245,9 @@ pub fn consolidate(
     if limit == 0 {
         return Ok(Vec::new());
     }
+
+    let namespace = namespace.map(crate::engine::normalize_namespace);
+    let offset_key = consolidation_scan_offset_key(namespace);
 
     // `limit` remains the maximum number of consolidations this call may
     // commit. Candidate discovery gets a wider bounded window so the default
@@ -1179,26 +1261,39 @@ pub fn consolidate(
         let stored_offset = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
-                [CONSOLIDATION_SCAN_OFFSET_META],
+                [offset_key.as_ref()],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        let count = conn.query_row(
-            "SELECT COUNT(*) FROM memories \
-             WHERE consolidation_status = 'active' \
-             AND storage_tier = 'hot' \
-             AND type IN ('episodic', 'semantic') \
-             AND embedding IS NOT NULL",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? as usize;
+        let count = match namespace {
+            Some(ns) => conn.query_row(
+                "SELECT COUNT(*) FROM memories \
+                 WHERE consolidation_status = 'active' \
+                 AND storage_tier = 'hot' \
+                 AND type IN ('episodic', 'semantic') \
+                 AND embedding IS NOT NULL \
+                 AND namespace = ?1",
+                [ns],
+                |row| row.get::<_, i64>(0),
+            )? as usize,
+            None => conn.query_row(
+                "SELECT COUNT(*) FROM memories \
+                 WHERE consolidation_status = 'active' \
+                 AND storage_tier = 'hot' \
+                 AND type IN ('episodic', 'semantic') \
+                 AND embedding IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as usize,
+        };
         (stored_offset.min(count), count)
     };
 
     let (mut clusters, _scanned_count) = find_consolidation_candidates_page(
         db,
+        namespace,
         sim_threshold,
         time_window_days,
         min_cluster_size,
@@ -1247,7 +1342,7 @@ pub fn consolidate(
     };
     db.conn().execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-        rusqlite::params![CONSOLIDATION_SCAN_OFFSET_META, next_offset.to_string()],
+        rusqlite::params![offset_key.as_ref(), next_offset.to_string()],
     )?;
 
     Ok(results)

@@ -108,9 +108,15 @@ pub fn find_consolidation_candidates(
         .collect()
 }
 
-/// Run the full consolidation pipeline.
+/// Run the full consolidation pipeline, optionally scoped to one `namespace`.
+///
+/// When `namespace` is `None` (default), scans store-wide using the bare
+/// `consolidation_scan_offset` cursor. When `namespace` is a string, scopes
+/// candidate scanning, counting, and the per-namespace cursor to that
+/// namespace (`""` / whitespace normalises to `"default"`).
 #[pyfunction]
-#[pyo3(name = "consolidate", signature = (db, sim_threshold=0.6, time_window_days=7.0, min_cluster_size=2, limit=100, dry_run=false))]
+#[pyo3(name = "consolidate", signature = (db, sim_threshold=0.6, time_window_days=7.0, min_cluster_size=2, limit=100, dry_run=false, namespace=None))]
+#[allow(clippy::too_many_arguments)]
 pub fn py_consolidate(
     db: Bound<'_, PyYantrikDB>,
     sim_threshold: f64,
@@ -118,6 +124,7 @@ pub fn py_consolidate(
     min_cluster_size: usize,
     limit: usize,
     dry_run: bool,
+    namespace: Option<String>,
 ) -> PyResult<Vec<PyObject>> {
     let py = db.py();
     // No borrow of `db` is held across the detached call; see
@@ -138,8 +145,9 @@ pub fn py_consolidate(
     // is what `Ungil` requires.
     let results = py
         .detach(move || {
-            yantrikdb_core::consolidate::consolidate(
+            yantrikdb_core::consolidate::consolidate_in(
                 &inner,
+                namespace.as_deref(),
                 sim_threshold,
                 time_window_days,
                 min_cluster_size,
