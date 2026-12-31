@@ -14,6 +14,11 @@ this file up to date; contributors are welcome to add an entry under
   a key of its own can open a protected vault with it, beside the passphrase.
   Changing or removing the passphrase removes every such key, and one left
   behind by an older engine opens nothing.
+- The copy of the key that an unlocked vault holds is kept out of swap (Linux,
+  macOS, Windows) and out of core dumps (Linux), as far as the system allows
+  it. An unlock never fails over it. Rust: `vault::key_protection()` says what
+  was granted. Not covered: the copies made while the key is in use, a program
+  that can read the process's memory, and hibernation.
 
 ## 0.31.0 — 2026-12-25
 

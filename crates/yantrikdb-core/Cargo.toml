@@ -89,9 +89,10 @@ embedder-download = ["bundled-embedder", "dep:ureq", "dep:sha2", "dep:dirs", "de
 # trace tests.
 testing = []
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Issue #225: the second-SQLite-library detector walks the process's
-# memory regions through libproc on macOS.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# The page an unlocked vault key is held on (base/vault/key_page.rs).
+# macOS also, issue #225: the second-SQLite-library detector walks the process's
+# memory regions through libproc.
 libc = "0.2"
 
 [dev-dependencies]

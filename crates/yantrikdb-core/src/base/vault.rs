@@ -23,6 +23,20 @@
 //! [`unlock`] holds the unwrapped key in memory for the life of the process and nowhere else.
 //! [`lock`] overwrites it.
 //!
+//! # What holding the key in memory leaves open
+//!
+//! Each held key has a memory page of its own where the system gives one, and the system is asked
+//! to keep it out of swap (Linux, macOS, Windows) and out of core dumps (Linux only). An unlock never fails over it:
+//! [`key_protection`] says what was granted. This reduces where the key can end up. It does not
+//! cover:
+//!
+//! - the copies made in ordinary memory while the key is unwrapped or a cipher is in use. They are
+//!   short-lived, but most are not overwritten, so their bytes can stay until the memory is used
+//!   again. Nor does [`lock`] reach an [`EncryptionProvider`] that a caller keeps;
+//! - anything that can read this process's memory, such as a debugger or the administrator;
+//! - hibernation, which writes all of memory to disk, locked or not;
+//! - a child made by `fork`: it gets a copy of the key, and memory locks are not inherited.
+//!
 //! # Vaults created before this
 //!
 //! They still open, because refusing would lock people out of their own credentials. But
@@ -30,6 +44,7 @@
 //! wraps the existing key and deletes the plaintext row, so the entries survive and the exposure
 //! does not.
 
+mod key_page;
 mod second_key;
 
 pub use second_key::{opens_for, unlock_for, wrap_for};
@@ -43,6 +58,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::encryption::{self, EncryptionProvider};
 use super::error::{Result, YantrikDbError};
 use crate::engine::savepoint::SavepointGuard;
+use key_page::HeldKey;
 
 /// The unwrapped data keys this process holds, one per vault a passphrase has opened.
 ///
@@ -54,7 +70,7 @@ use crate::engine::savepoint::SavepointGuard;
 /// process, and every vault in the process used whatever key sat in it: with one vault unlocked,
 /// a second vault could not be read, and protecting the second wrapped the FIRST vault's key,
 /// deleted its own and left its entries undecryptable for good.
-static UNLOCKED: Mutex<Vec<(String, [u8; 32])>> = Mutex::new(Vec::new());
+static UNLOCKED: Mutex<Vec<(String, HeldKey)>> = Mutex::new(Vec::new());
 
 /// The key this process holds for this vault, if it has been unlocked.
 fn held_key(conn: &Connection) -> Result<Option<[u8; 32]>> {
@@ -64,14 +80,17 @@ fn held_key(conn: &Connection) -> Result<Option<[u8; 32]>> {
     let Ok(guard) = UNLOCKED.lock() else {
         return Ok(None);
     };
-    Ok(guard.iter().find(|(s, _)| *s == salt).map(|(_, dek)| *dek))
+    Ok(guard
+        .iter()
+        .find(|(s, _)| *s == salt)
+        .map(|(_, page)| *page.key()))
 }
 
 /// Hold `dek` as the key of the vault whose salt is `salt`.
 fn hold_key(salt: String, dek: [u8; 32]) {
     if let Ok(mut guard) = UNLOCKED.lock() {
         forget_in(&mut guard, &salt);
-        guard.push((salt, dek));
+        guard.push((salt, HeldKey::new(&dek)));
     }
 }
 
@@ -82,10 +101,8 @@ fn forget_key(salt: &str) {
     }
 }
 
-fn forget_in(held: &mut Vec<(String, [u8; 32])>, salt: &str) {
-    for (_, dek) in held.iter_mut().filter(|(s, _)| s == salt) {
-        dek.iter_mut().for_each(|b| *b = 0);
-    }
+/// Dropping a [`HeldKey`] overwrites its key.
+fn forget_in(held: &mut Vec<(String, HeldKey)>, salt: &str) {
     held.retain(|(s, _)| s != salt);
 }
 
@@ -177,6 +194,32 @@ pub fn is_unlocked() -> bool {
     UNLOCKED.lock().map(|g| !g.is_empty()).unwrap_or(false)
 }
 
+/// What the system granted for the keys held in memory: see [`key_protection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyProtection {
+    /// Kept out of swap. Not out of a hibernation image.
+    pub locked_in_memory: bool,
+    /// Kept out of core dumps. Done on Linux only; false everywhere else.
+    pub left_out_of_core_dumps: bool,
+}
+
+/// How the keys this process holds are protected in memory, or `None` when it holds none.
+///
+/// Each answer is true only if it is true of every held key. A vault opens and works the same
+/// either way; the module's text says what neither covers. In a child made by `fork` this still
+/// describes the parent's keys.
+pub fn key_protection() -> Option<KeyProtection> {
+    let guard = UNLOCKED.lock().ok()?;
+    guard
+        .iter()
+        .map(|(_, page)| page.protection())
+        .reduce(|all, one| KeyProtection {
+            locked_in_memory: all.locked_in_memory && one.locked_in_memory,
+            left_out_of_core_dumps: all.left_out_of_core_dumps && one.left_out_of_core_dumps,
+        })
+}
+
 /// Open the vault with a passphrase, and keep the key for this process.
 ///
 /// A wrong passphrase fails here, at AEAD authentication, rather than producing a key that
@@ -208,11 +251,8 @@ pub fn unlock(conn: &Connection, passphrase: &str) -> Result<EncryptionProvider>
 /// Forget every key this process holds. No vault can be read again without its passphrase.
 pub fn lock() {
     if let Ok(mut guard) = UNLOCKED.lock() {
-        // Overwritten rather than dropped: a freed buffer keeps its contents until something
-        // else claims the page, and a key is worth the few lines.
-        for (_, dek) in guard.iter_mut() {
-            dek.iter_mut().for_each(|b| *b = 0);
-        }
+        // Each key is overwritten before its page is freed (see `HeldKey`): a freed buffer keeps
+        // its contents until something else claims it.
         guard.clear();
     }
 }
