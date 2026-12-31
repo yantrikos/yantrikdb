@@ -8,13 +8,54 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- Rust: `vault::wrap_for`, `opens_for` and `unlock_for`. A program that holds
+  a key of its own can open a protected vault with it, beside the passphrase.
+  Changing or removing the passphrase removes every such key, and one left
+  behind by an older engine opens nothing.
+
+## 0.31.0 — 2026-12-25
+
 ### Upgrade notes
 
+**Back up the store before the first start.** That start cannot be undone:
+
+- The schema goes from 56 to 58. The content of every memory forgotten before
+  the upgrade is erased for good and the file is rewritten once.
+- Do not open the store with an older engine afterwards. 0.30.0 and earlier do
+  not refuse it, but what they forget keeps its text, and no later start erases
+  that.
+- If other processes have the store open, the file rewrite may have to wait.
+  `stats()["erase_scrub_pending"]` stays true until a later start or
+  `scrub_erased()` finishes it. Upgrade all processes that share a store
+  together.
+- Rust: `MaintenanceCycleConfig` and `TickConfig` gain the public field
+  `run_consolidation`. Code that builds them with a full struct literal must
+  set it.
+
+What behaves differently:
+
+- **`think()` no longer merges similar memories unless you ask.**
+  `run_consolidation` is now off by default, in `think()`, the maintenance
+  cycle, the cognitive tick, the REST `/think` route and the bundled MCP
+  tool. An automatic merge joined up to ten texts into one memory and took
+  the originals out of recall, and since `forget` now erases for good,
+  forgetting such a summary would take all of them.
+  - **To get the old behaviour:** `think({"run_consolidation": True})`,
+    `run_maintenance_cycle(run_consolidation=True)`, or in Rust the field of
+    the same name on `ThinkConfig`, `MaintenanceCycleConfig` and `TickConfig`
+    (new on the last two).
+  - `consolidate()` and `consolidate_cluster()` work as before.
+  - Existing summaries stay. `restore_from_consolidation(db, summary_rid)`
+    brings the originals of one back; after that, forgetting the summary
+    leaves them alone.
+  - `think()` raises the `consolidation_ready` trigger only when merging is
+    on. `redundancy` triggers still point out near-duplicates.
 - Recall scores and order change only on queries where the selective-match
   rule fires (see Changed); on every other query the rule changes nothing.
   `YANTRIKDB_SELECTIVE_MATCH=off` restores 0.30.0 scoring at the next
-  process start. No schema change, no new API parameter, no change to
-  `RecallResult`.
+  process start. The rule needs no schema change and no new API parameter.
 - New stored state: when the rule raises a row, that row's impression is
   written with `weight_generation = -1`, a marker the ranking learner skips.
   0.30.0's learner does not know the marker, so before downgrading to
@@ -41,6 +82,42 @@ this file up to date; contributors are welcome to add an entry under
   the rule is on, and the tuning fingerprint gains `selective=(...)` and
   `pfilter=...`.
 
+- **`forget` now erases the content for good (#467).** It used to hide the
+  memory from recall and leave its text in the store file, in the search index
+  and in the operation log, from where stores that synced later received it.
+  - **What goes:** text, metadata, vectors, revisions, extracted names and
+    claims no other memory has, and the memory's content in the operation log,
+    triggers, conflicts and patterns. The bytes are zeroed in the file. The rid
+    stays as an empty tombstone with its reason, so do not put the content in
+    the reason.
+  - **What goes with it:** forgetting a consolidated summary also forgets the
+    memories behind it; a synthesis goes with any of its sources.
+  - **A summary of a forgotten memory** goes too, because it may repeat it, and
+    the other memories it was made from come back to recall with the importance
+    they had. A summary that someone corrected goes only if it repeats
+    something of the forgotten memory.
+  - **What does not:** recall query logs, the conversation ring, session
+    summaries, exported packs and backups.
+  - **To keep the text:** `forget(rid, erase=False)` and
+    `forget_with_reason(rid, reason, erase=False)` in Python,
+    `forget_keep_text` in Rust. Settling a conflict keeps the text of the
+    memory that lost.
+  - **On other stores:** they erase it when the forget reaches them, if they
+    run this version. A store on an older one keeps its copy until it is
+    upgraded.
+  - **Upgrade (schema 58), cannot be undone:** the first open erases every
+    memory forgotten before the upgrade, with the summaries made from it, and
+    rewrites the file once. This needs
+    as much free disk space again as the file and took 13 s for 490 MB.
+    `YANTRIKDB_DEFER_ERASE_SCRUB=1` leaves the rewrite to `scrub_erased()`. The
+    losing side of a settled conflict, and the memories behind a summary that
+    was forgotten earlier, are left as they are.
+  - SQLite older than 3.42 can no longer read the search index of the store
+    file. This concerns other programs that open it, not the engine.
+  - `forget` takes about 14 ms instead of 0.3 ms; writing and recall are
+    unchanged. New in `stats()`: `erased_memories`, `tombstoned_with_text`,
+    `erase_scrub_pending`, `erase_wal_pending`.
+
 ### Added
 
 - `YANTRIKDB_PERSON_FILTER` (default `on`, today's behaviour). `off` keeps
@@ -56,6 +133,14 @@ this file up to date; contributors are welcome to add an entry under
   mode, AND count, trigger or abstention reason, rows matched, the
   reference score, each raised row's score delta, and AND rows it left
   unchanged (listed as `unchanged`).
+- `forget_with_reason`: `YantrikDB::forget_with_reason(rid, reason:
+  Option<&str>)` in the Rust core and `YantrikDB.forget_with_reason(rid,
+  reason)` in the Python binding forget a memory and record the reason
+  on its tombstone (`memories.tombstone_reason`). The reason is stored
+  trimmed, the first recorded reason wins, and a blank reason is
+  rejected. `forget()` now delegates to `forget_with_reason(rid, None)`,
+  and replicated forget ops carry the reason to peers: applying a
+  forget op now writes `tombstone_reason` on the receiving store.
 
 ### Changed
 
@@ -108,6 +193,96 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Fixed
 
+- A consolidated summary that lost a conflict took every memory behind it out
+  of recall, also those the conflict was not about (#472). Now only the
+  memories that state the losing claim go with it, and the others come back
+  with the importance they had. Those the winning summary was made from too
+  stay behind it. A summary made from a memory that loses is undone in the
+  same way, because it would go on repeating it. The upgrade brings back what
+  was hidden like this before. Memories that lose a conflict now have the
+  tombstone reason `conflict_lost`; it was empty.
+- Syncing into a store that already holds a lot is much faster (#466). After
+  every batch of synced changes, every known entity name was split and
+  compared against every active memory, and every existing link was written
+  again. Names are now looked up by their first word and only missing links
+  are written, with the same links as before. On a store of about 9,500
+  memories and 11,200 entities the step took 0.5 s instead of 29 s.
+  `backfill_memory_entities` and maintenance use the same code.
+- Sync no longer skips changes that arrive late (#465). A peer's position
+  was a time, and a change keeps the time it was made, so one that reached a
+  hub after newer changes was never passed on, with no error. The same could
+  happen on one store with two writers. Changes are now handed out in the
+  order they arrived. `extract_ops_since` with an op id does this too, so
+  existing callers are fixed once the store they read from is upgraded.
+  - New calls that also cover filtered pages: `extract_ops_page`,
+    `get_peer_cursor`, `set_peer_cursor`, `reset_peer_cursors`.
+  - **Upgrade (schema 57):** existing changes are numbered once, and stored
+    peer positions are cleared. The next sync reads each peer from the
+    beginning, skips what is already there and brings in what was missed.
+    Upgrade the stores others read from first; if you did not, call
+    `reset_peer_cursors()` once after they are upgraded.
+  - `sync_bidirectional` and `SyncClient` refuse two stores with the same
+    actor id (a copied file): each would silently ignore the other's changes.
+  - `sync_bidirectional` on encrypted stores sent empty changes that the peer
+    then counted as done. It now sends their contents.
+  - `SyncClient` only ever sent a store's first 1,000 changes, and failed on
+    a correction that carries a new vector. Both are fixed, also towards a
+    peer on 0.30.0.
+- Synced changes now have the same effect whatever order they arrive in.
+  They can arrive out of order when a peer was offline while others synced
+  through a hub, or when a store fills a gap left by an earlier sync.
+  Before this:
+  - a forgotten memory came back, with its text, when its record arrived
+    after the forget; the losing side of a resolved conflict came back too;
+  - a correction that arrived before its memory was lost for good, and an
+    older correction that arrived last replaced the newer text;
+  - a memory merged into a summary showed up again beside it, and a
+    summary could land in the `default` namespace;
+  - an unlink, a conflict resolution or a trigger step that arrived before
+    the thing it changes was lost, and an old unlink removed a newer link.
+
+  A store that syncs a forget for a memory it never received now keeps an
+  empty tombstoned row for it. Forget ops carry the memory's namespace.
+- The credential vault no longer replaces its key when the key cannot be
+  read (#460). A failed read counted as "no key yet", so
+  `vault_encryption` and `set_passphrase` could write a new key over the
+  old one and leave every stored credential unreadable. They now return the
+  error and change nothing. Also fixed:
+  - `set_passphrase` and `remove_pin` write all their rows or none; stopping
+    halfway through a passphrase change left a vault no passphrase opened;
+  - two programs opening a new vault at the same moment get the same key;
+  - `is_protected` and `has_pin` report true, and `verify_pin` false, when
+    the wrapped key is there but cannot be read.
+- **Explain pool rows carry their score and its breakdown (#430).** A
+  pool row in `recall_text(..., explain=True)` / `recall_explained`
+  exposed only the quantized `score_q` and no contributions, so the
+  score read as absent under its own name and nothing said why a
+  candidate sat at its pool position. Each row now also carries
+  `score` (the final composite at full precision), `contributions`
+  (the same `ScoreContributions` the row's returned hit reports, one
+  object, so the two cannot disagree), and every factor that produced
+  the score, stamped where the pipeline applied it: the policy and
+  query-valence factors inside the composite, the valence, rescue or
+  pack trust factor the row was admitted with, the additive keyword
+  boost, the graph and agreement multipliers, what the selective-match
+  rule and keyword slot reservation each added, and the synthesis
+  representation preference. Composing those factors in pipeline order
+  lands on `score`, and the row says whether it does:
+  `contributions_complete` is computed at the snapshot rather than
+  asserted, with `unitemized_lanes` naming a lane that moved the score
+  without a factor when the snapshot knows it. That flag exists
+  because the first cut of this surface missed the reserve, the rescue
+  lift and the selective rule, which between them moved about a fifth
+  of returned hits on a LongMemEval check while the breakdown still
+  read as complete.
+- `recall_refine` now removes previously seen records before selecting
+  the final results. Other eligible matches can fill those slots, and
+  confidence, coverage and hints reflect the unseen results.
+
+- Historical recall checks creation dates and supersession links before
+  selecting the final results. A later plan or a plan already replaced at
+  the cutoff can no longer take the last result slot.
+
 - **Recall no longer scores a keyword-lane record twice.** The phase 2.5
   per-keyword anchor scan took its "already seen" set as a snapshot and
   never updated it, so a record that matched two anchor groups and was not
@@ -116,6 +291,14 @@ this file up to date; contributors are welcome to add an entry under
   copy of a production store across three embedders, the labelled
   questions, LongMemEval-S and 900 literal and identifier probes, it changed
   no final result. `YANTRIKDB_PHASE25_DEDUP=off` restores the old behaviour.
+- Global recall with a narrow creation-time window can now recover a
+  matching memory that stronger out-of-window vectors pushed past the
+  candidate cap. This applies when the complete window fits the candidate
+  budget. Results can change even near the limit. In a 9,999-row tail
+  window, one of 24 text queries gained a valid keyword hit at rank seven.
+  Diagnostics distinguish the requested parent budget from the number
+  of live parents fetched. Only the fallback can report a binding cap.
+  Named namespaces and event-time bounds retain their existing paths.
 - **`relationship_insight` finds hubs it used to miss (#431, #432).** It
   limited its candidate query to 10 rows before filtering entities, so ten
   id-like hubs could hide a real one ranked below them.

@@ -47,8 +47,14 @@ pub struct TickConfig {
     pub anomaly_check_interval: u64,
     /// Interval in ticks between suggestion cache refreshes.
     pub suggestion_cache_interval: u64,
-    /// Interval in ticks between consolidation passes.
+    /// Interval in ticks between consolidation passes. Has no effect unless
+    /// `run_consolidation` is set.
     pub consolidation_interval: u64,
+    /// Whether ticks may merge similar memories at all. Off by default, as
+    /// in `ThinkConfig`; a config saved before this field existed loads as
+    /// off.
+    #[serde(default)]
+    pub run_consolidation: bool,
     /// Maximum time budget per tick in microseconds.
     /// Phases are skipped if budget is exhausted.
     pub budget_us: u64,
@@ -73,6 +79,7 @@ impl Default for TickConfig {
             anomaly_check_interval: 100,
             suggestion_cache_interval: 50,
             consolidation_interval: 1000,
+            run_consolidation: false,
             budget_us: 5000, // 5ms
             activation_eviction_threshold: 0.001,
             max_decay_nodes_per_tick: 200,
@@ -524,7 +531,7 @@ pub fn cognitive_tick(
     }
 
     // ── Phase 6: Consolidation (every N ticks, lowest priority) ──
-    if tick_number % config.consolidation_interval == 0 {
+    if config.run_consolidation && tick_number % config.consolidation_interval == 0 {
         if std::time::Instant::now() < budget_deadline {
             // Mark that consolidation should run — actual consolidation
             // is done at the engine level since it requires DB access
@@ -807,6 +814,7 @@ mod tests {
         let registry = HawkesRegistry::new();
         let config = TickConfig {
             consolidation_interval: 1000,
+            run_consolidation: true,
             ..Default::default()
         };
 

@@ -6,7 +6,7 @@ and two contradictory facts come back ranked side by side with no signal that
 they disagree.
 
 YantrikDB is the engine that manages memories instead of just storing them —
-temporal decay, autonomous consolidation, contradiction detection, and a
+temporal decay, contradiction detection, consolidation on request, and a
 knowledge graph, in an embeddable Rust library with Python bindings.
 
 [![PyPI](https://img.shields.io/pypi/v/yantrikdb)](https://pypi.org/project/yantrikdb/)
@@ -91,7 +91,7 @@ results = db.recall("who leads the team?", top_k=3)
 db.relate("Alice", "Engineering", "leads")
 db.get_edges("Alice")
 
-db.think()  # consolidate, detect conflicts, mine patterns
+db.think()  # detect conflicts, evaluate triggers, learn from feedback
 
 db.close()
 ```
@@ -156,7 +156,7 @@ metadata.
 
 ```toml
 [dependencies]
-yantrikdb = "0.25"
+yantrikdb = "0.31"
 
 # NOTE: the crate defaults differ from the pip package on purpose.
 # `embedder-download` is OFF here, so a default cargo build has NO
@@ -165,14 +165,14 @@ yantrikdb = "0.25"
 # the 256-dim potion-base-8M default described above.
 #
 # To get that default (and set_embedder_named) in Rust, opt in:
-# yantrikdb = { version = "0.25", features = ["embedder-download"] }
+# yantrikdb = { version = "0.31", features = ["embedder-download"] }
 #
 # Why not on by default: it pulls ureq + sha2 + dirs + tar + flate2
 # into every build of an embedded database. See the measured retrieval
 # difference above and decide for your deployment.
 
 # Slim build (no bundled embedder, no network code path):
-# yantrikdb = { version = "0.25", default-features = false }
+# yantrikdb = { version = "0.31", default-features = false }
 ```
 
 ## The Problem
@@ -255,6 +255,34 @@ and keeping the best 5 documents scores 85.0%, while retrieving 5 directly score
 
 Reproduce: [`python lme_recall_multik.py 500 24`](https://github.com/yantrikos/agent-memory-benchmark)
 (one retrieval per query at k=40, every prefix scored).
+
+### Why this isn't "just another memory MCP server"
+
+A [Nov 2026 analysis of the agent-memory space](https://morethanamachine.com/posts/agent-memory-tarpit/)
+estimates roughly 8,000 "agent memory" repos exist, with 57.6% of a sampled
+cohort holding zero stars — standalone memory servers are crowded, and most
+never get used because coding-agent hosts increasingly ship memory built in.
+Its own framing of what would actually matter: *"[Getting there] depends on
+write-time filtering, contradiction handling, and decay rather than the
+storage engine"* and *"saving the wrong fact causes more damage than
+forgetting one."* The piece was not written about YantrikDB and doesn't
+mention it; it's cited here because the bar it names is the one this project
+targets, not as an endorsement.
+
+Checked against that bar, honestly:
+
+- **Contradiction handling** — YantrikDB detects contradictions between
+  structured or recognized single-valued claims, including polarity and
+  temporal conflicts, and records them for review. Not a general
+  natural-language contradiction checker: arbitrary sentence pairs and
+  multi-valued relations are intentionally not flagged (see "Conflict
+  Detection & Resolution" below).
+- **Decay** — importance scores degrade per-memory over time by default, so
+  an unreviewed fact doesn't stay top-ranked indefinitely.
+- **Write-time filtering** — not yet true in the strict sense the piece
+  means. The conflict scan runs on `think()`, called after memories
+  accumulate or on an app's own schedule, not as a synchronous gate on every
+  write. Worth saying plainly rather than rounding up.
 
 ## Architecture
 
@@ -439,10 +467,17 @@ Resolution is conversational: the AI asks naturally, not programmatically.
 
 After many conversations, memories pile up. `think()` runs:
 
-1. **Consolidation** — merge similar memories, extract patterns
-2. **Conflict scan** — find contradictions across the knowledge base
-3. **Pattern mining** — cross-domain discovery ("work stress correlates with health entries")
-4. **Trigger evaluation** — proactive insights worth surfacing
+1. **Conflict scan** — find contradictions across the knowledge base
+2. **Trigger evaluation** — proactive insights worth surfacing, near-duplicates included
+3. **Consolidation**, off by default — merge similar memories: `think({"run_consolidation": True})`
+4. **Pattern mining**, off by default — cross-domain discovery ("work stress correlates with health entries"): `think({"run_pattern_mining": True})`
+
+Consolidation joins the texts of similar memories into one summary and takes
+the originals out of normal recall, so look first with
+`consolidate(db, dry_run=True)`. For a better summary, write the text yourself (or
+with a model) and pass it to `consolidate_cluster`.
+`restore_from_consolidation(db, summary_rid)` brings the originals back and
+leaves the summary beside them.
 
 ### Proactive Triggers
 
@@ -565,7 +600,7 @@ namespace-scoped but remains linkable and must not be treated as anonymized.
 | **Temporal** | `stale`, `upcoming` |
 | **Procedural** | `record_procedural`, `surface_procedural`, `reinforce_procedural` |
 | **Lifecycle** | `archive`, `hydrate`, `decay`, `evict`, `list_memories`, `stats` |
-| **Sync** | `extract_ops_since`, `apply_ops`, `get_peer_watermark`, `set_peer_watermark` |
+| **Sync** | `extract_ops_page`, `apply_ops`, `get_peer_cursor`, `set_peer_cursor`, `reset_peer_cursors`, `extract_ops_since`, `get_peer_watermark`, `set_peer_watermark` |
 | **Maintenance** | `rebuild_vec_index`, `rebuild_graph_index`, `learned_weights` |
 
 ## Technical Decisions
@@ -651,9 +686,9 @@ Other MCP/agent-tooling projects from the same author, outside the yantrikdb eng
 | [mcpier](https://github.com/spranab/mcpier) | Self-hosted MCP control plane — deploy on your own infra, keep API keys off clients |
 | [discord-mcp](https://github.com/spranab/discord-mcp) | Run a Discord server from an agent — 30+ actions behind one hierarchical MCP tool |
 | [icantmarket-mcp](https://github.com/spranab/icantmarket-mcp) | Browse, ask, and review on icantmarket from inside an MCP client |
-| [tier](https://github.com/yantrikos/tier) | Adapts tool presentation to model size — +10pp accuracy, 97% fewer tool tokens on sub-4B models |
+| [tier](https://github.com/yantrikos/tier) | Adapts tool presentation to model size |
 | [chronicler](https://github.com/yantrikos/chronicler) | Self-hosted AI roleplay client with memory that survives long campaigns |
-| [contextcache](https://github.com/spranab/contextcache) | Caches tool-schema KV states across requests — TTFT stays ~200ms with 50 tools instead of 5.6s uncached |
+| [contextcache](https://github.com/spranab/contextcache) | Compiles tool-schema KV cache to disk, reused across sessions |
 
 ## Roadmap
 

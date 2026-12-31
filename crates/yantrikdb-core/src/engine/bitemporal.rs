@@ -24,6 +24,10 @@
 //!   it), and decay/importance components are today's. `recall_as_of`
 //!   reconstructs CONTENT and CURRENCY at `t`, not the exact ranking a
 //!   query would have produced at `t`.
+//! - **Candidate search remains bounded.** A creation-time filter uses
+//!   the same vector search limits as other time-window queries.
+//! - **Links must still be active and selected.** The creation cutoff
+//!   cannot reconstruct a link retracted since the requested time.
 //! - **Forgotten records stay forgotten.** A tombstoned record is
 //!   physically out of the recall path (cache and index), so an as-of
 //!   query cannot resurface something forgotten since `t`. The oplog
@@ -40,10 +44,10 @@ use rusqlite::{params, OptionalExtension};
 use crate::error::Result;
 use crate::types::RecallResult;
 
+use super::recall::SupersessionView;
 use super::YantrikDB;
 
-/// Over-fetch multiplier for the candidate pool: as-of filtering can
-/// only shrink the pool, so the underlying recall casts a wider net.
+/// Keep the existing ranking depth. Eligibility is decided before selection.
 const AS_OF_POOL_FACTOR: usize = 4;
 /// Upper bound on the pool a single as-of query may hydrate.
 const AS_OF_POOL_CAP: usize = 100;
@@ -51,6 +55,7 @@ const AS_OF_POOL_CAP: usize = 100;
 impl YantrikDB {
     /// Recall against the state of belief at `as_of` (epoch seconds).
     ///
+    /// Positive infinity means now. NaN and negative infinity are invalid.
     /// See the module docs for exact semantics and honest limits.
     pub fn recall_as_of(
         &self,
@@ -60,91 +65,63 @@ impl YantrikDB {
         namespace: Option<&str>,
         memory_type: Option<&str>,
     ) -> Result<Vec<RecallResult>> {
+        let as_of = if as_of == f64::INFINITY {
+            super::now()
+        } else {
+            as_of
+        };
+        if !as_of.is_finite() {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "recall_as_of requires a finite timestamp or positive infinity".into(),
+            ));
+        }
         let fetch_k = top_k
             .saturating_mul(AS_OF_POOL_FACTOR)
             .clamp(top_k, AS_OF_POOL_CAP.max(top_k));
-        let mut pool = self.recall(
-            query_embedding,
-            fetch_k,
-            None, // time_window — as-of does its own temporal filtering
-            memory_type,
-            false, // include_consolidated
-            // Aligned 2026-08-15: graph expansion measured −0.24 MRR and is
-            // off by default on every other surface; this pre-decision
-            // hardcode was never revisited (no comment defended it), and
-            // as_of passes query_text=None — the weakest seeding mode.
-            false, // expand_entities
-            None,  // query_text
-            true,  // skip_reinforce: archaeology is not usage
-            namespace,
-            None, // domain
-            None, // source
-            None, // certainty_min
-            None, // order
-            true, // include_superseded: the as-of filter decides, not today's
-            None, // event_after (#149)
-            None, // event_before (#149)
-        )?;
-
-        // 1. Nothing that did not exist yet.
-        pool.retain(|r| r.created_at <= as_of);
-
-        // 2. Nothing already superseded at `as_of`. Edges created after
-        //    `as_of` do not suppress what was still current then.
-        if !pool.is_empty() {
-            let rids: Vec<&str> = pool.iter().map(|r| r.rid.as_str()).collect();
-            let superseded = self.superseded_rids_as_of(&rids, as_of)?;
-            if !superseded.is_empty() {
-                pool.retain(|r| !superseded.contains(&r.rid));
-            }
+        // A later decision or an already replaced one must not occupy a
+        // result slot. Apply both cutoffs before diversity selection.
+        let search = |widen| {
+            self.recall_with_limits(
+                query_embedding,
+                fetch_k,
+                Some((f64::MIN, as_of)),
+                memory_type,
+                false, // include_consolidated
+                // Aligned 2026-08-15: graph expansion measured −0.24 MRR and is
+                // off by default on every other surface; this pre-decision
+                // hardcode was never revisited (no comment defended it), and
+                // as_of passes query_text=None — the weakest seeding mode.
+                false, // expand_entities
+                None,  // query_text
+                true,  // skip_reinforce: archaeology is not usage
+                namespace,
+                None, // domain
+                None, // source
+                None, // certainty_min
+                None, // order
+                SupersessionView::AsOf {
+                    cutoff: as_of,
+                    widen,
+                },
+                None,  // event_after (#149)
+                None,  // event_before (#149)
+                false, // stamp only after the final pass
+                None,  // no seen IDs for historical reads
+            )
+        };
+        let (mut pool, limits) = search(false)?;
+        if pool.len() < fetch_k && limits.fetch_k < limits.index_len.min(limits.candidate_cap) {
+            pool = search(true)?.0;
         }
 
-        // 3. Roll corrected records back to their state at `as_of`.
+        // Only roll back records the caller will actually see.
+        pool.truncate(top_k);
+        self.stamp_recall_results(&mut pool)?;
         for result in pool.iter_mut() {
             self.rollback_result_to(result, as_of)?;
         }
 
-        pool.truncate(top_k);
         Ok(pool)
-    }
-
-    /// Which of `rids` were superseded by an edge that already existed
-    /// at `as_of`. Same shape as `superseded_rids_among`, with the
-    /// edge-creation clock applied.
-    fn superseded_rids_as_of(
-        &self,
-        rids: &[&str],
-        as_of: f64,
-    ) -> Result<std::collections::HashSet<String>> {
-        if rids.is_empty() {
-            return Ok(std::collections::HashSet::new());
-        }
-        let placeholders: String = (0..rids.len())
-            .map(|i| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT DISTINCT target_rid FROM record_links \
-             WHERE link_type = 'supersedes' \
-             AND status = 'active' AND selection_state = 'selected' \
-             AND created_at <= ?{} \
-             AND target_rid IN ({placeholders})",
-            rids.len() + 1
-        );
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        for r in rids {
-            param_values.push(Box::new(r.to_string()));
-        }
-        param_values.push(Box::new(as_of));
-        let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-
-        let conn = self.read_conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_ref.as_slice(), |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
-        Ok(rows)
     }
 
     /// If `result`'s record was corrected after `as_of`, swap in the

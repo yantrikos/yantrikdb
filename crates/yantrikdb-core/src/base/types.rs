@@ -192,7 +192,7 @@ pub struct ScoreBreakdown {
 }
 
 /// Weighted contributions of each signal (signal_value * weight).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScoreContributions {
     pub similarity: f64,
     pub decay: f64,
@@ -329,6 +329,13 @@ pub struct ExplainLaneReport {
     pub reason: Option<String>,
 }
 
+/// Neutral element for the multiplier fields of [`ExplainPoolRow`]:
+/// a missing multiplier in pre-#430 explain JSON means the factor
+/// never applied, which is 1.0, not the 0.0 a plain default would give.
+fn one() -> f64 {
+    1.0
+}
+
 /// One candidate of the explain pool. Every row carries the stable
 /// `rid` — cross-run joins on text substrings are the fragility this
 /// field retires.
@@ -338,8 +345,109 @@ pub struct ExplainPoolRow {
     /// Final score at the snapshot, quantized at the engine's own
     /// ranking resolution (1e-6) — the exact value `rank_cmp` compares.
     pub score_q: f64,
+    /// Final composite score at the snapshot, full precision — the
+    /// exact `score` the comparator ordered by and the value a
+    /// returned hit reports under that name. #430: a pool row exposed
+    /// only the quantized `score_q`, so a consumer looking the score
+    /// up as `score` read None and could not say why the row sat
+    /// where it did.
+    #[serde(default)]
+    pub score: f64,
     /// Raw cosine similarity (pre-fusion signal).
     pub similarity: f64,
+    /// The row's own [`ScoreContributions`] — the exact values
+    /// `adaptive_contributions` produced when the row was scored,
+    /// carried on the row ever since. A returned hit reports the same
+    /// struct from the same object, so a pool row and its hit cannot
+    /// disagree about the semantic term (#430).
+    #[serde(default)]
+    pub contributions: ScoreContributions,
+    /// Additive boost the keyword lane actually applied to this row
+    /// (`keyword_lane_boost`, summed into `score` at the FTS sites).
+    /// 0.0 when the lane never lifted the row; `lex` and
+    /// `lanes_admitted` say whether it matched at all.
+    #[serde(default)]
+    pub keyword_boost: f64,
+    /// The policy factor of the row's adaptive composite
+    /// (`adaptive_policy_multiplier`): the `exp(policy_budget * z)`
+    /// freshness/importance multiplier inside the score.
+    #[serde(default = "one")]
+    pub policy_multiplier: f64,
+    /// `agreement_mult` as actually applied when two or more lanes
+    /// independently surfaced this row; 1.0 when a single lane did.
+    #[serde(default = "one")]
+    pub agreement_multiplier: f64,
+    /// `graph_mult` as actually applied — the evidence-discounted
+    /// lift for a row already in the pool, or `graph_mult(proximity)`
+    /// for a graph-admitted row; 1.0 when the graph lane never
+    /// lifted the row.
+    #[serde(default = "one")]
+    pub graph_multiplier: f64,
+    /// `query_valence_boost(row valence, query sentiment)`: the
+    /// directional boost inside the adaptive composite itself, mirrored
+    /// from the row's score breakdown (`scores.valence_multiplier` on a
+    /// returned hit). It is NOT the valence lane's admission lift; that
+    /// is [`Self::valence_lane_lift`], and the two multiply
+    /// independently on a valence-admitted row.
+    #[serde(default = "one")]
+    pub query_valence_boost: f64,
+    /// The bounded `lane_lift_mult(|valence| * importance)` the valence
+    /// scan applied when it admitted this row (`composite * lift`).
+    /// 1.0 when the valence lane did not admit the row.
+    #[serde(default = "one")]
+    pub valence_lane_lift: f64,
+    /// The bounded `lane_lift_mult(importance)` the lexical-rescue
+    /// (cold) lane applied when it admitted this row
+    /// (`composite * lift`). 1.0 when that lane did not admit the row.
+    #[serde(default = "one")]
+    pub lexical_rescue_lift: f64,
+    /// The trust-tier multiplier a mounted pack's collector applied to
+    /// this row's composite (signed 0.85, unsigned 0.75, unverified
+    /// 0.60 at the time of writing). 1.0 for host rows. The one factor
+    /// below 1.0: deferring less to an outside source is a discount,
+    /// not a lift.
+    #[serde(default = "one")]
+    pub pack_trust_multiplier: f64,
+    /// What the selective-match rule added to this row's score at its
+    /// insertion point (`after - before` from the rule's own report,
+    /// so the floor form's replacement score is captured as the net
+    /// change it actually made). 0.0 when the rule did not raise the
+    /// row. Applied after the graph multiplier and before lane
+    /// agreement, which is where the pipeline runs it. When this
+    /// delta is the floor form's replacement, the factors stamped
+    /// above it (`keyword_boost`, `graph_multiplier` and the rest)
+    /// describe the score the row carried into the rule, not the
+    /// replaced final score, so do not read them as still active.
+    #[serde(default)]
+    pub selective_match_delta: f64,
+    /// What keyword slot reservation added to this row's score. The
+    /// reserve does not add a boost; it overwrites the score with
+    /// `cutoff + epsilon`, so this is that overwrite minus the score
+    /// the row carried into the reserve. 0.0 when the row was not
+    /// reserved.
+    #[serde(default)]
+    pub keyword_reserve_delta: f64,
+    /// The match-only synthesis representation preference actually
+    /// applied after the reserve (granularity 1.06 and axis 1.04,
+    /// combined when both matched). 1.0 for raw memories and for
+    /// queries that carry no representation intent.
+    #[serde(default = "one")]
+    pub representation_multiplier: f64,
+    /// Whether the stamped factors recompose `score` exactly (within
+    /// float rounding), computed at the snapshot by actually
+    /// recomposing them, never assumed from which lanes ran. A reader
+    /// may treat a `true` row's breakdown as the whole score. `false`
+    /// means something moved the score without leaving a stamp, and
+    /// [`Self::unitemized_lanes`] names it when the snapshot knows the
+    /// lane; `false` with an empty list is a pipeline bug, not a
+    /// category, because it means a lane changed a score and this
+    /// surface cannot say which one.
+    #[serde(default)]
+    pub contributions_complete: bool,
+    /// Lanes known to have moved this row's score without an itemized
+    /// factor above. Empty whenever `contributions_complete` is true.
+    #[serde(default)]
+    pub unitemized_lanes: Vec<String>,
     /// Per-query bm25 lexical strength in (0, 1]. `None` is
     /// CONDITIONAL and the lane block disambiguates it (finding-1
     /// rule: a bare null never stands alone): if
@@ -360,6 +468,53 @@ pub struct ExplainPoolRow {
     pub rank_post_fusion: usize,
     /// Whether this candidate survived MMR/truncation into the results.
     pub selected: bool,
+}
+
+impl ExplainPoolRow {
+    /// The score the stamped factors add up to, composed in the order
+    /// the pipeline applied them:
+    ///
+    /// ```text
+    /// (((((contributions.similarity * policy_multiplier
+    ///       * query_valence_boost * valence_lane_lift
+    ///       * lexical_rescue_lift * pack_trust_multiplier)
+    ///      + keyword_boost) * graph_multiplier
+    ///     + selective_match_delta) * agreement_multiplier
+    ///    + keyword_reserve_delta) * representation_multiplier
+    /// ```
+    ///
+    /// `contributions.similarity` is `w_sim * similarity`, so the first
+    /// line is the row's adaptive composite with its admission lift (at
+    /// most one of the three admission factors differs from 1.0 on any
+    /// row, because at most one lane admitted it). The order matters:
+    /// the keyword boost is additive before the graph multiplier, the
+    /// selective delta lands before lane agreement multiplies it, and
+    /// the reserve overwrite comes after agreement, so no flatter
+    /// formula recomposes every row. Compare against `score` with a
+    /// rounding tolerance, or read `contributions_complete`, which the
+    /// snapshot computed from exactly this function.
+    pub fn recomposed_score(&self) -> f64 {
+        let admitted = self.contributions.similarity
+            * self.policy_multiplier
+            * self.query_valence_boost
+            * self.valence_lane_lift
+            * self.lexical_rescue_lift
+            * self.pack_trust_multiplier;
+        let after_graph = (admitted + self.keyword_boost) * self.graph_multiplier;
+        let after_agreement =
+            (after_graph + self.selective_match_delta) * self.agreement_multiplier;
+        (after_agreement + self.keyword_reserve_delta) * self.representation_multiplier
+    }
+
+    /// Whether [`Self::recomposed_score`] lands on `score`. The
+    /// tolerance covers float rounding only (a stamped delta is an
+    /// `after - before`, and adding it back can move the last bit); it
+    /// sits three orders of magnitude below the 1e-6 ranking
+    /// resolution, so a row that passes here recomposes at every
+    /// precision the engine itself compares.
+    pub fn score_recomposes(&self) -> bool {
+        (self.recomposed_score() - self.score).abs() <= 1e-9 * self.score.abs().max(1.0)
+    }
 }
 
 /// Per-call retrieval-limit diagnostics. This distinguishes a small result
@@ -408,7 +563,8 @@ pub struct RecallExplain {
     /// this field exists to refuse.
     pub score_algebra: String,
     /// Query sentiment driving valence multipliers; 0.0 means every
-    /// `valence_multiplier` is 1.0 by construction, not by coincidence.
+    /// pool row's `query_valence_boost` is 1.0 by construction, not by
+    /// coincidence.
     pub query_sentiment: f64,
     /// **Denominator and threshold, stated** (the cross-gate name
     /// collision: two instruments published ~17×-apart numbers both
@@ -675,6 +831,21 @@ pub struct RollupMembershipExample {
 /// Engine statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    /// Forgotten memories whose content is gone (#467).
+    #[serde(default)]
+    pub erased_memories: i64,
+    /// Tombstoned memories that still have their text: forgotten with the text
+    /// kept, or the losing side of a settled conflict.
+    #[serde(default)]
+    pub tombstoned_with_text: i64,
+    /// This store comes from before erasing and its file has not been
+    /// rewritten yet: old text may be in its free space. See `scrub_erased`.
+    #[serde(default)]
+    pub erase_scrub_pending: bool,
+    /// The last erase could not empty the WAL file, because something was
+    /// reading the store. The next erase, maintenance cycle or open does it.
+    #[serde(default)]
+    pub erase_wal_pending: bool,
     pub active_memories: i64,
     pub consolidated_memories: i64,
     pub tombstoned_memories: i64,
@@ -1457,6 +1628,15 @@ pub struct ThinkConfig {
     pub importance_threshold: f64,
     pub decay_threshold: f64,
     pub max_triggers: usize,
+    /// Merge similar memories into one summary and hide the originals.
+    ///
+    /// **Off by default since 0.31.** Without a caller-written text the
+    /// summary is the members' texts joined, under the mean of their
+    /// vectors, which matches no specific question well while the precise
+    /// memories behind it leave default recall. And because forgetting a
+    /// summary erases its members for good, what gets merged must be the
+    /// caller's choice. `consolidate()` and `consolidate_cluster()` are
+    /// unaffected.
     pub run_consolidation: bool,
     pub run_conflict_scan: bool,
     pub run_pattern_mining: bool,
@@ -1476,6 +1656,24 @@ pub struct ThinkConfig {
     /// entities). Guards against merging semantically similar sentences that
     /// refer to different subjects.
     pub consolidation_require_entity_overlap: bool,
+    /// Optional namespace scope for the consolidation phase **only** (#462).
+    ///
+    /// Every other `think()` phase (triggers, conflict scans, pattern mining,
+    /// personality) remains store-wide. When `Some(ns)`:
+    /// - `ns` is passed through `normalize_namespace` (`""` / whitespace means
+    ///   `"default"`, never store-wide);
+    /// - only memories in that namespace are scanned and counted against
+    ///   `min_active_memories`;
+    /// - pagination uses a per-namespace cursor
+    ///   (`consolidation_scan_offset:{ns}`, including `default`), separate from
+    ///   the store-wide `consolidation_scan_offset`;
+    /// - the store-wide `consolidation_ready` trigger check is skipped so a
+    ///   scoped caller does not receive a trigger it cannot clear.
+    ///
+    /// `None` keeps store-wide consolidation. Defaults on deserialize so a
+    /// `ThinkConfig` serialized before this field existed still loads.
+    #[serde(default)]
+    pub consolidation_namespace: Option<String>,
     pub min_active_memories: i64,
     pub run_personality: bool,
     /// **v0.7.23 prototype.** When true, `think()` extracts simple
@@ -1498,7 +1696,7 @@ impl Default for ThinkConfig {
             importance_threshold: 0.5,
             decay_threshold: 0.1,
             max_triggers: 10,
-            run_consolidation: true,
+            run_consolidation: false,
             run_conflict_scan: true,
             run_pattern_mining: false,
             consolidation_sim_threshold: 0.6,
@@ -1507,6 +1705,7 @@ impl Default for ThinkConfig {
             consolidation_min_cluster: 2,
             consolidation_limit: 5,
             consolidation_require_entity_overlap: true,
+            consolidation_namespace: None,
             min_active_memories: 10,
             run_personality: true,
             extract_attribute_claims: false,

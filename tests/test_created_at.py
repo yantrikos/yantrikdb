@@ -76,6 +76,11 @@ def test_recall_as_of_filters_on_imported_event_times(db):
 
     today = [h["rid"] for h in db.recall_as_of(time.time(), query_embedding=_vec(1.0), top_k=10)]
     assert old in today and new in today
+    latest = db.recall_as_of(math.inf, query_embedding=_vec(1.0), top_k=10)
+    assert {h["rid"] for h in latest} == set(today)
+    for invalid in (math.nan, -math.inf):
+        with pytest.raises(ValueError, match="as_of"):
+            db.recall_as_of(invalid, query_embedding=_vec(1.0))
 
 
 def test_omitting_created_at_stamps_now(db):

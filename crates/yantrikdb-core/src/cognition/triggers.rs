@@ -2118,7 +2118,9 @@ mod tests {
         assert_eq!(status_of(&db, &other), "pending");
         let history = get_trigger_history(&db, Some("redundancy"), 10).unwrap();
         assert_eq!(history.len(), 1, "expired, not deleted");
-        assert_eq!(history[0].context["text_a"], "SECRET-CANARY bank PIN hint");
+        // #467: with nothing left of what it said.
+        assert_eq!(history[0].context, serde_json::json!({}));
+        assert_eq!(history[0].reason, "");
     }
 
     /// #389: a follower applying the forget retires the trigger too, in

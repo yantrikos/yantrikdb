@@ -868,6 +868,28 @@ pub(crate) fn adaptive_composite_score_with(
     // pushed the composed ceiling toward 4x — it is now a relative weight,
     // normalized against the other priors, so learning reallocates the
     // budget instead of expanding it.
+    weights.w_sim
+        * similarity
+        * adaptive_policy_factor_with(similarity, decay, recency, importance, weights, t)
+        * query_valence_boost(valence, query_sentiment)
+}
+
+/// The policy factor inside [`adaptive_composite_score`]: the
+/// `exp(policy_budget_ln * z)` multiplier the freshness and importance
+/// priors buy, as a standalone value.
+///
+/// Factored out of the composite itself — the composite above calls
+/// this and multiplies by the result — so the explain surface (#430)
+/// reports the very number the score was built with. One
+/// implementation, no parallel formula to drift.
+pub(crate) fn adaptive_policy_factor_with(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    weights: &crate::types::LearnedWeights,
+    t: &crate::base::tuning::Tuning,
+) -> f64 {
     let freshness_z = ((weights.w_decay * decay + weights.w_recency * recency)
         / (weights.w_decay + weights.w_recency).max(1e-9))
     .clamp(0.0, 1.0);
@@ -901,10 +923,25 @@ pub(crate) fn adaptive_composite_score_with(
     let total_w = t.pw_freshness + imp_w + late_w;
     let scale = if total_w > 1.0 { 1.0 / total_w } else { 1.0 };
     let z = (t.pw_freshness * freshness_z + imp_w * importance_z) * scale;
-    weights.w_sim
-        * similarity
-        * (t.policy_budget_ln() * z).exp()
-        * query_valence_boost(valence, query_sentiment)
+    (t.policy_budget_ln() * z).exp()
+}
+
+/// Same as [`adaptive_policy_factor_with`], with the process tuning.
+pub fn adaptive_policy_multiplier(
+    similarity: f64,
+    decay: f64,
+    recency: f64,
+    importance: f64,
+    weights: &crate::types::LearnedWeights,
+) -> f64 {
+    adaptive_policy_factor_with(
+        similarity,
+        decay,
+        recency,
+        importance,
+        weights,
+        crate::base::tuning::tuning(),
+    )
 }
 
 /// Adaptive contributions using learned weights.
@@ -2007,6 +2044,35 @@ mod adaptive_tuning_tests {
             (score - expect).abs() < 1e-12,
             "defaults drifted: {score} vs {expect}"
         );
+    }
+
+    /// #430: the policy multiplier the explain surface reports must
+    /// recompose the composite exactly — it is the composite's own
+    /// factor, extracted, not a second implementation of it.
+    #[test]
+    fn adaptive_policy_multiplier_recomposes_the_composite() {
+        let w = weights();
+        for (sim, decay, recency, imp, valence, sentiment) in [
+            (0.4793, 4.1e-05, 1.0e-06, 0.60, 0.0, 0.0),
+            (0.92, 0.83, 0.41, 1.0, 0.7, 0.9),
+            (0.05, 0.10, 0.99, 0.30, -0.6, -0.8),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ] {
+            let composite =
+                adaptive_composite_score(sim, decay, recency, imp, valence, sentiment, &w);
+            let rebuilt = w.w_sim
+                * sim
+                * adaptive_policy_multiplier(sim, decay, recency, imp, &w)
+                * query_valence_boost(valence, sentiment);
+            assert_eq!(
+                composite, rebuilt,
+                "policy factor drifted from the composite at sim={sim}"
+            );
+            assert!(
+                adaptive_policy_multiplier(sim, decay, recency, imp, &w) >= 1.0,
+                "the policy factor is a multiplier on relevance, never a discount"
+            );
+        }
     }
 
     /// The reported contributions must come from the same tuning as the score.

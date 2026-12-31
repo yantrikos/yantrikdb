@@ -329,10 +329,21 @@ class TestPhase1InteractiveRecall:
         )
         assert isinstance(refined, dict)
         assert "results" in refined
-        # None of the excluded RIDs should appear in the refined results
-        refined_rids = [r["rid"] for r in refined["results"]]
-        for excluded in first_rids:
-            assert excluded not in refined_rids
+        assert {r["rid"] for r in refined["results"]} == set(rids) - set(first_rids)
+        assert refined["coverage"]["candidate_count"] == 3
+        assert refined["retrieval_summary"]["top_similarity"] == pytest.approx(
+            refined["results"][0]["scores"]["similarity"]
+        )
+
+        exhausted = db.recall_refine(
+            original_query_embedding=_vec(0.0),
+            refinement_embedding=_vec(3.0),
+            original_rids=rids,
+            top_k=3,
+        )
+        assert exhausted["results"] == []
+        assert exhausted["coverage"]["outcome"] == "no_matching_record"
+        assert exhausted["retrieval_summary"]["top_similarity"] == 0.0
 
     # 15
     def test_recall_refine_returns_response(self, db):

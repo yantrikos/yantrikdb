@@ -285,10 +285,17 @@ def memory_get(rid: str, ctx: Context = None) -> str:
 
 @mcp.tool()
 def memory_forget(rid: str, ctx: Context = None) -> str:
-    """Permanently forget (tombstone) a memory.
+    """Erase a memory for good. There is no undo.
+
+    Its text and everything derived only from it are removed from the store.
+    Forgetting a merged summary also erases the memories behind it. Forgetting
+    a memory that was merged removes the summary, which may repeat it, and
+    brings the other memories back.
+
+    If the memory is merely wrong or out of date, use memory_correct.
 
     Args:
-        rid: The memory ID to forget.
+        rid: The memory ID to erase.
 
     Returns whether the memory was found and forgotten.
     """
@@ -410,7 +417,7 @@ def entity_edges(entity: str, ctx: Context = None) -> str:
 
 @mcp.tool()
 def memory_think(
-    run_consolidation: bool = True,
+    run_consolidation: bool = False,
     run_conflict_scan: bool = True,
     run_pattern_mining: bool = True,
     ctx: Context = None,
@@ -419,14 +426,16 @@ def memory_think(
 
     This performs background processing that keeps the memory system healthy:
     - Checks for decaying memories that need review
-    - Consolidates similar memories into summaries
     - Scans for contradictions between memories
     - Mines for recurring patterns across memories
+    - Merges similar memories into summaries, only if you ask for it
 
     Call this periodically or when you want the memory system to 'reflect'.
 
     Args:
-        run_consolidation: Whether to merge similar memories (default True).
+        run_consolidation: Whether to merge similar memories (default False).
+            The summary is the members' texts joined; the members leave normal
+            recall, and forgetting the summary erases them too.
         run_conflict_scan: Whether to scan for contradictions (default True).
         run_pattern_mining: Whether to detect patterns (default True).
 

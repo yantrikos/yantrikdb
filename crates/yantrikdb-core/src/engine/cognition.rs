@@ -78,10 +78,18 @@ impl YantrikDB {
     /// Run the full cognition loop: trigger detection, conflict scanning,
     /// consolidation, and pattern mining. Returns a prioritized list of triggers
     /// and summary of actions taken.
+    ///
+    /// Note: `config.consolidation_namespace` scopes the consolidation phase
+    /// **only** (together with its `min_active_memories` gate and scan cursor);
+    /// every other phase stays store-wide.
     #[tracing::instrument(skip(self, config))]
     pub fn think(&self, config: &ThinkConfig) -> Result<ThinkResult> {
         let start = crate::time::Instant::now();
         let ts = now();
+        let consolidation_ns = config
+            .consolidation_namespace
+            .as_deref()
+            .map(super::record::normalize_namespace);
 
         // Phase -1 (#95): materialize what the caller just wrote, BEFORE
         // anything reads it.
@@ -174,10 +182,17 @@ impl YantrikDB {
                 config.max_triggers,
             )?
         );
-        run_check!(
-            "consolidation",
-            crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
-        );
+        // "Ready to consolidate" is only news to a caller running a store-wide
+        // consolidation pass. With the pass off nothing would ever clear it,
+        // and when scoped to one namespace `check_consolidation_triggers`
+        // counts the whole store, so a scoped caller would receive a trigger it
+        // cannot clear (#462).
+        if config.run_consolidation && consolidation_ns.is_none() {
+            run_check!(
+                "consolidation",
+                crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
+            );
+        }
         run_check!(
             "conflict_escalation",
             crate::triggers::check_conflict_escalation(self)?
@@ -236,10 +251,11 @@ impl YantrikDB {
 
         // Phase 3: Run consolidation if configured
         let consolidation_count = if config.run_consolidation {
-            let stats = self.stats(None)?;
+            let stats = self.stats(consolidation_ns)?;
             if stats.active_memories >= config.min_active_memories {
-                let results = crate::consolidate::consolidate(
+                let results = crate::consolidate::consolidate_in(
                     self,
+                    consolidation_ns,
                     config.consolidation_sim_threshold,
                     config.consolidation_time_window_days,
                     config.consolidation_min_cluster,

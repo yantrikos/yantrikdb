@@ -9,6 +9,7 @@ mod helpers;
 use self::helpers::*;
 
 mod alias_migration;
+mod apply_order;
 mod backpressure_lifecycle;
 mod basics;
 mod batch_capacity;
@@ -23,6 +24,8 @@ mod cognition_gates;
 mod confidence_basis_columns;
 mod conflict_links;
 mod consolidate_cluster;
+mod consolidation_namespace;
+mod consolidation_opt_in;
 mod corrections;
 mod created_at;
 mod digest_changes;
@@ -30,6 +33,7 @@ mod dimensions;
 mod drafted_facts;
 mod encryption;
 mod fact_key_columns;
+mod forget_reason;
 mod merge_idempotency;
 // 0.13.2: 'encrypted means encrypted', verified against the raw file
 // bytes rather than against the engine's own claim.
@@ -38,6 +42,7 @@ mod encrypted_apply_paths;
 mod encryption_canary;
 #[cfg(feature = "bundled-embedder")]
 mod entity_uuid_admission;
+mod erase;
 mod event_time_columns;
 mod event_time_recall;
 // The explain suite drives the full text path (record_text/
@@ -78,12 +83,14 @@ mod replication_api;
 mod rerank;
 mod ryw_visibility;
 mod selective_match;
+mod settle;
 mod source_turn_columns;
 mod sqlite_cache;
 #[cfg(feature = "bundled-embedder")]
 mod stated_claims;
 mod stats_deadlock;
 mod storage_fts;
+mod sync_cursor;
 mod synthesis_idempotency;
 mod trace_entities;
 mod wal_size_limit;

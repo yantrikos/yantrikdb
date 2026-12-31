@@ -280,6 +280,8 @@ class TestStats:
         s = db.stats()
         expected_keys = {
             "active_memories", "consolidated_memories", "tombstoned_memories",
+            "erased_memories", "tombstoned_with_text", "erase_scrub_pending",
+            "erase_wal_pending",
             "archived_memories", "edges", "entities", "operations",
             "open_conflicts", "resolved_conflicts",
             "pending_triggers", "active_patterns",

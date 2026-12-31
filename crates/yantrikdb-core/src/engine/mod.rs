@@ -24,6 +24,7 @@ pub mod demand;
 pub mod digest;
 mod durable_embeddings;
 mod embedder_window;
+pub(crate) mod erase;
 mod evaluator;
 mod experimenter;
 mod extractor;
@@ -61,6 +62,7 @@ mod query_dsl;
 mod recall;
 mod receptivity;
 mod record;
+pub(crate) use record::normalize_namespace;
 pub mod reembed;
 pub mod reextract;
 pub mod repair;
@@ -68,10 +70,11 @@ mod replay_engine;
 mod rerank;
 mod reservation;
 mod sanitize;
-mod savepoint;
+pub(crate) mod savepoint;
 mod schema_induction_engine;
 mod selective;
 mod session;
+pub(crate) mod settle;
 mod skills;
 mod snippet;
 pub mod split;
@@ -128,8 +131,9 @@ use crate::schema::{
     MIGRATE_V41_TO_V42, MIGRATE_V42_TO_V43, MIGRATE_V44_TO_V45, MIGRATE_V45_TO_V46,
     MIGRATE_V46_TO_V47, MIGRATE_V47_TO_V48, MIGRATE_V48_TO_V49, MIGRATE_V49_TO_V50,
     MIGRATE_V4_TO_V5, MIGRATE_V50_TO_V51, MIGRATE_V51_TO_V52, MIGRATE_V52_TO_V53,
-    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V55_TO_V56, MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7,
-    MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10, SCHEMA_SQL, SCHEMA_VERSION,
+    MIGRATE_V53_TO_V54, MIGRATE_V54_TO_V55, MIGRATE_V55_TO_V56, MIGRATE_V56_TO_V57,
+    MIGRATE_V57_TO_V58, MIGRATE_V5_TO_V6, MIGRATE_V6_TO_V7, MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9,
+    MIGRATE_V9_TO_V10, SCHEMA_SQL, SCHEMA_VERSION,
 };
 use crate::types::*;
 
@@ -206,6 +210,9 @@ pub struct YantrikDB {
     /// `Relaxed` atomic load instead of a Mutex<Connection> acquire +
     /// index scan + drop.
     pub(crate) pending_op_count: std::sync::atomic::AtomicI64,
+    /// Forgotten content may still be in the WAL file (#467), because a reader
+    /// kept it from being emptied.
+    pub(crate) erase_wal_pending: std::sync::atomic::AtomicBool,
     /// **v0.10 Item 1 — status-led read path.** Cached
     /// `meta.status_read_policy`: `true` means recall EXCLUDES superseded
     /// records from result eligibility (the fresh-install default);
@@ -803,6 +810,17 @@ impl YantrikDB {
                  (#398) may remain on disk; see memory_plaintext_rows()"
             );
         }
+        // #467, same shape again. After the seals, so that rows are readable.
+        if let Err(e) = db.erase_forgotten_before_upgrade() {
+            tracing::error!(
+                error = %e,
+                "could not erase what was forgotten before the upgrade (#467); \
+                 it is tried again at the next open, and stats() shows what is left"
+            );
+        }
+        // A crash between an erase and its checkpoint leaves the old pages in
+        // the WAL file.
+        db.truncate_wal();
     }
 
     fn auto_attach_bundled_embedder(db: &mut Self) {
@@ -916,6 +934,9 @@ impl YantrikDB {
         //   under concurrent access (e.g., oplog GC + consolidation).
         // wal_autocheckpoint=1000: auto-checkpoint after 1000 pages (~4MB).
         //   Prevents unbounded WAL growth under sustained write load.
+        // secure_delete=ON: zero what is deleted or replaced, so that forgotten
+        //   text does not stay in free space (#467). It has to be on when the
+        //   text is written, not only when it is removed.
         // journal_size_limit=4194304: once a checkpoint has reset the WAL,
         //   truncate the -wal file back to 4MB (one autocheckpoint band).
         //   A passive checkpoint resets the write offset but never shrinks
@@ -929,7 +950,8 @@ impl YantrikDB {
                  PRAGMA foreign_keys=ON; \
                  PRAGMA busy_timeout=5000; \
                  PRAGMA wal_autocheckpoint=1000; \
-                 PRAGMA journal_size_limit=4194304;",
+                 PRAGMA journal_size_limit=4194304; \
+                 PRAGMA secure_delete=ON;",
             ),
         )?;
         Self::apply_sqlite_cache_pragmas(&conn, db_path);
@@ -1027,6 +1049,8 @@ impl YantrikDB {
             (53, MIGRATE_V53_TO_V54),
             (54, MIGRATE_V54_TO_V55),
             (55, MIGRATE_V55_TO_V56),
+            (56, MIGRATE_V56_TO_V57),
+            (57, MIGRATE_V57_TO_V58),
         ];
         if let Some(v) = existing_version {
             for &(from_v, sql) in migrations {
@@ -1040,6 +1064,39 @@ impl YantrikDB {
         }
 
         at("schema_sql", conn.execute_batch(SCHEMA_SQL))?;
+
+        // v58 (#467), the search index's own secure_delete. Without it, words
+        // of a forgotten memory stay in the index until it is merged. SQLite
+        // before 3.42 cannot read memories_fts once this has been used.
+        at(
+            "fts_secure_delete",
+            conn.execute(
+                "INSERT INTO memories_fts(memories_fts, rank) SELECT 'secure-delete', 1 \
+                 WHERE NOT EXISTS (SELECT 1 FROM memories_fts_config \
+                                   WHERE k = 'secure-delete' AND v = 1)",
+                [],
+            ),
+        )?;
+        if existing_version.is_some_and(|v| v < 58) {
+            at(
+                "erase_markers",
+                conn.execute_batch(
+                    "INSERT OR IGNORE INTO meta (key, value) \
+                         VALUES ('erase_backfill_467', 'pending'), ('erase_scrub_467', 'pending');",
+                ),
+            )?;
+        }
+
+        // v57 (#465). Before the version stamp: if this is interrupted, the
+        // next open does it again, which changes nothing already done.
+        if existing_version.is_some_and(|v| v < 57) {
+            let tx = at("number_existing_ops", conn.unchecked_transaction())?;
+            at(
+                "number_existing_ops",
+                tx.execute_batch(crate::schema::NUMBER_EXISTING_OPS),
+            )?;
+            at("number_existing_ops", tx.commit())?;
+        }
 
         // **v49 entity_name_norm backfill — Rust, not SQL.** The reviewer
         // finding behind v49: `recall_thread` resolved requested entity
@@ -1832,6 +1889,7 @@ impl YantrikDB {
             scoring_cache: RwLock::new(scoring_cache),
             vec_seq: std::sync::atomic::AtomicU64::new(0),
             pending_op_count: std::sync::atomic::AtomicI64::new(initial_pending),
+            erase_wal_pending: std::sync::atomic::AtomicBool::new(false),
             exclude_superseded_reads: std::sync::atomic::AtomicBool::new(exclude_superseded_reads),
             superseded_served_since_boot: std::sync::atomic::AtomicU64::new(0),
             recall_stage_totals: stage_timer::RecallStageTotals::new(),

@@ -259,7 +259,8 @@ impl GraphIndex {
 
     /// Return all known entity names.
     pub fn all_entity_names(&self) -> Vec<String> {
-        self.id_to_entity.clone()
+        let named = self.id_to_entity.iter().filter(|name| !name.is_empty());
+        named.cloned().collect()
     }
 
     /// Add or update an entity (called from relate()).
@@ -294,14 +295,13 @@ impl GraphIndex {
     pub fn link_memory(&mut self, rid: &str, entity_name: &str) {
         let eid = self.ensure_entity(entity_name, "unknown", 0);
 
+        // The two maps are always written together, so one look answers for
+        // both. The entity's own list can hold most of the store's records:
+        // searching it for every link made linking quadratic (#466).
         let entities = self.memory_to_entities.entry(rid.to_string()).or_default();
         if !entities.contains(&eid) {
             entities.push(eid);
-        }
-
-        let memories = &mut self.entity_to_memories[eid as usize];
-        if !memories.contains(&rid.to_string()) {
-            memories.push(rid.to_string());
+            self.entity_to_memories[eid as usize].push(rid.to_string());
         }
     }
 
@@ -312,6 +312,34 @@ impl GraphIndex {
                 self.entity_to_memories[eid as usize].retain(|r| r != rid);
             }
         }
+    }
+
+    /// Drop an entity and everything that points at it. Its id is not used
+    /// again; an entity of the same name gets a new one.
+    pub fn remove_entity(&mut self, name: &str) {
+        let Some(id) = self.entity_to_id.remove(name) else {
+            return;
+        };
+        let at = id as usize;
+        for (neighbor, _) in std::mem::take(&mut self.adjacency[at]) {
+            self.adjacency[neighbor as usize].retain(|&(n, _)| n != id);
+        }
+        for rid in std::mem::take(&mut self.entity_to_memories[at]) {
+            if let Some(entities) = self.memory_to_entities.get_mut(&rid) {
+                entities.retain(|&e| e != id);
+            }
+        }
+        if let Some(first) = std::mem::take(&mut self.entity_tokens[at]).first() {
+            if let Some(ids) = self.by_first_token.get_mut(first) {
+                ids.retain(|&i| i != id);
+                if ids.is_empty() {
+                    self.by_first_token.remove(first);
+                }
+            }
+        }
+        self.id_to_entity[at].clear();
+        self.entity_types[at].clear();
+        self.mention_counts[at] = 0;
     }
 
     // ── Query methods (replace SQL in recall()) ──
@@ -486,7 +514,7 @@ impl GraphIndex {
 
     /// Number of entities in the index.
     pub fn entity_count(&self) -> usize {
-        self.id_to_entity.len()
+        self.entity_to_id.len()
     }
 
     /// Number of directed edge entries (each undirected edge counted twice).

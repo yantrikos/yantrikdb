@@ -63,7 +63,7 @@ class RelateResponse(BaseModel):
 
 
 class ThinkRequest(BaseModel):
-    run_consolidation: bool = True
+    run_consolidation: bool = False
     run_conflict_scan: bool = True
     run_pattern_mining: bool = True
 

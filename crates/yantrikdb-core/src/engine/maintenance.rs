@@ -31,9 +31,13 @@ use super::{now, YantrikDB};
 /// artifact repair) are opt-in so a routine cycle stays cheap and safe.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MaintenanceCycleConfig {
-    /// Run the cognition loop (consolidation, conflict scan, trigger expiry,
-    /// pattern mining) via [`YantrikDB::think`].
+    /// Run the cognition loop (conflict scan, trigger evaluation and expiry,
+    /// learning) via [`YantrikDB::think`].
     pub run_think: bool,
+    /// Let that loop also merge similar memories. Off by default, see
+    /// [`ThinkConfig::run_consolidation`]. Without `run_think` it does
+    /// nothing.
+    pub run_consolidation: bool,
     /// Burn down open conflicts (newer-supersedes; ambiguous → operator).
     pub burn_down_conflicts: bool,
     /// Bound the pending-trigger backlog.
@@ -69,6 +73,7 @@ impl Default for MaintenanceCycleConfig {
     fn default() -> Self {
         Self {
             run_think: true,
+            run_consolidation: false,
             burn_down_conflicts: true,
             prune_triggers: true,
             max_pending_triggers: 64,
@@ -126,6 +131,9 @@ pub struct MaintenanceCycleReport {
     pub conflicts: Option<ConflictBurndownReport>,
     pub triggers: Option<TriggerPruneReport>,
     pub importance: Option<ImportanceRecalibrationReport>,
+    /// Expired sliding-window timestamps removed from persisted observer
+    /// counters across registered scopes (#381).
+    pub observer_timestamps_pruned: Option<usize>,
     pub split: Option<SplitReport>,
     pub repair: Option<RepairReport>,
     /// Per-pass errors; a failing pass never aborts the cycle.
@@ -228,11 +236,15 @@ impl YantrikDB {
             ..Default::default()
         };
 
-        // Detect first: consolidation + conflict scan + trigger expiry.
+        // Detect first: conflict scan + trigger expiry, and consolidation if
+        // the caller asked for it.
         // No dry form exists for think (consolidation writes, conflict scan
         // writes conflict rows), so in preview it is skipped outright.
         if config.run_think && !config.dry_run {
-            match self.think(&ThinkConfig::default()) {
+            match self.think(&ThinkConfig {
+                run_consolidation: config.run_consolidation,
+                ..ThinkConfig::default()
+            }) {
                 Ok(tr) => {
                     report.think_consolidations = Some(tr.consolidation_count);
                     report.think_conflicts_found = Some(tr.conflicts_found);
@@ -264,6 +276,14 @@ impl YantrikDB {
             }
         }
 
+        // #467: an erase that a reader kept from emptying the WAL file.
+        if self
+            .erase_wal_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.truncate_wal();
+        }
+
         // Raise edge density: relate entities that co-occur in a memory.
         if config.auto_relate {
             match self.auto_relate(config.dry_run, config.max_auto_relate_edges) {
@@ -292,6 +312,22 @@ impl YantrikDB {
                 Ok(r) => report.importance = Some(r),
                 Err(e) => report.errors.push(format!("importance: {e}")),
             }
+        }
+
+        // Reclaim expired observer rate-window timestamps across registered
+        // scopes (#381). Pure space hygiene: timestamps older than window_secs
+        // cannot affect any future rate query, and scopes with nothing stale
+        // perform zero writes. One unreadable scope never blocks the rest.
+        match self.observer_prune_timestamps_with_errors(config.dry_run) {
+            Ok((n, scope_errors)) => {
+                report.observer_timestamps_pruned = Some(n);
+                for (ns, err) in scope_errors {
+                    report
+                        .errors
+                        .push(format!("observer_timestamps: {ns}: {err}"));
+                }
+            }
+            Err(e) => report.errors.push(format!("observer_timestamps: {e}")),
         }
 
         if config.split_oversized {

@@ -1,12 +1,12 @@
 //! Bidirectional sync protocol.
 //!
-//! Pull-based delta sync: each side extracts ops since the peer's watermark,
-//! sends them to the other side for application. Idempotent — syncing twice
+//! Pull-based delta sync: each side asks the other for the ops that arrived
+//! there since it last asked, and applies them. Idempotent — syncing twice
 //! transfers 0 additional ops.
 
 use crate::engine::YantrikDB;
-use crate::error::Result;
-use crate::replication::{apply_ops, extract_ops_since, get_peer_watermark, set_peer_watermark};
+use crate::error::{Result, YantrikDbError};
+use crate::replication::{apply_ops, extract_ops_page, get_peer_cursor, set_peer_cursor};
 
 /// Result of a bidirectional sync.
 #[derive(Debug, Clone)]
@@ -17,76 +17,48 @@ pub struct SyncResult {
     pub b_pulled: usize,
 }
 
+const PAGE: usize = 1_000;
+
 /// Bidirectional sync between two YantrikDB instances.
 ///
-/// Algorithm:
-/// 1. A reads its watermark for B → B extracts ops since that cursor → A applies them
-/// 2. B reads its watermark for A → A extracts ops since that cursor → B applies them
-/// 3. Update watermarks on both sides
+/// Refuses two stores with the same actor id. Each side leaves out the ops the
+/// other one made, so two copies of one file would never see each other's
+/// writes, and nothing would say so.
 pub fn sync_bidirectional(a: &YantrikDB, b: &YantrikDB) -> Result<SyncResult> {
-    let a_actor = a.actor_id().to_string();
-    let b_actor = b.actor_id().to_string();
-
-    // ── Phase 1: A pulls from B ──
-    let a_watermark = get_peer_watermark(&*a.conn(), &b_actor)?;
-    let (since_hlc, since_op_id) = match &a_watermark {
-        Some((hlc, op_id)) => (Some(hlc.as_slice()), Some(op_id.as_str())),
-        None => (None, None),
-    };
-
-    let b_ops = extract_ops_since(
-        &*b.conn(),
-        since_hlc,
-        since_op_id,
-        Some(&a_actor), // exclude A's own ops that were previously synced to B
-        10_000,
-    )?;
-
-    let a_stats = if !b_ops.is_empty() {
-        let stats = apply_ops(a, &b_ops)?;
-
-        // Update A's watermark for B using the last op received
-        if let Some(last_op) = b_ops.last() {
-            set_peer_watermark(&*a.conn(), &b_actor, &last_op.hlc, &last_op.op_id)?;
-        }
-
-        stats.ops_applied
-    } else {
-        0
-    };
-
-    // ── Phase 2: B pulls from A ──
-    let b_watermark = get_peer_watermark(&*b.conn(), &a_actor)?;
-    let (since_hlc, since_op_id) = match &b_watermark {
-        Some((hlc, op_id)) => (Some(hlc.as_slice()), Some(op_id.as_str())),
-        None => (None, None),
-    };
-
-    let a_ops = extract_ops_since(
-        &*a.conn(),
-        since_hlc,
-        since_op_id,
-        Some(&b_actor), // exclude B's own ops that were previously synced to A
-        10_000,
-    )?;
-
-    let b_stats = if !a_ops.is_empty() {
-        let stats = apply_ops(b, &a_ops)?;
-
-        // Update B's watermark for A using the last op received
-        if let Some(last_op) = a_ops.last() {
-            set_peer_watermark(&*b.conn(), &a_actor, &last_op.hlc, &last_op.op_id)?;
-        }
-
-        stats.ops_applied
-    } else {
-        0
-    };
-
+    if a.actor_id() == b.actor_id() {
+        return Err(YantrikDbError::SyncError(format!(
+            "both stores have the actor id {}, as a copied store file does; \
+             nothing was synced",
+            a.actor_id()
+        )));
+    }
     Ok(SyncResult {
-        a_pulled: a_stats,
-        b_pulled: b_stats,
+        a_pulled: pull(a, b)?,
+        b_pulled: pull(b, a)?,
     })
+}
+
+/// Bring `into` everything that arrived in `from` since the last time.
+fn pull(into: &YantrikDB, from: &YantrikDB) -> Result<usize> {
+    let mut applied = 0;
+    loop {
+        let after = get_peer_cursor(&into.conn(), from.actor_id())?;
+        let page = extract_ops_page(
+            &from.conn(),
+            from.encryption(),
+            after.as_deref(),
+            Some(into.actor_id()),
+            PAGE,
+        )?;
+        applied += apply_ops(into, &page.ops)?.ops_applied;
+        // After applying: if this is interrupted, the page is read again.
+        if let Some((hlc, op_id)) = &page.next {
+            set_peer_cursor(&into.conn(), from.actor_id(), hlc, op_id)?;
+        }
+        if !page.has_more {
+            return Ok(applied);
+        }
+    }
 }
 
 #[cfg(test)]

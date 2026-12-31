@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension};
 
@@ -8,6 +8,29 @@ use crate::types::*;
 
 use super::stage_timer::RecallStage;
 use super::{now, TextMetadataRow, YantrikDB};
+
+/// Which supersession edges may disqualify a candidate before selection.
+/// The public history flag retains its existing current-day semantics.
+#[derive(Clone, Copy)]
+pub(super) enum SupersessionView {
+    Current,
+    IncludeAll,
+    AsOf {
+        cutoff: f64,
+        /// Widen the vector search only after a short first pass.
+        widen: bool,
+    },
+}
+
+impl From<bool> for SupersessionView {
+    fn from(include_superseded: bool) -> Self {
+        if include_superseded {
+            Self::IncludeAll
+        } else {
+            Self::Current
+        }
+    }
+}
 
 /// Issue #46: how the final `recall()` top_k is ordered after MMR.
 ///
@@ -81,10 +104,55 @@ impl RecallFetchPlan {
     }
 }
 
+/// The time predicate is inclusive, exactly like the scoring-cache filter.
+/// None means this window is too broad for exact search. Check the index
+/// alone first so a wide window never hydrates thousands of record IDs.
+fn creation_window_keys(
+    conn: &rusqlite::Connection,
+    (start, end): (f64, f64),
+    limit: usize,
+) -> Result<Option<Vec<String>>> {
+    let too_many: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE created_at BETWEEN ?1 AND ?2 \
+             LIMIT 1 OFFSET ?3)",
+        )?
+        .query_row(params![start, end, limit], |r| r.get(0))?;
+    if too_many {
+        return Ok(None);
+    }
+
+    // Limit parents, not chunk vectors. A write can land after the first
+    // probe, so check the bound again in this statement's snapshot.
+    let mut stmt = conn.prepare_cached(
+        "WITH eligible AS MATERIALIZED (SELECT rid FROM memories \
+         WHERE created_at BETWEEN ?1 AND ?2 LIMIT ?3) \
+         SELECT rid,NULL FROM eligible UNION ALL \
+         SELECT e.rid,c.chunk_idx FROM eligible e CROSS JOIN memory_chunks c \
+         WHERE c.rid=e.rid",
+    )?;
+    let mut rows = stmt.query(params![start, end, limit + 1])?;
+    let mut keys = Vec::new();
+    let mut parents = 0;
+    while let Some(row) = rows.next()? {
+        let rid: String = row.get(0)?;
+        match row.get::<_, Option<usize>>(1)? {
+            None if parents == limit => return Ok(None),
+            None => {
+                parents += 1;
+                keys.push(rid);
+            }
+            Some(idx) => keys.push(crate::vector::chunk::chunk_key(&rid, idx)),
+        }
+    }
+    Ok(Some(keys))
+}
+
 pub(super) fn recall_fetch_plan(
     top_k: usize,
     index_len: usize,
     has_post_filters: bool,
+    excluded_count: usize,
 ) -> RecallFetchPlan {
     if top_k == 0 {
         return RecallFetchPlan {
@@ -95,7 +163,12 @@ pub(super) fn recall_fetch_plan(
         };
     }
     let ceiling = MAX_OVERSAMPLED_RECALL_CANDIDATES.max(top_k);
-    let mut requested_candidates = top_k.saturating_mul(20);
+    // A refinement can have more seen records than the normal pool.
+    // Reserve room without forcing a full scan for small lists. Count
+    // distinct supplied IDs, including stale or unknown ones. This may
+    // over-fetch by one per missing ID (within the cap), but avoids a
+    // lookup per ID before candidate generation.
+    let mut requested_candidates = top_k.saturating_mul(20).saturating_add(excluded_count);
     if has_post_filters {
         // Filtering happens after HNSW candidate generation. Exhaust small
         // indexes so a dense unqualified prefix cannot hide every eligible row.
@@ -570,16 +643,22 @@ fn synthesis_representation_intent(
 /// This is a match-only preference, never a filter or mismatch penalty. Raw
 /// memories and unlabelled queries keep their old scores exactly, while a bad
 /// heuristic classification cannot suppress otherwise relevant evidence.
+/// Returns the combined multiplier actually applied per rid (untouched
+/// rows are absent and mean exactly 1.0) for the explain snapshot
+/// (#430), which runs after this step and would otherwise carry a
+/// score no stamped factor explains.
 fn apply_synthesis_representation_preference(
     scored: &mut [RecallResult],
     cache: &HashMap<String, crate::types::ScoringRow>,
     query_text: Option<&str>,
-) {
+    collect: bool,
+) -> HashMap<String, f64> {
     const GRANULARITY_MATCH_MULTIPLIER: f64 = 1.06;
     const AXIS_MATCH_MULTIPLIER: f64 = 1.04;
 
+    let mut applied: HashMap<String, f64> = HashMap::new();
     let Some(intent) = synthesis_representation_intent(query_text) else {
-        return;
+        return applied;
     };
 
     for result in scored {
@@ -600,8 +679,10 @@ fn apply_synthesis_representation_preference(
             Some(SynthesisGranularityIntent::Conflict) => false,
             None => false,
         };
+        let mut combined = 1.0;
         if granularity_match {
             result.score *= GRANULARITY_MATCH_MULTIPLIER;
+            combined *= GRANULARITY_MATCH_MULTIPLIER;
             result.why_retrieved.push(format!(
                 "representation_match:granularity={}",
                 row.synthesis_granularity.as_deref().unwrap_or_default()
@@ -610,12 +691,18 @@ fn apply_synthesis_representation_preference(
 
         if intent.axis.is_some() && row.synthesis_axis.as_deref() == intent.axis {
             result.score *= AXIS_MATCH_MULTIPLIER;
+            combined *= AXIS_MATCH_MULTIPLIER;
             result.why_retrieved.push(format!(
                 "representation_match:axis={}",
                 row.synthesis_axis.as_deref().unwrap_or_default()
             ));
         }
+        if combined != 1.0 && collect {
+            applied.insert(result.rid.clone(), combined);
+        }
     }
+
+    applied
 }
 
 /// Content words of a chunk, for novelty scoring.
@@ -963,10 +1050,15 @@ pub(crate) fn apply_lane_quotas(
 /// exp(ln 1.30 x 0.13), shared inversion budget with freshness and graph). Runs before keyword-slot
 /// reservation in BOTH recall paths so the reserve cutoff sees final
 /// scores; tags boosted rows so the boost itself is explainable.
+/// Returns the multiplier actually applied per rid (rows with fewer
+/// than two lanes are absent and mean exactly 1.0) so the explain
+/// snapshot can report the applied value rather than re-deriving it.
 fn apply_lane_agreement(
     scored: &mut [crate::types::RecallResult],
     win_by_rid: &std::collections::HashMap<String, u32>,
-) {
+    collect: bool,
+) -> std::collections::HashMap<String, f64> {
+    let mut applied: std::collections::HashMap<String, f64> = Default::default();
     for r in scored.iter_mut() {
         let why = &r.why_retrieved;
         let mut lanes = 0usize;
@@ -987,11 +1079,16 @@ fn apply_lane_agreement(
         }
         let extra = lanes.saturating_sub(1);
         if extra > 0 {
-            r.score *= scoring::agreement_mult(extra);
+            let mult = scoring::agreement_mult(extra);
+            r.score *= mult;
+            if collect {
+                applied.insert(r.rid.clone(), mult);
+            }
             r.why_retrieved
                 .push(format!("multi-lane agreement ({lanes} lanes)"));
         }
     }
+    applied
 }
 
 /// Issue #46: the caller-requested presentation order of the final top_k,
@@ -1218,10 +1315,11 @@ impl YantrikDB {
             source,
             certainty_min,
             order,
-            include_superseded,
+            include_superseded.into(),
             event_after,
             event_before,
             true,
+            None,
         )
         .map(|(results, _)| results)
     }
@@ -1242,14 +1340,14 @@ impl YantrikDB {
         source: Option<&str>,
         certainty_min: Option<f64>,
         order: Option<&str>,
-        include_superseded: bool,
+        view: SupersessionView,
         event_after: Option<f64>,
         event_before: Option<f64>,
         // Stamp conflict and trust signals on the results (and count served
-        // superseded rows). False only for the rerank stage's candidate
-        // pool, which stamps the rows it finally returns, after their
-        // reinforcement, so the stamps match plain recall's.
+        // superseded rows). False for rerank and as-of candidate pools.
+        // Both stamp only the rows they finally return.
         stamp: bool,
+        excluded: Option<&HashSet<&str>>,
     ) -> Result<(Vec<RecallResult>, crate::types::RetrievalLimits)> {
         // v0.10 Item 3 seqlock (sol r5): EVERY attempt validates — a result
         // is never returned without a passing epoch recheck (coherence is
@@ -1276,11 +1374,12 @@ impl YantrikDB {
                 source,
                 certainty_min,
                 order,
-                include_superseded,
+                view,
                 event_after,
                 event_before,
                 attempt == 0,
                 stamp,
+                excluded,
                 epoch0,
                 None,
             )? {
@@ -1342,11 +1441,12 @@ impl YantrikDB {
                 source,
                 certainty_min,
                 order,
-                include_superseded,
+                include_superseded.into(),
                 event_after,
                 event_before,
                 attempt == 0,
                 true,
+                None,
                 epoch0,
                 Some(&mut explain),
             )? {
@@ -1383,15 +1483,11 @@ impl YantrikDB {
         // `confidence` order if it wants the user-facing rename.
         certainty_min: Option<f64>,
         order: Option<&str>,
-        // v0.10 Item 1: positive-named re-admission switch (per nuron's
-        // consumer review). When the status read policy is active,
-        // superseded records are EXCLUDED from result eligibility by
-        // default; `include_superseded = true` re-admits them — stamped
-        // with `current_status = Superseded` + `superseded_by` — for
-        // history/archaeology queries ("show me what I used to believe").
-        // On legacy-policy databases this flag is a no-op (everything is
-        // already included).
-        include_superseded: bool,
+        // Under the status read policy, current recall excludes superseded
+        // records by default. include_superseded=true selects IncludeAll
+        // for history, retaining current_status and superseded_by. Legacy
+        // reads already include them. AsOf checks the link at the cutoff.
+        view: SupersessionView,
         // #149 phase 2: valid-time bounds. FILTER-FIRST — when either is
         // set the eligible universe is fetched from the indexed v48
         // columns up front, every lane is constrained to it (via
@@ -1407,6 +1503,7 @@ impl YantrikDB {
         observe_limit_binding: bool,
         // See `recall_with_limits`: false defers conflict/trust stamping.
         stamp: bool,
+        excluded: Option<&HashSet<&str>>,
         // v0.10 Item 3 seqlock: the even correction epoch snapshotted by the
         // wrapper before candidate generation, rechecked (with an Acquire
         // fence) after hydration. Returns Ok(None) on mismatch → wrapper
@@ -1484,12 +1581,73 @@ impl YantrikDB {
         // underfill top_k. Namespace is the ordinary partition key, so making
         // it exhaustive would turn the common scoped-recall path into a near
         // full traversal; namespace-aware indexes are the durable fix there.
-        let has_post_filters = time_window.is_some()
+        // An as-of query often includes nearly the entire store. On its
+        // first pass keep ordinary search depth, still applying the cutoff
+        // in every lane. Its caller retries with the full filtered plan
+        // when too few eligible results survive.
+        let has_post_filters = (time_window.is_some()
+            && !matches!(view, SupersessionView::AsOf { widen: false, .. }))
             || memory_type.is_some()
             || domain.is_some()
             || source.is_some()
             || certainty_min.is_some();
-        let fetch_plan = recall_fetch_plan(top_k, state.vec_index.len(), has_post_filters);
+        let excluded_count = excluded.map_or(0, HashSet::len);
+        let fetch_plan = recall_fetch_plan(
+            top_k,
+            state.vec_index.len(),
+            has_post_filters,
+            excluded_count,
+        );
+        let fetch_k = fetch_plan.fetch_k;
+        // v0.9.3 contract gate: a caller-supplied NaN/wrong-dim QUERY vector
+        // poisons every distance in the search. Typed rejection instead.
+        // (recall_with_seq / recall_with_response / recall_refine all
+        // delegate here, so this single gate covers them.)
+        crate::validate::validate_embedding("recall", query_embedding, state.dim())?;
+        // A capped global search can miss the only match in a narrow
+        // saved-time window. Namespace and event-time recalls already have
+        // dedicated candidate paths. Keep their behavior unchanged.
+        let window_keys = match (namespace, event_allow, time_window) {
+            (None, None, Some(bounds)) if fetch_plan.cap_bound => {
+                creation_window_keys(&self.read_conn(), bounds, fetch_k)?
+            }
+            _ => None,
+        };
+        let vec_results = if let Some(keys) = &window_keys {
+            let _span = tracing::debug_span!("created_at_search", keys = keys.len()).entered();
+            let qnorm = crate::vector::hnsw::norm_f64(query_embedding);
+            let mut matches = Vec::with_capacity(keys.len());
+            state.vec_index.for_each_live_vector(
+                keys.iter().map(String::as_str),
+                |key, v, norm| {
+                    let dot = crate::vector::hnsw::dot_f64(query_embedding, v);
+                    let dist = crate::vector::hnsw::dist_from(dot, qnorm, norm);
+                    matches.push((key.to_owned(), dist));
+                },
+            );
+            matches.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            crate::vector::chunk::collapse_to_parents_indexed(matches)
+        } else {
+            let _span = tracing::debug_span!("hnsw_search", fetch_k).entered();
+            state
+                .vec_index
+                .search_with_windows(query_embedding, fetch_k)?
+        };
+        // Report the plan actually used. The date-first path examined
+        // every live parent in the window, including when there were none.
+        // Count parents after collapsing chunks, just like the result pool.
+        let fetch_plan = if window_keys.is_some() {
+            RecallFetchPlan {
+                // The window lookup requested up to fetch_k parents.
+                // Only the live parents it returned count as fetched.
+                requested_candidates: fetch_k,
+                fetch_k: vec_results.len(),
+                cap_bound: false,
+                ..fetch_plan
+            }
+        } else {
+            fetch_plan
+        };
         let retrieval_limits = fetch_plan.report(top_k, state.vec_index.len(), has_post_filters);
         if fetch_plan.cap_bound {
             if observe_limit_binding {
@@ -1507,18 +1665,6 @@ impl YantrikDB {
                 "recall candidate cap bound"
             );
         }
-        let fetch_k = fetch_plan.fetch_k;
-        // v0.9.3 contract gate: a caller-supplied NaN/wrong-dim QUERY vector
-        // poisons every distance in the search. Typed rejection instead.
-        // (recall_with_seq / recall_with_response / recall_refine all
-        // delegate here, so this single gate covers them.)
-        crate::validate::validate_embedding("recall", query_embedding, state.dim())?;
-        let vec_results = {
-            let _span = tracing::debug_span!("hnsw_search", fetch_k).entered();
-            state
-                .vec_index
-                .search_with_windows(query_embedding, fetch_k)?
-        };
         // Winning chunk window per candidate — consumed by snippet-span
         // stamping after hydration (engine/snippet.rs). Only trusted for
         // records that actually have chunk vectors (filtered there).
@@ -1540,6 +1686,20 @@ impl YantrikDB {
         // snapshot time; the three markerless admission paths (vector,
         // importance fallback, valence scan) are tracked by rid here.
         let explain_on = explain_sink.is_some();
+        // #430: per-row score factors the lanes apply AFTER admission
+        // (the additive keyword boost, the graph multiplier) live only
+        // in the mutation sites, so the sites stamp them here as they
+        // apply them and the explain snapshot reports the applied
+        // values. Populated only when explain is on.
+        let mut explain_kw_boost: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_graph_mult: std::collections::HashMap<String, f64> = Default::default();
+        // Admission lifts and the pack trust tier belong to the same
+        // accounting: each one multiplies a composite at the one site
+        // that admits the row, and none of them is recoverable from the
+        // finished score. A row carries at most one of the three.
+        let mut explain_valence_lift: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_rescue_lift: std::collections::HashMap<String, f64> = Default::default();
+        let mut explain_pack_tier: std::collections::HashMap<String, f64> = Default::default();
         let mut explain_fallback_rids: std::collections::HashSet<String> = Default::default();
         let mut explain_valence_rids: std::collections::HashSet<String> = Default::default();
         // #149 phase 2: rows admitted by the valid-time universe lane
@@ -1553,7 +1713,11 @@ impl YantrikDB {
         if crate::engine::capture::enabled() {
             crate::engine::capture::emit(
                 capture_inst,
-                "hnsw_pool",
+                if window_keys.is_some() {
+                    "created_at_pool"
+                } else {
+                    "hnsw_pool"
+                },
                 serde_json::json!(vec_results
                     .iter()
                     .map(|(rid, d)| (rid.as_str(), crate::engine::capture::bits(*d)))
@@ -1570,7 +1734,13 @@ impl YantrikDB {
         // sources candidates from SQL over the v48 columns, so an empty
         // vector pool (e.g. a freshly applied replication follower) must
         // still fall through to the universe lane.
-        if vec_results.is_empty() && self.packs.read().is_empty() && event_allow.is_none() {
+        // An empty window vector set does not imply an empty store. The
+        // keyword lane can still supply in-window records without vectors.
+        if vec_results.is_empty()
+            && window_keys.is_none()
+            && self.packs.read().is_empty()
+            && event_allow.is_none()
+        {
             // No candidates → no vector/text pairing to protect. Still
             // validate the epoch (sol r6): a successful recall must never be
             // returned during an unvalidated correction interval, even when
@@ -2709,6 +2879,9 @@ impl YantrikDB {
                                         lex,
                                     );
                                     result.score += boost;
+                                    if explain_on {
+                                        explain_kw_boost.insert(result.rid.clone(), boost);
+                                    }
                                     result.why_retrieved.push("keyword_match".to_string());
                                 }
                             }
@@ -2795,6 +2968,9 @@ impl YantrikDB {
                                     sim_score,
                                     lex,
                                 );
+                                if explain_on {
+                                    explain_kw_boost.insert(rid.clone(), kw_boost);
+                                }
                                 let mut why =
                                     scoring::build_why(sim_score, recency, decay, row.valence);
                                 why.push("keyword_match".to_string());
@@ -2808,7 +2984,6 @@ impl YantrikDB {
                                 );
                                 let valence_multiplier =
                                     scoring::query_valence_boost(row.valence, query_sentiment);
-
                                 scored.push(RecallResult {
                                     rid: rid.clone(),
                                     memory_type: row.memory_type.clone(),
@@ -2988,6 +3163,9 @@ impl YantrikDB {
                     );
                     let valence_multiplier =
                         scoring::query_valence_boost(row.valence, query_sentiment);
+                    if explain_on {
+                        explain_valence_lift.insert(rid.clone(), valence_lift);
+                    }
 
                     scored.push(RecallResult {
                         rid: rid.clone(),
@@ -3255,6 +3433,9 @@ impl YantrikDB {
                                 );
                                 let valence_multiplier =
                                     scoring::query_valence_boost(row.valence, query_sentiment);
+                                if explain_on {
+                                    explain_rescue_lift.insert(rid.clone(), cold_lift);
+                                }
 
                                 scored.push(RecallResult {
                                     rid: rid.clone(),
@@ -3472,7 +3653,11 @@ impl YantrikDB {
                             * consolidation_factor)
                             .clamp(0.0, 1.0);
                         result.scores.graph_proximity = prox;
-                        result.score *= scoring::graph_mult(evidence);
+                        let graph_factor = scoring::graph_mult(evidence);
+                        result.score *= graph_factor;
+                        if explain_on {
+                            explain_graph_mult.insert(result.rid.clone(), graph_factor);
+                        }
                         if !connecting_entity.is_empty() {
                             result
                                 .why_retrieved
@@ -3598,6 +3783,13 @@ impl YantrikDB {
                             }
                         }
 
+                        if explain_on {
+                            // The graph composite already folded
+                            // graph_mult(prox) into `composite` (via
+                            // adaptive_graph_composite_score).
+                            explain_graph_mult.insert(rid.clone(), scoring::graph_mult(prox));
+                        }
+
                         scored.push(RecallResult {
                             rid: rid.clone(),
                             memory_type: row.memory_type.clone(),
@@ -3664,7 +3856,7 @@ impl YantrikDB {
         // pack_fetch_k, violating filter-first. Full pack event-time
         // support is a follow-up (the #164 v1.1 pack-lane pattern).
         if event_allow.is_none() {
-            let pack_candidates = self.collect_pack_candidates(
+            let (pack_candidates, pack_tiers) = self.collect_pack_candidates(
                 query_embedding,
                 top_k,
                 ts,
@@ -3679,15 +3871,25 @@ impl YantrikDB {
                     source,
                     certainty_min,
                 },
+                explain_on,
             )?;
             if !pack_candidates.is_empty() {
                 tracing::debug!(count = pack_candidates.len(), "merged pack candidates");
                 pack_rids.extend(pack_candidates.iter().map(|r| r.rid.clone()));
+                if explain_on {
+                    explain_pack_tier.extend(pack_tiers);
+                }
                 scored.extend(pack_candidates);
             }
         }
 
         timer.mark(RecallStage::Packs);
+
+        // All lanes (including packs) have contributed. Previously seen
+        // records must leave before selection, stamping and hint generation.
+        if let Some(seen) = excluded {
+            scored.retain(|r| !seen.contains(r.rid.as_str()));
+        }
 
         // Step 3.4 (v0.10 Item 1): status-led eligibility filter.
         //
@@ -3700,9 +3902,19 @@ impl YantrikDB {
         // Batched against the pool in one IN-clause query; databases
         // with no supersedes edges pay one indexed probe per candidate
         // and filter nothing.
-        if self.status_read_policy() && !include_superseded && !scored.is_empty() {
+        let filter_superseded = match view {
+            SupersessionView::Current => self.status_read_policy(),
+            SupersessionView::IncludeAll => false,
+            SupersessionView::AsOf { .. } => true,
+        };
+        if filter_superseded && !scored.is_empty() {
             let pool_rids: Vec<&str> = scored.iter().map(|r| r.rid.as_str()).collect();
-            let superseded = self.superseded_rids_among(&pool_rids)?;
+            let superseded = match view {
+                SupersessionView::AsOf { cutoff, .. } => {
+                    self.superseded_rids_through(&pool_rids, Some(cutoff))?
+                }
+                _ => self.superseded_rids_among(&pool_rids)?,
+            };
             if !superseded.is_empty() {
                 scored.retain(|r| !superseded.contains(&r.rid));
             }
@@ -3843,14 +4055,33 @@ impl YantrikDB {
                     .collect::<Vec<_>>()),
             );
         }
-        apply_lane_agreement(&mut scored, &win_by_rid);
-        crate::engine::lexical::apply_keyword_reserve(&mut scored, &lex_by_rid, top_k);
+        let agreement_mult_by_rid = apply_lane_agreement(&mut scored, &win_by_rid, explain_on);
+        let reserve_delta_by_rid = crate::engine::lexical::apply_keyword_reserve(
+            &mut scored,
+            &lex_by_rid,
+            top_k,
+            explain_on,
+        );
+        // #430: the selective rule already reports every target's
+        // before and after, so the delta is the change it made rather
+        // than a re-derivation of its formula. Only raised rows carry
+        // one; a target the rule left alone means exactly 0.0.
+        let selective_delta_by_rid: std::collections::HashMap<&str, f64> = if explain_on {
+            selective_report
+                .deltas
+                .iter()
+                .filter(|(_, before, after)| after > before)
+                .map(|(rid, before, after)| (rid.as_str(), after - before))
+                .collect()
+        } else {
+            Default::default()
+        };
 
         // Lifecycle eligibility is a result invariant, not a lane concern.
         // Recheck the merged pool so a candidate cannot leak through an older
         // lane that performed its own partial copy of the request filters.
         // The guard is the one taken at step 3.45 (same snapshot).
-        {
+        let representation_mult_by_rid = {
             let cache = lifecycle_cache;
             scored.retain(|result| {
                 pack_rids.contains(&result.rid)
@@ -3858,8 +4089,8 @@ impl YantrikDB {
                         .get(&result.rid)
                         .is_some_and(synthesis_lifecycle_allows)
             });
-            apply_synthesis_representation_preference(&mut scored, &cache, query_text);
-        }
+            apply_synthesis_representation_preference(&mut scored, &cache, query_text, explain_on)
+        };
 
         // Step 4: MMR diversity selection
         //
@@ -3950,16 +4181,84 @@ impl YantrikDB {
                     if crate::engine::selective::is_tagged(r) {
                         lanes.push("selective_match".into());
                     }
-                    crate::types::ExplainPoolRow {
+                    let mut row = crate::types::ExplainPoolRow {
                         rid: r.rid.clone(),
                         score_q: crate::engine::lexical::quantize_score(r.score) / 1e6,
+                        // #430: the full decomposition, from the row
+                        // itself — its final score, the contributions
+                        // adaptive_contributions produced for it at
+                        // admission (the same struct its hit reports),
+                        // the policy factor of its own composite, and
+                        // the lane factors stamped as they were applied.
+                        score: r.score,
                         similarity: r.scores.similarity,
+                        contributions: r.scores.contributions.clone(),
+                        keyword_boost: explain_kw_boost.get(r.rid.as_str()).copied().unwrap_or(0.0),
+                        policy_multiplier: scoring::adaptive_policy_multiplier(
+                            r.scores.similarity,
+                            r.scores.decay,
+                            r.scores.recency,
+                            r.scores.importance,
+                            &learned_weights,
+                        ),
+                        agreement_multiplier: agreement_mult_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        graph_multiplier: explain_graph_mult
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        query_valence_boost: r.scores.valence_multiplier,
+                        valence_lane_lift: explain_valence_lift
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        lexical_rescue_lift: explain_rescue_lift
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        pack_trust_multiplier: explain_pack_tier
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        selective_match_delta: selective_delta_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(0.0),
+                        keyword_reserve_delta: reserve_delta_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(0.0),
+                        representation_multiplier: representation_mult_by_rid
+                            .get(r.rid.as_str())
+                            .copied()
+                            .unwrap_or(1.0),
+                        // Filled in just below, once the row exists to
+                        // recompose. Starting from the honest end: a row
+                        // is complete only when its own factors prove it.
+                        contributions_complete: false,
+                        unitemized_lanes: Vec::new(),
                         lex: lex_by_rid.get(r.rid.as_str()).copied(),
                         lanes_admitted: lanes,
                         rank_pre_fusion: pre_rank[i],
                         rank_post_fusion: i,
                         selected: false,
+                    };
+                    // #430: completeness is computed from the row's own
+                    // factors, not asserted from which lanes ran, so a
+                    // future lane that moves a score without stamping
+                    // it flips this to false instead of letting a
+                    // partial breakdown pass for the whole score. Every
+                    // lane in the pipeline stamps today, which is why
+                    // no known lane needs naming here; the pack arm
+                    // stays because a pack row whose tier went missing
+                    // is the one failure this snapshot can attribute.
+                    row.contributions_complete = row.score_recomposes();
+                    if !row.contributions_complete && pack_rids.contains(&row.rid) {
+                        row.unitemized_lanes.push("pack".to_string());
                     }
+                    row
                 })
                 .collect();
 
@@ -3971,7 +4270,16 @@ impl YantrikDB {
                     reason,
                 }
             };
-            lanes.insert("vector".to_string(), lane("ran", win_by_rid.len(), None));
+            lanes.insert(
+                "vector".to_string(),
+                lane(
+                    "ran",
+                    win_by_rid.len(),
+                    window_keys
+                        .as_ref()
+                        .map(|keys| format!("created_at_window: {} vector keys", keys.len())),
+                ),
+            );
             lanes.insert(
                 "fts".to_string(),
                 if !explain_fts_ran {
@@ -4125,14 +4433,23 @@ impl YantrikDB {
                 comparator: "rank_cmp: score quantized at 1e-6 desc, rid asc (every recall-path \
                              selection)"
                     .to_string(),
-                score_algebra: "score = w_sim*similarity*freshness_mult(decay,recency) * \
-                                importance_mult * valence_multiplier, plus additive lane boosts \
-                                (keyword; graph is MULTIPLICATIVE via graph_mult since 2026-08-13) and reserve/claims lifts to cutoff+eps. \
-                                Verified synthesis records may then receive match-only \
-                                axis/granularity multipliers inferred from query text. \
-                                scores.contributions are per-signal DIAGNOSTIC MAGNITUDES on \
-                                these mixed terms and do NOT sum to score — do not derive \
-                                arithmetic from them."
+                score_algebra: "Each pool row itemizes its own score in pipeline order: \
+                                (((((contributions.similarity * policy_multiplier * \
+                                query_valence_boost * valence_lane_lift * \
+                                lexical_rescue_lift * pack_trust_multiplier) + \
+                                keyword_boost) * graph_multiplier + \
+                                selective_match_delta) * agreement_multiplier + \
+                                keyword_reserve_delta) * representation_multiplier. \
+                                contributions.similarity is w_sim*similarity, so the \
+                                innermost product is the adaptive composite with its \
+                                admission lift. contributions_complete says whether \
+                                that formula lands on score for the row, computed at \
+                                the snapshot, and unitemized_lanes names a lane that \
+                                moved the score without a factor when the snapshot \
+                                knows it. The other scores.contributions are \
+                                per-signal DIAGNOSTIC MAGNITUDES on mixed terms and \
+                                do NOT sum to score, so do not derive arithmetic from \
+                                them."
                     .to_string(),
                 query_sentiment,
                 bm25_near_best_fraction,
@@ -4658,10 +4975,11 @@ impl YantrikDB {
             source,
             None, // certainty_min (#46) — recall_with_response defers to caller-side filtering
             None, // order (#46) — default relevance
-            include_superseded, // #109: parity with recall — history view keeps the envelope
+            include_superseded.into(), // #109: parity with recall — history view keeps the envelope
             None, // event_after (#149) — no valid-time bound
             None, // event_before (#149)
             true, // stamp
+            None,
         )?;
         self.build_recall_response(
             results,
@@ -4675,6 +4993,7 @@ impl YantrikDB {
             namespace,
             domain,
             source,
+            None,
         )
     }
 
@@ -4695,6 +5014,7 @@ impl YantrikDB {
         namespace: Option<&str>,
         domain: Option<&str>,
         source: Option<&str>,
+        excluded: Option<&HashSet<&str>>,
     ) -> Result<RecallResponse> {
         // Determine which retrieval sources were used
         let mut sources_used = vec!["hnsw".to_string()];
@@ -4715,8 +5035,8 @@ impl YantrikDB {
         let candidate_count = {
             let cache = self.scoring_cache.read();
             cache
-                .values()
-                .filter(|row| {
+                .iter()
+                .filter(|(rid, row)| {
                     let status_ok = if include_consolidated {
                         row.consolidation_status == "active"
                             || row.consolidation_status == "consolidated"
@@ -4724,6 +5044,7 @@ impl YantrikDB {
                         row.consolidation_status == "active"
                     };
                     status_ok
+                        && !excluded.is_some_and(|seen| seen.contains(rid.as_str()))
                         && memory_type.map_or(true, |mt| row.memory_type == mt)
                         && namespace.map_or(true, |ns| row.namespace == ns)
                         && domain.map_or(true, |d| row.domain == d)
@@ -5119,21 +5440,32 @@ impl YantrikDB {
             }
         }
 
-        // Run recall with combined embedding
-        let mut response = self.recall_with_response(
-            &combined, top_k, None, None, false, false, None,
-            true, // skip_reinforce=true for refinement
-            namespace, domain, source, false,
+        let seen: HashSet<&str> = original_rids.iter().map(String::as_str).collect();
+        let excluded = (!seen.is_empty()).then_some(&seen);
+        let (results, limits) = self.recall_with_limits(
+            &combined,
+            top_k,
+            None,
+            None,
+            false,
+            false,
+            None,
+            true, // Refinement must not reinforce memories.
+            namespace,
+            domain,
+            source,
+            None,
+            None,
+            SupersessionView::Current,
+            None,
+            None,
+            true, // Stamp the final unseen results.
+            excluded,
         )?;
-
-        // Exclude already-seen RIDs
-        let exclude: std::collections::HashSet<&str> =
-            original_rids.iter().map(|s| s.as_str()).collect();
-        response
-            .results
-            .retain(|r| !exclude.contains(r.rid.as_str()));
-
-        Ok(response)
+        self.build_recall_response(
+            results, limits, &combined, top_k, None, false, false, None, namespace, domain, source,
+            excluded,
+        )
     }
 
     /// Fetch only text and metadata for a set of RIDs (post-scoring hydration).
@@ -5144,6 +5476,14 @@ impl YantrikDB {
     pub(crate) fn superseded_rids_among(
         &self,
         rids: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        self.superseded_rids_through(rids, None)
+    }
+
+    fn superseded_rids_through(
+        &self,
+        rids: &[&str],
+        as_of: Option<f64>,
     ) -> Result<std::collections::HashSet<String>> {
         let mut found = std::collections::HashSet::new();
         if rids.is_empty() {
@@ -5157,20 +5497,26 @@ impl YantrikDB {
                 .map(|i| format!("?{}", i + 1))
                 .collect::<Vec<_>>()
                 .join(",");
+            let cutoff = if as_of.is_some() {
+                " AND created_at <= ?"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT DISTINCT target_rid FROM record_links \
                  WHERE link_type = 'supersedes' \
                  AND status = 'active' AND selection_state = 'selected' \
-                 AND target_rid IN ({placeholders})"
+                 AND target_rid IN ({placeholders}){cutoff}"
             );
-            let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-            for r in chunk {
-                param_values.push(Box::new(r.to_string()));
+            let mut bind: Vec<&dyn rusqlite::ToSql> = chunk
+                .iter()
+                .map(|rid| rid as &dyn rusqlite::ToSql)
+                .collect();
+            if let Some(t) = &as_of {
+                bind.push(t);
             }
-            let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                param_values.iter().map(|p| p.as_ref()).collect();
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_ref.as_slice(), |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(bind.as_slice(), |row| row.get::<_, String>(0))?;
             for r in rows {
                 found.insert(r?);
             }
@@ -5744,5 +6090,39 @@ mod mmr_select_tests {
             vec![(0, f64::NEG_INFINITY)]
         );
         assert!(mmr_select(&[], &[], 5, 0.9, 0.98).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod saved_time_tests {
+    use super::*;
+
+    #[test]
+    fn creation_window_is_inclusive_and_never_returns_a_partial_prefix() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT INTO memories(rid,text,created_at,updated_at,last_access)
+             VALUES ('a','one',1,1,1),('b','two',2,2,2),('c','three',3,3,3);",
+        )
+        .unwrap();
+        let mut ids = creation_window_keys(&conn, (1.0, 2.0), 2).unwrap().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        conn.execute_batch(
+            "INSERT INTO memory_chunks(rid, chunk_idx, embedding)
+             VALUES ('a',1,x'00'),('a',3,x'00'),('c',1,x'00');",
+        )
+        .unwrap();
+        let mut keys = creation_window_keys(&conn, (1.0, 2.0), 2).unwrap().unwrap();
+        keys.sort();
+        assert_eq!(keys, ["a", "a#c1", "a#c3", "b"]);
+        assert!(creation_window_keys(&conn, (1.0, 3.0), 2)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            creation_window_keys(&conn, (4.0, 5.0), 2).unwrap(),
+            Some(vec![])
+        );
     }
 }

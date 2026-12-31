@@ -1,10 +1,12 @@
 """WebSocket sync transport for YantrikDB P2P replication.
 
 JSON-RPC protocol over WebSocket:
-  - HELLO: exchange actor_ids
-  - PULL_OPS: request ops since watermark
+  - HELLO: exchange actor_ids; "cursor": "arrival" says the peer hands out ops
+    in the order they reached it, so none is skipped
+  - PULL_OPS: request the next page of ops
+  - GET_CURSOR: how far the server has read a peer, so the peer sends the rest
   - PUSH_OPS: send ops batch
-  - ACK: acknowledge + update watermark
+  - ACK: acknowledge + update the position
 """
 
 from __future__ import annotations
@@ -15,6 +17,38 @@ import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+PAGE = 1000
+_BYTES = ("hlc", "embedding_hash", "embedding")
+
+
+def _to_wire(ops: list[dict], *, legacy: bool = False) -> list[dict]:
+    """Ops as JSON values (bytes as hex).
+
+    A peer from before arrival-order cursors cannot decode "embedding", so it
+    is left out for one (`legacy`): the peer embeds the text itself.
+    """
+    wire = []
+    for op in ops:
+        out = dict(op)
+        if legacy:
+            out.pop("embedding", None)
+        for field in _BYTES:
+            if out.get(field) is not None:
+                out[field] = bytes(out[field]).hex()
+        wire.append(out)
+    return wire
+
+
+def _from_wire(ops: list[dict]) -> list[dict]:
+    decoded = []
+    for op in ops:
+        out = dict(op)
+        for field in _BYTES:
+            if out.get(field) is not None:
+                out[field] = bytes.fromhex(out[field])
+        decoded.append(out)
+    return decoded
 
 
 class SyncProtocol:
@@ -38,51 +72,45 @@ class SyncProtocol:
         if method == "HELLO":
             return json.dumps({
                 "id": msg_id,
-                "result": {"actor_id": self.actor_id},
+                "result": {"actor_id": self.actor_id, "cursor": "arrival"},
             })
 
         elif method == "PULL_OPS":
+            if "after_op_id" in params:
+                page = self.db.extract_ops_page(
+                    after_op_id=params["after_op_id"],
+                    exclude_actor=params.get("exclude_actor"),
+                    limit=params.get("limit", PAGE),
+                )
+                following = page["next"]
+                return json.dumps({"id": msg_id, "result": {
+                    "ops": _to_wire(page["ops"]),
+                    "next": following and {
+                        "hlc": bytes(following["hlc"]).hex(),
+                        "op_id": following["op_id"],
+                    },
+                    "has_more": page["has_more"],
+                }})
+
+            # A client from before arrival-order cursors.
             since_hlc = params.get("since_hlc")
-            since_op_id = params.get("since_op_id")
-            exclude_actor = params.get("exclude_actor")
-            limit = params.get("limit", 500)
-
-            # Convert hex-encoded HLC back to bytes
-            hlc_bytes = bytes.fromhex(since_hlc) if since_hlc else None
-
             ops = self.db.extract_ops_since(
-                since_hlc=hlc_bytes,
-                since_op_id=since_op_id,
-                exclude_actor=exclude_actor,
-                limit=limit,
+                since_hlc=bytes.fromhex(since_hlc) if since_hlc else None,
+                since_op_id=params.get("since_op_id"),
+                exclude_actor=params.get("exclude_actor"),
+                limit=params.get("limit", 500),
             )
+            return json.dumps({
+                "id": msg_id, "result": {"ops": _to_wire(ops, legacy=True)},
+            })
 
-            # Serialize ops for transport (bytes -> hex)
-            serialized = []
-            for op in ops:
-                sop = dict(op)
-                if sop.get("hlc"):
-                    sop["hlc"] = bytes(sop["hlc"]).hex()
-                if sop.get("embedding_hash"):
-                    sop["embedding_hash"] = bytes(sop["embedding_hash"]).hex()
-                serialized.append(sop)
-
-            return json.dumps({"id": msg_id, "result": {"ops": serialized}})
+        elif method == "GET_CURSOR":
+            return json.dumps({"id": msg_id, "result": {
+                "op_id": self.db.get_peer_cursor(params["peer_actor"]),
+            }})
 
         elif method == "PUSH_OPS":
-            ops = params.get("ops", [])
-
-            # Deserialize ops from transport (hex -> bytes)
-            deserialized = []
-            for sop in ops:
-                op = dict(sop)
-                if op.get("hlc"):
-                    op["hlc"] = bytes.fromhex(op["hlc"])
-                if op.get("embedding_hash"):
-                    op["embedding_hash"] = bytes.fromhex(op["embedding_hash"])
-                deserialized.append(op)
-
-            result = self.db.apply_ops(deserialized)
+            result = self.db.apply_ops(_from_wire(params.get("ops", [])))
             return json.dumps({"id": msg_id, "result": result})
 
         elif method == "ACK":
@@ -90,9 +118,12 @@ class SyncProtocol:
             hlc_hex = params.get("hlc")
             op_id = params.get("op_id")
             if peer_actor and hlc_hex and op_id:
-                self.db.set_peer_watermark(
-                    peer_actor, bytes.fromhex(hlc_hex), op_id
+                store = (
+                    self.db.set_peer_cursor
+                    if params.get("cursor") == "arrival"
+                    else self.db.set_peer_watermark
                 )
+                store(peer_actor, bytes.fromhex(hlc_hex), op_id)
             return json.dumps({"id": msg_id, "result": {"ok": True}})
 
         return json.dumps({"id": msg_id, "error": f"unknown_method: {method}"})
@@ -171,7 +202,10 @@ class SyncClient:
             msg["params"] = params
         await ws.send(json.dumps(msg))
         raw = await ws.recv()
-        return json.loads(raw)
+        response = json.loads(raw)
+        if response.get("error"):
+            raise RuntimeError(f"{method} failed on the peer: {response['error']}")
+        return response
 
     async def sync_once(self) -> dict:
         """Perform one full bidirectional sync cycle.
@@ -187,81 +221,100 @@ class SyncClient:
             )
 
         async with websockets.connect(self.peer_url) as ws:
-            # Step 1: Hello — exchange actor IDs
             resp = await self._send_rpc(ws, "HELLO")
-            self._peer_actor = resp["result"]["actor_id"]
-
-            # Step 2: Pull — get remote ops we haven't seen
-            watermark = self.db.get_peer_watermark(self._peer_actor)
-            pull_params: dict[str, Any] = {
-                "exclude_actor": self.db.actor_id,
-                "limit": 1000,
-            }
-            if watermark:
-                pull_params["since_hlc"] = bytes(watermark["hlc"]).hex()
-                pull_params["since_op_id"] = watermark["op_id"]
-
-            resp = await self._send_rpc(ws, "PULL_OPS", pull_params)
-            remote_ops = resp["result"]["ops"]
-
-            # Apply pulled ops locally
-            pulled = 0
-            if remote_ops:
-                deserialized = []
-                for sop in remote_ops:
-                    op = dict(sop)
-                    if op.get("hlc"):
-                        op["hlc"] = bytes.fromhex(op["hlc"])
-                    if op.get("embedding_hash"):
-                        op["embedding_hash"] = bytes.fromhex(op["embedding_hash"])
-                    deserialized.append(op)
-
-                result = self.db.apply_ops(deserialized)
-                pulled = result["ops_applied"]
-
-                # Update watermark for this peer
-                if remote_ops:
-                    last = remote_ops[-1]
-                    hlc_hex = last["hlc"] if isinstance(last["hlc"], str) else bytes(last["hlc"]).hex()
-                    self.db.set_peer_watermark(
-                        self._peer_actor, bytes.fromhex(hlc_hex), last["op_id"]
-                    )
-
-            # Step 3: Push — send our ops to the peer
-            peer_watermark_on_us = self.db.get_peer_watermark(self.db.actor_id)
-            push_params: dict[str, Any] = {"exclude_actor": self._peer_actor}
-            # We don't have a direct way to know the peer's watermark for US,
-            # so we push all ops since the beginning (the peer will deduplicate)
-            local_ops = self.db.extract_ops_since(
-                exclude_actor=self._peer_actor,
-                limit=1000,
-            )
-
-            pushed = 0
-            if local_ops:
-                serialized = []
-                for op in local_ops:
-                    sop = dict(op)
-                    if sop.get("hlc"):
-                        sop["hlc"] = bytes(sop["hlc"]).hex()
-                    if sop.get("embedding_hash"):
-                        sop["embedding_hash"] = bytes(sop["embedding_hash"]).hex()
-                    serialized.append(sop)
-
-                resp = await self._send_rpc(ws, "PUSH_OPS", {"ops": serialized})
-                pushed = resp["result"].get("ops_applied", 0)
-
-                # Acknowledge to peer
-                if local_ops:
-                    last = local_ops[-1]
-                    hlc_hex = bytes(last["hlc"]).hex() if isinstance(last["hlc"], (bytes, bytearray)) else last["hlc"]
-                    await self._send_rpc(ws, "ACK", {
-                        "peer_actor": self.db.actor_id,
-                        "hlc": hlc_hex,
-                        "op_id": last["op_id"],
-                    })
+            peer = resp["result"]["actor_id"]
+            self._peer_actor = peer
+            if peer == self.db.actor_id:
+                raise RuntimeError(
+                    f"both stores have the actor id {peer}, as a copied store "
+                    "file does; nothing was synced"
+                )
+            if resp["result"].get("cursor") == "arrival":
+                pulled = await self._pull(ws, peer)
+                pushed = await self._push(ws, peer)
+            else:
+                logger.warning(
+                    "%s runs an older version: ops that reached it late can be "
+                    "skipped, and every sync sends it all ops again",
+                    self.peer_url,
+                )
+                pulled = await self._pull_legacy(ws, peer)
+                pushed = await self._push_legacy(ws, peer)
 
             return {"pushed": pushed, "pulled": pulled}
+
+    async def _pull(self, ws, peer: str) -> int:
+        pulled = 0
+        while True:
+            resp = await self._send_rpc(ws, "PULL_OPS", {
+                "after_op_id": self.db.get_peer_cursor(peer),
+                "exclude_actor": self.db.actor_id,
+                "limit": PAGE,
+            })
+            page = resp["result"]
+            pulled += self.db.apply_ops(_from_wire(page["ops"]))["ops_applied"]
+            # After applying: if this is interrupted, the page is read again.
+            if page["next"]:
+                self.db.set_peer_cursor(
+                    peer, bytes.fromhex(page["next"]["hlc"]), page["next"]["op_id"],
+                )
+            if not page["has_more"]:
+                return pulled
+
+    async def _push(self, ws, peer: str) -> int:
+        pushed = 0
+        resp = await self._send_rpc(ws, "GET_CURSOR", {"peer_actor": self.db.actor_id})
+        after = resp["result"]["op_id"]
+        while True:
+            page = self.db.extract_ops_page(
+                after_op_id=after, exclude_actor=peer, limit=PAGE,
+            )
+            if page["ops"]:
+                resp = await self._send_rpc(ws, "PUSH_OPS", {"ops": _to_wire(page["ops"])})
+                pushed += resp["result"].get("ops_applied", 0)
+            if page["next"]:
+                after = page["next"]["op_id"]
+                await self._send_rpc(ws, "ACK", {
+                    "peer_actor": self.db.actor_id,
+                    "hlc": bytes(page["next"]["hlc"]).hex(),
+                    "op_id": after,
+                    "cursor": "arrival",
+                })
+            if not page["has_more"]:
+                return pushed
+
+    async def _pull_legacy(self, ws, peer: str) -> int:
+        pulled = 0
+        while True:
+            params: dict[str, Any] = {"exclude_actor": self.db.actor_id, "limit": PAGE}
+            watermark = self.db.get_peer_watermark(peer)
+            if watermark:
+                params["since_hlc"] = bytes(watermark["hlc"]).hex()
+                params["since_op_id"] = watermark["op_id"]
+            resp = await self._send_rpc(ws, "PULL_OPS", params)
+            ops = _from_wire(resp["result"]["ops"])
+            if ops:
+                pulled += self.db.apply_ops(ops)["ops_applied"]
+                self.db.set_peer_watermark(peer, ops[-1]["hlc"], ops[-1]["op_id"])
+            if len(ops) < PAGE:
+                return pulled
+
+    async def _push_legacy(self, ws, peer: str) -> int:
+        """The peer cannot say how far it is, so it gets everything and skips
+        what it has."""
+        pushed, after = 0, None
+        while True:
+            page = self.db.extract_ops_page(
+                after_op_id=after, exclude_actor=peer, limit=PAGE,
+            )
+            if page["ops"]:
+                resp = await self._send_rpc(
+                    ws, "PUSH_OPS", {"ops": _to_wire(page["ops"], legacy=True)},
+                )
+                pushed += resp["result"].get("ops_applied", 0)
+            if not page["has_more"]:
+                return pushed
+            after = page["next"]["op_id"]
 
 
 class SyncDaemon:
