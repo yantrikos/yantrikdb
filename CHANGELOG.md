@@ -8,6 +8,13 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Fixed
+
+- The first use of a downloaded embedder, `with_default()` included, no longer
+  waits forever on a silent connection or for a very long time on a crawling
+  one. Such an attempt is restarted on a fresh connection, up to three times;
+  the last attempt has no speed limit, so a slow line still gets the model.
+
 ## 0.31.0 — 2026-12-25
 
 ### Upgrade notes
