@@ -146,6 +146,106 @@ fn conflict_pair_eligible(db: &YantrikDB, rid_a: &str, rid_b: &str) -> Result<bo
     Ok(true)
 }
 
+/// The namespace every `relate()` edge is stored in: the call has no namespace.
+const RELATE_NAMESPACE: &str = "default";
+
+/// The namespace one side of a conflict belongs to. A side is a memory, a
+/// `relate()` edge (looked up in the oplog, because a repeated call replaces
+/// the id of its claim) or, when a claim has no memory, its text:
+/// `claim:src:relation:dst`. The text alone names no namespace.
+fn conflict_side_namespace(conn: &rusqlite::Connection, rid: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(
+             (SELECT namespace FROM memories WHERE rid = ?1),
+             (SELECT ?2 FROM oplog WHERE target_rid = ?1 AND op_type = 'relate' LIMIT 1))",
+        params![rid, RELATE_NAMESPACE],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether `side` is a `claim:src:relation:dst` text that only other namespaces
+/// than `namespace` state.
+fn claim_is_only_elsewhere(
+    conn: &rusqlite::Connection,
+    side: &str,
+    namespace: &str,
+) -> Result<bool> {
+    let Some(claim) = side.strip_prefix("claim:") else {
+        return Ok(false);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT namespace FROM claims WHERE src = ?1 AND src || ':' || rel_type || ':' || dst = ?2",
+    )?;
+    let mut elsewhere = false;
+    // A subject can contain ':' itself, so every prefix may be the subject. It
+    // is passed on its own because `src` has an index.
+    for (end, _) in claim.match_indices(':') {
+        let found = stmt.query_map(params![&claim[..end], claim], |row| row.get::<_, String>(0))?;
+        for found in found {
+            if found? == namespace {
+                return Ok(false);
+            }
+            elsewhere = true;
+        }
+    }
+    Ok(elsewhere)
+}
+
+/// Whether the two sides of a conflict are known to be in different namespaces.
+pub(crate) fn in_different_namespaces(
+    conn: &rusqlite::Connection,
+    side_a: &str,
+    side_b: &str,
+) -> Result<bool> {
+    let a = conflict_side_namespace(conn, side_a)?;
+    let b = conflict_side_namespace(conn, side_b)?;
+    match (a, b) {
+        (Some(a), Some(b)) => Ok(a != b),
+        (Some(a), None) => claim_is_only_elsewhere(conn, side_b, &a),
+        (None, Some(b)) => claim_is_only_elsewhere(conn, side_a, &b),
+        (None, None) => Ok(false),
+    }
+}
+
+/// Dismiss open conflicts between two namespaces.
+///
+/// 0.32.0 and earlier recorded them. Settling one deletes a memory because of
+/// what another namespace says, so they must not stay open. A peer that still
+/// runs such a version can send more, which is why this runs on every scan.
+pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usize> {
+    let ids: Vec<String> = {
+        let conn = db.conn();
+        // Most conflicts are between two memories of one namespace. Only the
+        // others need the closer look.
+        let mut stmt = conn.prepare(
+            "SELECT c.conflict_id, c.memory_a, c.memory_b FROM conflicts c \
+             LEFT JOIN memories a ON a.rid = c.memory_a \
+             LEFT JOIN memories b ON b.rid = c.memory_b \
+             WHERE c.status = 'open' AND c.conflict_type <> 'supersede_merge' \
+               AND (a.namespace = b.namespace) IS NOT 1",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, a, b) = row?;
+            if in_different_namespaces(&conn, &a, &b)? {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+    for id in &ids {
+        db.dismiss_conflict(id, Some("the two sides are in different namespaces"))?;
+    }
+    Ok(ids.len())
+}
+
 /// Map substitution category names to ConflictType.
 /// Identity-like categories produce IdentityFact; everything else produces Preference.
 /// Used by the redundancy-trigger path (learned substitution categories), which
@@ -179,12 +279,14 @@ pub(crate) fn conflict_exists(db: &YantrikDB, rid_a: &str, rid_b: &str) -> Resul
     Ok(exists)
 }
 
-/// Find the oplog target_rid for a relate op with given (src, dst, rel_type).
+/// Find the oplog target_rid for a relate op with given (src, dst, rel_type),
+/// or the memory a stated claim came from, in `namespace`.
 fn find_memory_for_edge(
     conn: &rusqlite::Connection,
     src: &str,
     dst: &str,
     rel_type: &str,
+    namespace: &str,
 ) -> Result<Option<String>> {
     let result = conn.query_row(
         "SELECT target_rid FROM oplog
@@ -192,8 +294,9 @@ fn find_memory_for_edge(
            AND json_extract(payload, '$.src') = ?1
            AND json_extract(payload, '$.dst') = ?2
            AND json_extract(payload, '$.rel_type') = ?3
+           AND ?4 = ?5
          ORDER BY hlc DESC LIMIT 1",
-        params![src, dst, rel_type],
+        params![src, dst, rel_type, namespace, RELATE_NAMESPACE],
         |row| row.get::<_, Option<String>>(0),
     );
 
@@ -214,13 +317,14 @@ fn find_memory_for_edge(
                 "SELECT source_memory_rid FROM claims
                  WHERE src = ?1 AND dst = ?2 AND rel_type = ?3
                    AND tombstoned = 0 AND source_memory_rid IS NOT NULL
-                   AND extractor = ?4
+                   AND extractor = ?4 AND namespace = ?5
                  ORDER BY created_at DESC LIMIT 1",
                 params![
                     src,
                     dst,
                     rel_type,
-                    crate::engine::graph_ops::STATED_CLAIM_EXTRACTOR
+                    crate::engine::graph_ops::STATED_CLAIM_EXTRACTOR,
+                    namespace
                 ],
                 |row| row.get::<_, Option<String>>(0),
             );
@@ -305,6 +409,16 @@ fn create_conflict_inner(
     if memory_a == memory_b {
         return Err(YantrikDbError::InvalidInput(format!(
             "conflict: memory_a == memory_b ({memory_a}) — a record cannot conflict with itself"
+        )));
+    }
+    // The same for two namespaces: settling such a conflict would delete a
+    // memory in one of them because of what the other says.
+    if in_different_namespaces(&db.conn(), memory_a, memory_b)? {
+        if only_if_absent {
+            return Ok(None);
+        }
+        return Err(YantrikDbError::InvalidInput(format!(
+            "conflict: {memory_a} and {memory_b} are in different namespaces"
         )));
     }
     let conflict_id = crate::id::new_id();
@@ -433,11 +547,12 @@ pub fn detect_edge_conflicts(
         let conn = db.conn();
         let mut stmt = conn.prepare(
             "SELECT edge_id, dst FROM edges
-             WHERE src = ?1 AND rel_type = ?2 AND dst != ?3 AND tombstoned = 0",
+             WHERE src = ?1 AND rel_type = ?2 AND dst != ?3 AND tombstoned = 0
+               AND namespace = ?4",
         )?;
 
         let existing: Vec<(String, String)> = stmt
-            .query_map(params![src, rel_type, dst], |row| {
+            .query_map(params![src, rel_type, dst, RELATE_NAMESPACE], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -445,11 +560,12 @@ pub fn detect_edge_conflicts(
         existing
             .into_iter()
             .map(|(_edge_id, existing_dst)| {
-                let memory_a = find_memory_for_edge(&conn, src, &existing_dst, rel_type)
-                    .ok()
-                    .flatten();
+                let memory_a =
+                    find_memory_for_edge(&conn, src, &existing_dst, rel_type, RELATE_NAMESPACE)
+                        .ok()
+                        .flatten();
                 let memory_b = incoming_target_rid.map(String::from).or_else(|| {
-                    find_memory_for_edge(&conn, src, dst, rel_type)
+                    find_memory_for_edge(&conn, src, dst, rel_type, RELATE_NAMESPACE)
                         .ok()
                         .flatten()
                 });
@@ -505,6 +621,8 @@ pub fn scan_conflicts(db: &YantrikDB) -> Result<Vec<Conflict>> {
 pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<Conflict>> {
     let mut conflicts = Vec::new();
 
+    dismiss_conflicts_across_namespaces(db)?;
+
     // Phase 1: Collect edge-based conflict candidates while holding conn lock.
     // Each candidate: (src, rel_type, dst_i, dst_j, mem_a, mem_b)
     let edge_candidates: Vec<(
@@ -520,21 +638,24 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
     {
         let conn = db.conn();
 
-        // Scan for contradicting edges: same (src, rel_type) with different dst values
+        // Scan for contradicting edges: same (src, rel_type) with different dst
+        // values, within one namespace (#483)
         let mut stmt = conn.prepare(
-            "SELECT src, rel_type, GROUP_CONCAT(DISTINCT dst) as dsts, COUNT(DISTINCT dst) as cnt
+            "SELECT src, rel_type, GROUP_CONCAT(DISTINCT dst) as dsts, COUNT(DISTINCT dst) as cnt,
+                    namespace
              FROM edges
              WHERE tombstoned = 0
-             GROUP BY src, rel_type
+             GROUP BY src, rel_type, namespace
              HAVING cnt > 1",
         )?;
 
-        let rows: Vec<(String, String, String)> = stmt
+        let rows: Vec<(String, String, String, String)> = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(4)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -545,7 +666,7 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
         )?;
 
         let mut candidates = Vec::new();
-        for (src, rel_type, dsts_csv) in rows {
+        for (src, rel_type, dsts_csv, namespace) in rows {
             let is_identity = IDENTITY_REL_TYPES.contains(&rel_type.as_str());
             let is_preference = PREFERENCE_REL_TYPES.contains(&rel_type.as_str());
             if !is_identity && !is_preference {
@@ -570,10 +691,10 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
 
             for i in 0..dsts.len() {
                 for j in (i + 1)..dsts.len() {
-                    let mem_a = find_memory_for_edge(&conn, &src, &dsts[i], &rel_type)
+                    let mem_a = find_memory_for_edge(&conn, &src, &dsts[i], &rel_type, &namespace)
                         .ok()
                         .flatten();
-                    let mem_b = find_memory_for_edge(&conn, &src, &dsts[j], &rel_type)
+                    let mem_b = find_memory_for_edge(&conn, &src, &dsts[j], &rel_type, &namespace)
                         .ok()
                         .flatten();
                     candidates.push((
@@ -924,8 +1045,15 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
                     let conn = db.conn();
                     conn.execute(
                         "UPDATE claims SET valid_to = ?1 \
-                         WHERE src = ?2 AND rel_type = ?3 AND dst = ?4 AND valid_to IS NULL AND tombstoned = 0",
-                        params![newer_vf.unwrap_or(0.0), c.src, c.rel_type, older_dst],
+                         WHERE src = ?2 AND rel_type = ?3 AND dst = ?4 AND valid_to IS NULL AND tombstoned = 0 \
+                         AND namespace = ?5",
+                        params![
+                            newer_vf.unwrap_or(0.0),
+                            c.src,
+                            c.rel_type,
+                            older_dst,
+                            c.namespace
+                        ],
                     )?;
                 }
                 // Still FIRE (labeled-set acceptance gate 2): while both
@@ -976,13 +1104,13 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
         let (mem_a, mem_b) = {
             let conn = db.conn();
             let a = conn.query_row(
-                "SELECT source_memory_rid FROM edges WHERE src = ?1 AND rel_type = ?2 AND dst = ?3 AND tombstoned = 0",
-                params![c.src, c.rel_type, c.dst1],
+                "SELECT source_memory_rid FROM edges WHERE src = ?1 AND rel_type = ?2 AND dst = ?3 AND tombstoned = 0 AND namespace = ?4",
+                params![c.src, c.rel_type, c.dst1, c.namespace],
                 |row| row.get::<_, Option<String>>(0),
             ).ok().flatten();
             let b = conn.query_row(
-                "SELECT source_memory_rid FROM edges WHERE src = ?1 AND rel_type = ?2 AND dst = ?3 AND tombstoned = 0",
-                params![c.src, c.rel_type, c.dst2],
+                "SELECT source_memory_rid FROM edges WHERE src = ?1 AND rel_type = ?2 AND dst = ?3 AND tombstoned = 0 AND namespace = ?4",
+                params![c.src, c.rel_type, c.dst2, c.namespace],
                 |row| row.get::<_, Option<String>>(0),
             ).ok().flatten();
             (a, b)
