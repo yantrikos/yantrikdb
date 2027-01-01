@@ -11,8 +11,11 @@
 //! that is itself tombstoned; an invalidated or `superseded` synthesis; and a
 //! consolidation summary that also has `synthesis_dependencies` rows — it is
 //! reported once, as `synthesis` only (D5). Claims closed by `correct()` are
-//! kept (D6): the claim row still records support history. Patterns have no
-//! dead state — the engine writes only `active` or `stale`, and `stale` is
+//! kept (D6): the claim row still records support history. `forget()` removes
+//! a memory's claims completely (#467), so they disappear from the result and
+//! never show as `0` surviving; `forget_keep_text()` keeps the claim rows, so
+//! a kept-text forget reports them with `support_surviving = 0`. Patterns have
+//! no dead state — the engine writes only `active` or `stale`, and `stale` is
 //! age-only — so a pattern is reported regardless of status.
 //!
 //! `derived_support` reads the host store only: pack-internal links are not
@@ -39,6 +42,7 @@ use crate::error::Result;
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DerivedSupportClass {
     Consolidation,
     Claim,
@@ -79,6 +83,11 @@ pub struct DerivedSupportRow {
 
 impl YantrikDB {
     /// Read-only traversal from a support memory rid to what derives from it.
+    ///
+    /// Claims closed by `correct()` stay listed (D6 — the claim row records
+    /// support history). `forget()` erases a memory's claims (#467), so they
+    /// vanish from the report instead of showing as `0` surviving;
+    /// `forget_keep_text()` keeps them and reports `support_surviving = 0`.
     pub fn derived_support(&self, rid: &str) -> Result<Vec<DerivedSupportRow>> {
         let conn = self.read_conn();
         let mut rows: Vec<DerivedSupportRow> = Vec::new();
@@ -311,17 +320,33 @@ mod tests {
             .unwrap();
         assert_eq!(status, "active", "summary must stay active");
 
-        // On current main (since 0.31, #467/#471) forget() of a member
-        // dissolves an uncorrected summary itself — that path cannot leave
-        // a forgotten member inside an active summary any more. The state
-        // this read model still has to report is a member tombstoned while
-        // the summary stays active (other lifecycle paths, legacy stores).
+        // A member whose memory row is missing entirely (mounted-pack target,
+        // or a deleted row) counts as lost, not as surviving (review on #438:
+        // the `m.rid IS NOT NULL` half of the CASE had no test).
         db.conn()
             .execute(
-                "UPDATE memories SET consolidation_status = 'tombstoned' WHERE rid = ?1",
-                params![src_a],
+                "INSERT INTO consolidation_members (consolidation_rid, source_rid, hlc, actor_id) \
+                 VALUES (?1, 'missing-member-rid', X'00', 'test')",
+                params![summary],
             )
             .unwrap();
+
+        // forget_keep_text() tombstones the member while the summary stays
+        // active; plain forget() dissolves the summary since #467/#471, so
+        // this is the real API path that leaves the state under test.
+        assert!(db.forget_keep_text(&src_a, None).unwrap());
+        let status_after: String = db
+            .conn()
+            .query_row(
+                "SELECT consolidation_status FROM memories WHERE rid = ?1",
+                params![summary],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            status_after, "active",
+            "forget_keep_text() of a member leaves the summary active"
+        );
 
         let oplog_before: i64 = db
             .conn()
@@ -342,10 +367,10 @@ mod tests {
             .collect();
         assert_eq!(cons.len(), 1);
         assert_eq!(cons[0].derived_id, summary);
-        assert_eq!(cons[0].support_total, 2);
+        assert_eq!(cons[0].support_total, 3, "two members plus the missing one");
         assert_eq!(
             cons[0].support_surviving, 1,
-            "tombstoned member must not count as surviving"
+            "tombstoned and missing members must not count as surviving"
         );
         // Drop filter (D6): a tombstoned summary leaves the report.
         assert!(db.forget(&summary).unwrap());
@@ -446,6 +471,73 @@ mod tests {
         );
     }
     #[test]
+    fn derived_link_filters_only_derived_from_links() {
+        // Review on #438: removing either `link_type = 'derived_from'` filter
+        // left every test green. Both directions get their own negative case.
+        let db = db();
+        let support = record(&db, "Shared support record.");
+        let derived = record(&db, "Derived record.");
+        let other = record(&db, "Other record.");
+        let intruder = record(&db, "Intruder record.");
+
+        // The real derived link.
+        db.link(
+            &derived,
+            &crate::types::RecordLink {
+                target_rid: support.clone(),
+                link_type: crate::types::LinkType::DerivedFrom,
+            },
+        )
+        .unwrap();
+        // Outer filter: the derived record also links to the support with
+        // another type; it must not be counted into the support total.
+        db.link(
+            &derived,
+            &crate::types::RecordLink {
+                target_rid: support.clone(),
+                link_type: crate::types::LinkType::Contradicts,
+            },
+        )
+        .unwrap();
+        // Inner filter: the intruder points at the support with a non-derived
+        // link AND has a derived_from link to another record; that derived
+        // link is not support for `support`.
+        db.link(
+            &intruder,
+            &crate::types::RecordLink {
+                target_rid: support.clone(),
+                link_type: crate::types::LinkType::Supports,
+            },
+        )
+        .unwrap();
+        db.link(
+            &intruder,
+            &crate::types::RecordLink {
+                target_rid: other.clone(),
+                link_type: crate::types::LinkType::DerivedFrom,
+            },
+        )
+        .unwrap();
+
+        let rows = db.derived_support(&support).unwrap();
+        let links: Vec<_> = rows
+            .iter()
+            .filter(|r| r.class == DerivedSupportClass::DerivedLink)
+            .collect();
+        assert_eq!(
+            links.len(),
+            1,
+            "only the derived_from link of the derived record is reported: {links:?}"
+        );
+        assert_eq!(links[0].derived_id, derived);
+        assert_eq!(
+            links[0].support_total, 1,
+            "links of another type must not be counted"
+        );
+        assert_eq!(links[0].support_surviving, 1);
+    }
+
+    #[test]
     fn claim_class_counts_surviving_support_and_drops_tombstoned_claims() {
         let db = db();
         let s1 = record(&db, "Claim support one.");
@@ -465,13 +557,22 @@ mod tests {
         assert!(claims
             .iter()
             .all(|r| r.support_total == 1 && r.support_surviving == 1));
-        assert!(db.forget(&s1).unwrap());
+        // forget_keep_text() keeps the claim rows (#467 deletes them on
+        // forget()), so the loss count is actually observed instead of
+        // `all(..).all()` passing over an empty list (review on #438).
+        assert!(db.forget_keep_text(&s1, None).unwrap());
         let rows = db.derived_support(&s1).unwrap();
         let claims: Vec<_> = rows
             .iter()
             .filter(|r| r.class == DerivedSupportClass::Claim)
             .collect();
-        assert!(claims.iter().all(|r| r.support_surviving == 0));
+        assert_eq!(claims.len(), 2, "kept-text forget keeps both claim rows");
+        assert!(
+            claims
+                .iter()
+                .all(|r| r.support_total == 1 && r.support_surviving == 0),
+            "a forgotten support is 1 supporting and 0 surviving: {claims:?}"
+        );
         let ctrl = db.derived_support(&s2).unwrap();
         let ctrl: Vec<_> = ctrl
             .iter()
@@ -486,6 +587,109 @@ mod tests {
             ),
             ("c-ctrl", 1, 1),
             "untouched control stays intact"
+        );
+        // A plain forget() erases the memory's claims (#467): they leave the
+        // result completely instead of showing as 0 surviving.
+        assert!(
+            !db.forget(&s1).unwrap(),
+            "s1 is already tombstoned; forget() still erases its content"
+        );
+        let rows = db.derived_support(&s1).unwrap();
+        assert!(
+            rows.iter().all(|r| r.class != DerivedSupportClass::Claim),
+            "forget() removes the claims; they must not appear as 0 surviving"
+        );
+        let left: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM claims WHERE source_memory_rid = ?1",
+                params![s1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "forget() erased the claim rows");
+    }
+
+    #[test]
+    fn claim_closed_by_correct_is_still_listed() {
+        // D6: `correct()` closes a claim's world-validity window (valid_to)
+        // instead of deleting it, and the support history must stay visible.
+        // The other half (a tombstoned claim is dropped) is pinned above.
+        let db = db();
+        let s1 = record(&db, "Alice leads the Data Platform team at Northwind.");
+        db.conn()
+            .execute(
+                "INSERT INTO claims (claim_id, src, dst, rel_type, created_at, tombstoned, source_memory_rid) \
+                 VALUES ('c-closed', 'Data Platform', 'Northwind', 'leads', 1.0, 0, ?1)",
+                params![s1],
+            )
+            .unwrap();
+        let generation = db.search_generation();
+        db.correct_with_embedding(
+            &s1,
+            Some("Alice leads the ML Platform team at Northwind."),
+            &vec![0.1f32; 8],
+            generation,
+            None,
+            None,
+            None,
+            "team renamed",
+        )
+        .unwrap();
+        let valid_to: Option<f64> = db
+            .conn()
+            .query_row(
+                "SELECT valid_to FROM claims WHERE claim_id = 'c-closed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            valid_to.is_some(),
+            "the correction must close the claim window"
+        );
+        let rows = db.derived_support(&s1).unwrap();
+        let claim = rows
+            .iter()
+            .find(|r| r.class == DerivedSupportClass::Claim && r.derived_id == "c-closed")
+            .expect("a claim closed by correct() stays listed (D6)");
+        assert_eq!((claim.support_total, claim.support_surviving), (1, 1));
+    }
+
+    #[test]
+    fn rows_are_sorted_by_class_then_derived_id() {
+        let db = db();
+        let s1 = record(&db, "Sorted support record.");
+        // Insertion order is deliberately the reverse of the sorted order.
+        db.conn()
+            .execute(
+                "INSERT INTO claims (claim_id, src, dst, rel_type, created_at, tombstoned, source_memory_rid) \
+                 VALUES ('claim-z', 'a', 'b', 'rel', 1.0, 0, ?1), ('claim-a', 'c', 'b', 'rel', 1.0, 0, ?1)",
+                params![s1],
+            )
+            .unwrap();
+        let derived = record(&db, "Sorted derived record.");
+        db.link(
+            &derived,
+            &crate::types::RecordLink {
+                target_rid: s1.clone(),
+                link_type: crate::types::LinkType::DerivedFrom,
+            },
+        )
+        .unwrap();
+        let rows = db.derived_support(&s1).unwrap();
+        let got: Vec<(DerivedSupportClass, &str)> = rows
+            .iter()
+            .map(|r| (r.class, r.derived_id.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (DerivedSupportClass::Claim, "claim-a"),
+                (DerivedSupportClass::Claim, "claim-z"),
+                (DerivedSupportClass::DerivedLink, derived.as_str()),
+            ],
+            "rows are sorted by class then derived_id"
         );
     }
 
@@ -578,35 +782,22 @@ mod tests {
             ),
             (syn.as_str(), 3, 3)
         );
-        // A support row tombstoned while the synthesis is still active
-        // counts as lost (surviving, not total).
-        db.conn()
-            .execute(
-                "UPDATE memories SET consolidation_status = 'tombstoned' WHERE rid = ?1",
-                params![s1],
-            )
-            .unwrap();
+        // A support row tombstoned through the real API while the synthesis
+        // stays active counts as lost (surviving, not total). forget_keep_text
+        // leaves a tombstoned member behind; plain forget() would take the
+        // synthesis with it (#467/#471).
+        assert!(db.forget_keep_text(&s1, None).unwrap());
         let rows = db.derived_support(&s1).unwrap();
         let syns: Vec<_> = rows
             .iter()
             .filter(|r| r.class == DerivedSupportClass::Synthesis)
             .collect();
+        assert_eq!(
+            syns.len(),
+            1,
+            "the synthesis stays listed while its support is tombstoned"
+        );
         assert_eq!((syns[0].support_total, syns[0].support_surviving), (3, 2));
-        db.conn()
-            .execute(
-                "UPDATE memories SET consolidation_status = 'active' WHERE rid = ?1",
-                params![s1],
-            )
-            .unwrap();
-        // Invalidate the derived synthesis: its row is dropped.
-        db.conn()
-            .execute(
-                "UPDATE memories SET synthesis_state = 'invalidated' WHERE rid = ?1",
-                params![syn],
-            )
-            .unwrap();
-        let rows = db.derived_support(&s2).unwrap();
-        assert!(rows.iter().all(|r| r.derived_id != syn));
         // Superseded synthesis: dropped as well (D6).
         let syn_sup = record(&db, "Superseded synthesis memory.");
         db.conn()
@@ -628,6 +819,47 @@ mod tests {
             rows.iter().all(|r| r.derived_id != syn_sup),
             "superseded synthesis must be dropped"
         );
+        // Invalidate the derived synthesis: its row is dropped. This arm is
+        // dropped by the synthesis_state filter (review on #438).
+        db.conn()
+            .execute(
+                "UPDATE memories SET synthesis_state = 'invalidated' WHERE rid = ?1",
+                params![syn],
+            )
+            .unwrap();
+        let rows = db.derived_support(&s2).unwrap();
+        assert!(rows.iter().all(|r| r.derived_id != syn));
+        // A synthesis that is tombstoned while synthesis_state is not dead is
+        // dropped by the consolidation_status filter only (review on #438:
+        // that filter had no test of its own).
+        let syn_dead = record(&db, "Tombstoned synthesis memory.");
+        db.conn()
+            .execute(
+                "INSERT INTO synthesis_dependencies \
+             (synthesis_rid, source_rid, source_revision_num, namespace, is_direct) \
+             VALUES (?1, ?2, 0, 'default', 1)",
+                params![syn_dead, s2],
+            )
+            .unwrap();
+        assert!(db.forget_keep_text(&syn_dead, None).unwrap());
+        let state: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT synthesis_state FROM memories WHERE rid = ?1",
+                params![syn_dead],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(
+            state.as_deref(),
+            Some("invalidated"),
+            "fixture: synthesis_state must not be dead here"
+        );
+        let rows = db.derived_support(&s2).unwrap();
+        assert!(
+            rows.iter().all(|r| r.derived_id != syn_dead),
+            "a tombstoned synthesis must be dropped even without a dead synthesis_state"
+        );
         let ctrl = db.derived_support(&ctrl_s).unwrap();
         let ctrl: Vec<_> = ctrl
             .iter()
@@ -641,12 +873,13 @@ mod tests {
             ),
             (syn_ctrl.as_str(), 1, 1)
         );
-        // Current main (#467/#471): forget() of a source also tombstones the
-        // synthesis made from it, so the report drops it.
-        assert!(db.forget(&s1).unwrap());
-        let rows = db.derived_support(&s1).unwrap();
+        // forget() of a source also tombstones the synthesis made from it,
+        // so the report drops it.
+        assert!(db.forget(&s2).unwrap());
+        let rows = db.derived_support(&s2).unwrap();
         assert!(
-            rows.iter().all(|r| r.derived_id != syn),
+            rows.iter()
+                .all(|r| r.class != DerivedSupportClass::Synthesis),
             "a synthesis tombstoned with its source is dropped"
         );
     }

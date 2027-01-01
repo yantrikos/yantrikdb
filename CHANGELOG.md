@@ -18,10 +18,17 @@ this file up to date; contributors are welcome to add an entry under
   `derived_link` (`record_links` `derived_from`; derived = `source_rid`,
   support = `target_rid`). Support survives when the memory exists and is not
   tombstoned; mounted-pack targets count as lost. Rows for derived objects
-  that are themselves tombstoned or invalidated are dropped. Not covered:
-  move DAG, `rules.source_evidence_rids`, `claims.source_lineage` (#323),
-  triggers. Strictly read-only: no delete cascade, no status transition, no
-  min_support policy.
+  that are themselves tombstoned or invalidated are dropped; a synthesis
+  written to both `consolidation_members` and `synthesis_dependencies` is
+  reported once, as `synthesis` (D5), and `superseded` syntheses are left out
+  (D6). Claims closed by `correct()` stay listed (the row records support
+  history); `forget()` removes a memory's claims completely (#467), so they
+  disappear from the result rather than showing as 0 surviving
+  (`forget_keep_text()` leaves them with `support_surviving = 0`).
+  `DerivedSupportClass` is `#[non_exhaustive]`. Not covered: move DAG,
+  `rules.source_evidence_rids`, `claims.source_lineage` (#323), triggers.
+  Strictly read-only: no delete cascade, no status transition, no min_support
+  policy.
 
 ### Fixed
 
