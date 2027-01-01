@@ -42,7 +42,7 @@ this file up to date; contributors are welcome to add an entry under
     no longer repeated the memory, but its history, its operations and the file
     still held the first text. **What the correction said goes with it**, so
     record a correction that is worth keeping as a memory of its own before you
-    forget one of the sources. The log names the corrected summaries that went.
+    forget one of the sources.
 
   The first open erases what earlier versions left behind.
 
