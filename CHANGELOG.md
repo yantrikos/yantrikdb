@@ -30,6 +30,22 @@ this file up to date; contributors are welcome to add an entry under
   Strictly read-only: no delete cascade, no status transition, no min_support
   policy.
 
+## 0.32.1 — 2027-01-01
+
+Fixes around deleting: text that stayed after `forget()`, and memories that one
+namespace could delete in another.
+
+### Upgrade notes
+
+- The database format does not change (schema 58).
+- **The first start erases summaries that could still hold the text of a
+  forgotten memory**, and brings their other sources back (#485, #487 below).
+  That includes summaries someone corrected. If you forgot one of the sources of
+  a corrected summary with 0.31 or 0.32 and need what the correction said, save
+  it as a memory of its own before you upgrade.
+- Upgrade all stores that sync with each other.
+- Coming from 0.30.0 or earlier, read the notes for 0.31.0 below first.
+
 ### Fixed
 
 - **A conflict no longer joins two namespaces (#483).** Facts about the same
