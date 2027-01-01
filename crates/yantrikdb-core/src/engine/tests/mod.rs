@@ -23,6 +23,7 @@ mod claim_chain_gate;
 mod cognition_gates;
 mod confidence_basis_columns;
 mod conflict_links;
+mod conflict_namespaces;
 mod consolidate_cluster;
 mod consolidation_namespace;
 mod consolidation_opt_in;

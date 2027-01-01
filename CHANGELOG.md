@@ -23,6 +23,32 @@ this file up to date; contributors are welcome to add an entry under
   triggers. Strictly read-only: no delete cascade, no status transition, no
   min_support policy.
 
+### Fixed
+
+- **A conflict no longer joins two namespaces (#483).** Facts about the same
+  subject in different namespaces ("Alice works at ...") were recorded as one
+  conflict. It showed one namespace what the other says, and resolving it with
+  `keep_a`, `keep_b` or `merge` deleted a memory of the other namespace. The
+  maintenance cycle did the same with conflicts of type `minor` that versions
+  before 0.15.1 had recorded. Now:
+  - both conflict scans stay inside one namespace, and `create_conflict` refuses
+    two sides from different ones;
+  - open conflicts between two namespaces are dismissed at the next scan or
+    maintenance cycle, and until then they can only be dismissed or resolved
+    with `keep_both`. If one side is a claim without a memory, only the store
+    that recorded the conflict dismisses it, and only when no claim of the same
+    content is in the namespace of the other side;
+  - `resolve_conflict` refuses a `winner_rid` from another namespace.
+
+  A `relate()` edge has no namespace of its own and counts as `default`. So a
+  `relate()` fact is no longer compared with facts stated in another namespace.
+  Stores that replicate need this version on every peer: an older one can still
+  delete across namespaces and pass the deletion on. Memories that were already
+  deleted this way stay deleted.
+- The scan that ends an older fact when a newer one replaces it (`valid_to`)
+  also ended the same fact in other namespaces.
+- Dismissing a conflict that is not open writes nothing to the replication log.
+
 ## 0.32.0 — 2027-01-01
 
 ### Upgrade notes
