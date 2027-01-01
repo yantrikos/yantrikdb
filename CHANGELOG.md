@@ -8,6 +8,20 @@ this file up to date; contributors are welcome to add an entry under
 
 ## Unreleased
 
+### Added
+
+- Chunking with a Python-side embedder: the detected embedder window now
+  survives a restart when the embedder object declares a `fingerprint` or
+  `digest` string attribute (the same attribute `check_embedder_identity`
+  reads; an optional `name` is kept). While such an embedder is attached, its
+  declared identity keys the persisted window and outranks the engine's own
+  digest — a `with_default()` store with a Python embedder no longer files
+  that window under the bundled model. An embedder that declares nothing stays
+  in-process only: `detect_embedder_window()` raises a `UserWarning` and
+  `stats()` gains `embedder_window_persisted` (`bool`). Rust:
+  `YantrikDB::set_runtime_embedder_identity(name, digest)`. Nothing here
+  writes `meta.embedder_digest` or changes pack trust (#317, #406).
+
 ## 0.32.0 — 2027-01-01
 
 ### Upgrade notes
