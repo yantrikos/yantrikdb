@@ -601,10 +601,20 @@ impl YantrikDB {
             dry_run,
             ..Default::default()
         };
+        if !dry_run {
+            crate::conflict::dismiss_conflicts_across_namespaces(self)?;
+        }
         let open = self.get_conflicts(Some("open"), None, None, None, None, 10_000)?;
         report.open_before = open.len();
 
         for c in open {
+            // A real run dismissed these above, so a preview must not count them.
+            if dry_run
+                && crate::conflict::in_different_namespaces(&self.conn(), &c.memory_a, &c.memory_b)?
+            {
+                report.open_before -= 1;
+                continue;
+            }
             let unambiguous = matches!(c.priority.as_str(), "low" | "medium")
                 && matches!(
                     c.conflict_type.as_str(),
@@ -715,6 +725,8 @@ impl YantrikDB {
     ///     recall. A summary made from the loser is undone in the same way.
     ///   - keep_both: mark resolved, keep both memories
     ///   - merge: create new memory (new_text required), tombstone both
+    ///
+    /// A conflict between two namespaces takes only keep_both.
     pub fn resolve_conflict(
         &self,
         conflict_id: &str,
@@ -749,6 +761,28 @@ impl YantrikDB {
                  keep_a/keep_b/merge strategies; use the structural supersedes \
                  resolver (v0.10)"
             )));
+        }
+
+        // #483: one namespace must not delete a memory of another.
+        if strategy != "keep_both" {
+            let conn = self.conn();
+            let (a, b) = (&conflict.memory_a, &conflict.memory_b);
+            if crate::conflict::in_different_namespaces(&conn, a, b)? {
+                return Err(YantrikDbError::InvalidInput(format!(
+                    "conflict {conflict_id} is between two namespaces, and '{strategy}' \
+                     would delete a memory because of the other one; dismiss it or use \
+                     keep_both"
+                )));
+            }
+            if let Some(winner) = winner_rid {
+                if crate::conflict::in_different_namespaces(&conn, winner, a)?
+                    || crate::conflict::in_different_namespaces(&conn, winner, b)?
+                {
+                    return Err(YantrikDbError::InvalidInput(format!(
+                        "winner {winner} is in another namespace than conflict {conflict_id}"
+                    )));
+                }
+            }
         }
 
         let ts = now();
@@ -1617,7 +1651,7 @@ impl YantrikDB {
         let ts = now();
         let actor_id = self.actor_id.clone();
 
-        self.conn().execute(
+        let changed = self.conn().execute(
             "UPDATE conflicts SET
              status = 'dismissed',
              resolved_at = ?1,
@@ -1627,6 +1661,11 @@ impl YantrikDB {
              WHERE conflict_id = ?4 AND status = 'open'",
             params![ts, actor_id, note, conflict_id],
         )?;
+        // Not open any more (two scans at once, a second call): nothing to tell
+        // the peers.
+        if changed == 0 {
+            return Ok(());
+        }
 
         self.log_op(
             "conflict_resolve",

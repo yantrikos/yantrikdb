@@ -280,8 +280,9 @@ impl YantrikDB {
         // Open conflicts needing attention + total count.
         // v0.9.3: when a namespace scope is set, conflicts are filtered via
         // their memory_a's namespace (the conflicts table itself carries no
-        // namespace column; memory_a and memory_b share one by construction
-        // since conflict detection compares within a namespace).
+        // namespace column; memory_a and memory_b share one: a conflict
+        // between two namespaces is not created, and one of an older version
+        // is dismissed at the next scan, #483).
         match config.namespace.as_deref() {
             Some(ns) => {
                 let conn = self.conn();
