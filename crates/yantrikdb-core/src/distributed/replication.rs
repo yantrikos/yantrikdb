@@ -332,6 +332,29 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
         }
     }
 
+    let stats = apply_batch(db, ops);
+    // Also after a batch that failed half-way: its forgets are applied. Before
+    // the WAL file is emptied, because this erases too (#485).
+    let cleaned = if ops.is_empty() {
+        Ok(0)
+    } else {
+        db.erase_what_came_from_erased()
+    };
+    // Once for all the forgets of the batch.
+    if db
+        .erase_wal_pending
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        db.truncate_wal();
+    }
+    let stats = stats?;
+    // The caller must not count this batch as done: the same ops again do no
+    // harm, and this is tried again with them.
+    cleaned?;
+    Ok(stats)
+}
+
+fn apply_batch(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
     let mut applied = 0;
     let mut skipped = 0;
     let mut has_relate_or_record = false;
@@ -403,14 +426,6 @@ pub fn apply_ops(db: &YantrikDB, ops: &[OplogEntry]) -> Result<SyncStats> {
             ])?;
 
         applied += 1;
-    }
-
-    // Once for all the forgets of the batch.
-    if db
-        .erase_wal_pending
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        db.truncate_wal();
     }
 
     // Backfill memory_entities if any relate/record ops were applied.

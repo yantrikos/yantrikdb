@@ -19,7 +19,11 @@
 //!   [`YantrikDB::scrub_erased`].
 //!
 //! A summary made from a forgotten memory goes too, and its other sources come
-//! back to recall: see [`YantrikDB::dissolve_summaries_of`].
+//! back to recall. There is no exception, not even for a summary someone has
+//! corrected: its history has the first text, and whether it still repeats the
+//! memory can only be told while the memory's text is there, which is not so on
+//! every store. The rule is a state, so it can be checked at any time, and is
+//! after each sync and at each open: [`YantrikDB::erase_what_came_from_erased`].
 //!
 //! Kept on purpose, because no rid leads to them: recall query logs
 //! (`recall_demand`), the conversation ring, session summaries.
@@ -50,9 +54,6 @@ pub(crate) struct Erased {
     names: Vec<String>,
     /// Extraction jobs closed without being run.
     closed_jobs: i64,
-    /// What the memory said, to recognise it in a summary. Only between the
-    /// erase and the end of its transaction; [`Erased::merge`] drops it.
-    texts: Vec<String>,
 }
 
 impl Erased {
@@ -168,6 +169,12 @@ fn strings(conn: &Connection, sql: &str, rid: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+fn strings_of(conn: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Remove every string that `goes` from a JSON value: out of an array, or with
 /// its key out of an object. True when something was removed.
 fn drop_strings(value: &mut Value, goes: &dyn Fn(&str) -> Result<bool>) -> Result<bool> {
@@ -273,7 +280,6 @@ impl YantrikDB {
         }
         self.erase_quoting_patterns(conn, rid, &texts)?;
         self.erase_extracted(conn, rid, &texts, &mut done)?;
-        done.texts = texts;
         Ok(Some(done))
     }
 
@@ -336,44 +342,65 @@ impl YantrikDB {
         Ok(())
     }
 
-    /// Undo the summaries made from `rid`, which was just erased: put their
-    /// other sources back into recall and return the summaries, for the caller
-    /// to erase, with the sources that came back.
+    /// The summaries made from `rid` that still have content.
+    pub(crate) fn summaries_of(conn: &Connection, rid: &str) -> Result<Vec<String>> {
+        strings(
+            conn,
+            "SELECT s.rid FROM consolidation_members c \
+             JOIN memories s ON s.rid = c.consolidation_rid \
+             WHERE c.source_rid = ?1 AND s.erased_at IS NULL",
+            rid,
+        )
+    }
+
+    /// Erase every summary and synthesis that has a source which is erased,
+    /// and bring their other sources back. A local [`Self::forget`] leaves
+    /// nothing to do. Sync does, when the summary was made on a store that had
+    /// not heard of the forget yet (#485), and so did 0.31 and 0.32, which kept
+    /// a corrected summary (#487).
     ///
-    /// The sources hold all that a summary was made from, so nothing is lost.
-    /// Not so when someone has corrected the summary: then it goes only if it
-    /// repeats something of the forgotten memory.
-    pub(crate) fn dissolve_summaries_of(
-        &self,
-        tx: &rusqlite::Transaction<'_>,
-        rid: &str,
-        erased: &Erased,
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        let summaries: Vec<(String, String, bool)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT s.rid, s.text, \
-                        EXISTS (SELECT 1 FROM record_revisions r WHERE r.rid = s.rid) \
-                 FROM consolidation_members c JOIN memories s ON s.rid = c.consolidation_rid \
-                 WHERE c.source_rid = ?1 AND s.erased_at IS NULL",
-            )?;
-            let rows = stmt.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        let said: Vec<Vec<String>> = erased
-            .texts
-            .iter()
-            .map(|text| crate::graph::tokenize(text))
-            .collect();
-        let (mut gone, mut back) = (Vec::new(), Vec::new());
-        for (summary, stored, corrected) in summaries {
-            let text = self.decrypt_text(&stored).unwrap_or_default();
-            if corrected && !self.repeats(tx, &summary, &crate::graph::tokenize(&text), &said)? {
-                continue;
-            }
-            back.extend(self.bring_back_sources(tx, &summary, &HashSet::new())?);
-            gone.push(summary);
+    /// Returns how many were erased. Safe to repeat and to run on every store:
+    /// each logs a forget of its own, and a second one changes nothing.
+    pub(crate) fn erase_what_came_from_erased(&self) -> Result<usize> {
+        let erase = strings_of(
+            &self.conn(),
+            "SELECT s.rid FROM consolidation_members c \
+             JOIN memories x ON x.rid = c.source_rid \
+             JOIN memories s ON s.rid = c.consolidation_rid \
+             WHERE x.erased_at IS NOT NULL AND s.erased_at IS NULL \
+             UNION \
+             SELECT s.rid FROM synthesis_dependencies d \
+             JOIN memories x ON x.rid = d.source_rid \
+             JOIN memories s ON s.rid = d.synthesis_rid \
+             WHERE x.erased_at IS NOT NULL AND s.erased_at IS NULL",
+        )?;
+        if !erase.is_empty() {
+            self.erase_derived(&erase)?;
         }
-        Ok((gone, back))
+        // The store that undid a summary may not have had all of its sources,
+        // so its ops do not bring those back. Not when the summary itself was
+        // forgotten: then they were meant too.
+        let hiding = strings_of(
+            &self.conn(),
+            "SELECT DISTINCT s.rid FROM consolidation_members c \
+             JOIN memories s ON s.rid = c.consolidation_rid \
+             JOIN memories m ON m.rid = c.source_rid \
+             WHERE s.erased_at IS NOT NULL AND s.tombstone_reason = 'source_forgotten' \
+               AND m.consolidation_status = 'consolidated' AND m.consolidated_into = s.rid",
+        )?;
+        for summary in &hiding {
+            let back = {
+                let conn = self.conn();
+                let tx = conn.unchecked_transaction()?;
+                let back = self.bring_back_sources(&tx, summary, &HashSet::new())?;
+                tx.commit()?;
+                back
+            };
+            for rid in &back {
+                self.cache_reload(rid)?;
+            }
+        }
+        Ok(erase.len())
     }
 
     /// Whether `says` has four words in a row from one of `texts`, or a word of

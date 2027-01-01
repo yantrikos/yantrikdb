@@ -771,35 +771,387 @@ fn forgetting_one_source_undoes_the_summary() {
     }
 }
 
-/// What someone wrote into a summary is not in its sources, so it goes only if
-/// the summary does repeat the forgotten memory.
+fn state(db: &YantrikDB, rid: &str) -> (String, bool) {
+    db.conn()
+        .query_row(
+            "SELECT consolidation_status, erased_at IS NOT NULL FROM memories WHERE rid = ?1",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn summary_of(db: &YantrikDB, sources: &[String], text: &str) -> String {
+    let made = crate::consolidate::consolidate_cluster(db, sources, text, None).unwrap();
+    made["consolidated_rid"].as_str().unwrap().to_string()
+}
+
+/// A summary always goes with its source, corrected or not: its history has the
+/// first text (#487).
 #[test]
-fn a_corrected_summary_that_does_not_repeat_it_stays() {
-    for (correction, stays) in [
-        ("the desk moved to the second floor", true),
-        ("the desk moved, code still QUOTIUM", false),
-        ("the desk moved; ask for the blue key", false),
+fn a_corrected_summary_goes_with_its_source() {
+    for correction in [
+        "the desk moved to the second floor",
+        "the desk moved, code still QUOTIUM",
+        "the desk moved; ask for the blue key",
     ] {
-        let s = store();
+        for key in [None, Some([7; 32])] {
+            let [s, peer, late] = [0; 3].map(|_| store_with(key.as_ref()));
+            let sources = [
+                rec(&s, "code QUOTIUM: ask for the blue key"),
+                rec(&s, "the desk is on the first floor, ask for anything blue"),
+            ];
+            let summary = summary_of(&s, &sources, "code QUOTIUM, first floor");
+            s.correct(&summary, Some(correction), None, None, None, "moved")
+                .unwrap();
+            // Made from the first text, and only the summary leads to it.
+            let of_it = summary_of(&s, std::slice::from_ref(&summary), "QUOTIUM again");
+            sync_bidirectional(&s, &peer).unwrap();
+            s.forget(&sources[0]).unwrap();
+            sync_bidirectional(&s, &peer).unwrap();
+            sync_bidirectional(&peer, &late).unwrap();
+            for db in [&s, &peer, &late] {
+                assert_gone(db, &["QUOTIUM"]);
+                assert_eq!(state(db, &summary), ("tombstoned".into(), true));
+                assert_eq!(state(db, &of_it), ("tombstoned".into(), true));
+                assert_eq!(state(db, &sources[1]), ("active".into(), false));
+            }
+        }
+    }
+}
+
+/// Nothing may carry the text of one source over the forgetting of another.
+#[test]
+fn forgetting_the_sources_one_after_the_other_leaves_nothing() {
+    let (s, peer) = (store(), store());
+    let sources = [
+        rec(&s, "the code is QUOTIUM"),
+        rec(&s, "the alarm word is SECONDIUM"),
+        rec(&s, "the desk is upstairs"),
+    ];
+    let summary = summary_of(&s, &sources, "QUOTIUM, SECONDIUM, upstairs");
+    s.correct(
+        &summary,
+        Some("upstairs, and the alarm word is SECONDIUM"),
+        None,
+        None,
+        None,
+        "no code",
+    )
+    .unwrap();
+    sync_bidirectional(&s, &peer).unwrap();
+    for (source, words) in [
+        (&sources[0], &["QUOTIUM"][..]),
+        (&sources[1], &["QUOTIUM", "SECONDIUM"]),
+    ] {
+        s.forget(source).unwrap();
+        sync_bidirectional(&s, &peer).unwrap();
+        assert_gone(&s, words);
+        assert_gone(&peer, words);
+    }
+    assert_eq!(state(&peer, &sources[2]), ("active".into(), false));
+}
+
+/// The store that forgets does not have all the sources of the summary, so its
+/// ops cannot bring that one back. The store that has it does.
+#[test]
+fn a_source_the_other_store_did_not_have_comes_back() {
+    for forget_the_summary in [false, true] {
+        let (a, b) = (store(), store());
+        let sources = [rec(&a, "the code is QUOTIUM"), rec(&a, "ask at the desk")];
+        let summary = summary_of(&a, &sources, "QUOTIUM at the desk");
+        let ops: Vec<_> = all_ops(&a)
+            .into_iter()
+            .filter(|op| op.op_type != "record" || op.target_rid.as_ref() != Some(&sources[1]))
+            .collect();
+        apply_ops(&b, &ops).unwrap();
+        assert!(b.get(&sources[1]).unwrap().is_none(), "precondition");
+        b.forget(if forget_the_summary {
+            &summary
+        } else {
+            &sources[0]
+        })
+        .unwrap();
+        apply_ops(&a, &all_ops(&b)).unwrap();
+        assert_gone(&a, &["QUOTIUM"]);
+        let cached = a.scoring_cache.read()[&sources[1]]
+            .consolidation_status
+            .clone();
+        // Whoever forgets the summary means the memories behind it.
+        let want = if forget_the_summary {
+            "consolidated"
+        } else {
+            "active"
+        };
+        assert_eq!((&*state(&a, &sources[1]).0, &*cached), (want, want));
+        sync_bidirectional(&a, &b).unwrap();
+        let settled = (all_ops(&a).len(), all_ops(&b).len());
+        sync_bidirectional(&a, &b).unwrap();
+        assert_eq!((all_ops(&a).len(), all_ops(&b).len()), settled);
+    }
+}
+
+fn make_synthesis(db: &YantrikDB, sources: &[String], text: &str, key: &str) -> String {
+    let made = crate::consolidate::record_synthesis(
+        db,
+        sources,
+        text,
+        Some(&vec_seed(3.0, 8)),
+        "asked",
+        "atomic",
+        &empty_meta(),
+        key,
+    )
+    .unwrap();
+    made["consolidated_rid"].as_str().unwrap().to_string()
+}
+
+/// A peer forgets a memory before the summary made from it arrives (#485).
+/// However the ops travel, nobody keeps the text, and it ends.
+#[test]
+fn a_summary_that_arrives_after_the_forget_goes_too() {
+    for (kind, key) in [
+        ("summary", None),
+        ("summary", Some([7; 32])),
+        ("corrected", None),
+        ("nested", None),
+        ("synthesis", None),
+    ] {
+        for order in ["a first", "b first", "reversed", "one by one"] {
+            let what = format!("{kind} {order} encrypted={}", key.is_some());
+            let (a, b) = (store_with(key.as_ref()), store_with(key.as_ref()));
+            let sources = [
+                rec(&a, "the code is QUOTIUM"),
+                rec(&a, "ask at the desk"),
+                rec(&a, "the desk opens at nine"),
+            ];
+            sync_bidirectional(&a, &b).unwrap();
+            let mut made = Vec::new();
+            if kind == "synthesis" {
+                made.push(make_synthesis(
+                    &a,
+                    &sources[..2],
+                    "QUOTIUM at the desk",
+                    "one",
+                ));
+            } else {
+                made.push(summary_of(&a, &sources[..2], "QUOTIUM at the desk"));
+            }
+            if kind == "corrected" {
+                a.correct(&made[0], Some("a desk"), None, None, None, "x")
+                    .unwrap();
+            }
+            if kind == "nested" {
+                let of = [made[0].clone(), sources[2].clone()];
+                made.push(summary_of(&a, &of, "from nine, QUOTIUM"));
+            }
+            b.forget(&sources[0]).unwrap();
+
+            let all = |db: &YantrikDB| all_ops(db);
+            let (from_a, from_b) = (all(&a), all(&b));
+            match order {
+                "a first" => {
+                    apply_ops(&b, &from_a).unwrap();
+                    apply_ops(&a, &from_b).unwrap();
+                }
+                "b first" => {
+                    apply_ops(&a, &from_b).unwrap();
+                    apply_ops(&b, &from_a).unwrap();
+                }
+                "reversed" => {
+                    let turned: Vec<_> = from_a.into_iter().rev().collect();
+                    apply_ops(&b, &turned).unwrap();
+                    apply_ops(&a, &from_b).unwrap();
+                }
+                _ => {
+                    for op in &from_a {
+                        apply_ops(&b, std::slice::from_ref(op)).unwrap();
+                    }
+                    for op in &from_b {
+                        apply_ops(&a, std::slice::from_ref(op)).unwrap();
+                    }
+                }
+            }
+            sync_bidirectional(&a, &b).unwrap();
+            let late = store_with(key.as_ref());
+            sync_bidirectional(&b, &late).unwrap();
+            let settled = (all(&a).len(), all(&b).len());
+            sync_bidirectional(&a, &b).unwrap();
+            assert_eq!((all(&a).len(), all(&b).len()), settled, "{what}: it ends");
+            for db in [&a, &b, &late] {
+                assert_gone(db, &["QUOTIUM"]);
+                for op in all(db) {
+                    assert!(!op.payload.to_string().contains("QUOTIUM"), "{what}");
+                }
+                for rid in &made {
+                    assert_eq!(state(db, rid), ("tombstoned".into(), true), "{what}");
+                }
+                for rid in &sources[1..] {
+                    assert_eq!(state(db, rid), ("active".into(), false), "{what}");
+                    let cached = db.scoring_cache.read()[rid].consolidation_status.clone();
+                    assert_eq!(cached, "active", "{what}: back in recall");
+                    let importance = db.get(rid).unwrap().unwrap().importance;
+                    assert!((importance - 0.9).abs() < 1e-9, "{what}: {importance}");
+                }
+            }
+        }
+    }
+}
+
+/// What 0.32 left: put the state there by hand, then open the store, or let
+/// maintenance find it.
+#[test]
+fn an_open_and_maintenance_clean_what_earlier_versions_kept() {
+    for by_open in [true, false] {
+        let mut s = store();
         let sources = [
             rec(&s, "code QUOTIUM: ask for the blue key"),
-            rec(&s, "the desk is on the first floor, ask for anything blue"),
+            rec(&s, "the desk is upstairs"),
         ];
-        let summary = crate::consolidate::consolidate_cluster(
-            &s,
-            &sources,
-            "code QUOTIUM, first floor",
-            None,
+        let summary = summary_of(&s, &sources, "code QUOTIUM upstairs");
+        s.correct(&summary, Some("the desk moved"), None, None, None, "x")
+            .unwrap();
+        {
+            let conn = s.conn();
+            let tx = conn.unchecked_transaction().unwrap();
+            s.erase_in_tx(&tx, &sources[0], 1.0).unwrap();
+            tx.execute(
+                "UPDATE memories SET consolidation_status = 'tombstoned' WHERE rid = ?1",
+                [&sources[0]],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(state(&s, &summary), ("active".into(), false));
+
+        let mut ops = Vec::new();
+        for _ in 0..2 {
+            if by_open {
+                s.db = YantrikDB::new(":memory:", 8).unwrap();
+                s.db = open(&s.path, None);
+            } else {
+                let config = crate::MaintenanceCycleConfig {
+                    dry_run: ops.is_empty(),
+                    ..Default::default()
+                };
+                let report = s.run_maintenance_cycle(&config).unwrap();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                if ops.is_empty() {
+                    assert_eq!(state(&s, &summary).0, "active", "a dry run");
+                }
+            }
+            ops.push(all_ops(&s).len());
+        }
+        if by_open {
+            assert_eq!(ops[0], ops[1], "the second open has nothing to do");
+        }
+        assert_gone(&s, &["QUOTIUM"]);
+        assert_eq!(state(&s, &summary), ("tombstoned".into(), true));
+        assert_eq!(state(&s, &sources[1]), ("active".into(), false));
+    }
+}
+
+/// A synthesis lists the memories at the bottom, too. So it goes even while
+/// the one in between, which leads to the forgotten memory, is not here.
+#[test]
+fn a_synthesis_goes_before_the_one_it_was_made_from_arrives() {
+    let (a, b) = (store(), store());
+    let sources = [rec(&a, "the code is QUOTIUM"), rec(&a, "ask at the desk")];
+    sync_bidirectional(&a, &b).unwrap();
+    let first = make_synthesis(&a, &sources, "QUOTIUM at the desk", "one");
+    let second = make_synthesis(&a, std::slice::from_ref(&first), "so, QUOTIUM", "two");
+    b.forget(&sources[0]).unwrap();
+    let ops: Vec<_> = all_ops(&a)
+        .into_iter()
+        .filter(|op| op.target_rid.as_ref() != Some(&first))
+        .collect();
+    apply_ops(&b, &ops).unwrap();
+    assert!(b.get(&first).unwrap().is_none(), "precondition: not here");
+    assert_eq!(state(&b, &second), ("tombstoned".into(), true));
+    sync_bidirectional(&a, &b).unwrap();
+    for db in [&a, &b] {
+        assert_gone(db, &["QUOTIUM"]);
+    }
+}
+
+/// A batch that fails after its forget has still applied the forget.
+#[test]
+fn a_batch_that_fails_half_way_still_cleans_up() {
+    let (a, b) = (store(), store());
+    let sources = [rec(&a, "the code is QUOTIUM"), rec(&a, "ask at the desk")];
+    sync_bidirectional(&a, &b).unwrap();
+    let summary = summary_of(&a, &sources, "QUOTIUM at the desk");
+    b.forget(&sources[0]).unwrap();
+    let mut ops = all_ops(&b);
+    let mut broken = ops[0].clone();
+    broken.op_id = "broken".into();
+    ops.push(broken);
+    a.conn()
+        .execute_batch(
+            "CREATE TRIGGER fails BEFORE INSERT ON oplog WHEN NEW.op_id = 'broken'              BEGIN SELECT RAISE(ABORT, 'disk full'); END",
         )
         .unwrap();
-        let summary = summary["consolidated_rid"].as_str().unwrap();
-        s.correct(summary, Some(correction), None, None, None, "moved")
-            .unwrap();
-        s.forget(&sources[0]).unwrap();
-        let m = s.get(summary).unwrap().unwrap();
-        assert_eq!(m.consolidation_status == "active", stays, "{correction}");
-        let other = s.get(&sources[1]).unwrap().unwrap().consolidation_status;
-        assert_eq!(other == "consolidated", stays, "{correction}");
+    assert!(apply_ops(&a, &ops).is_err());
+    assert_eq!(state(&a, &summary), ("tombstoned".into(), true));
+    assert_gone(&a, &["QUOTIUM"]);
+}
+
+/// When the clean-up fails, the batch must not count as done: the same ops
+/// again have to finish it.
+#[test]
+fn a_failed_clean_up_is_reported_and_finished_by_a_retry() {
+    let (a, b) = (store(), store());
+    let sources = [rec(&a, "the code is QUOTIUM"), rec(&a, "ask at the desk")];
+    sync_bidirectional(&a, &b).unwrap();
+    let summary = summary_of(&a, &sources, "QUOTIUM at the desk");
+    b.forget(&sources[0]).unwrap();
+    a.conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fails BEFORE UPDATE ON memories              WHEN NEW.rid = '{summary}' AND NEW.erased_at IS NOT NULL              BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        ))
+        .unwrap();
+    let ops = all_ops(&b);
+    assert!(apply_ops(&a, &ops).is_err());
+    assert_eq!(state(&a, &summary).0, "active", "nothing half done");
+    a.conn().execute_batch("DROP TRIGGER fails").unwrap();
+    assert_eq!(apply_ops(&a, &ops).unwrap().ops_applied, 0);
+    assert_eq!(state(&a, &summary), ("tombstoned".into(), true));
+    assert_eq!(state(&a, &sources[1]), ("active".into(), false));
+    assert_gone(&a, &["QUOTIUM"]);
+}
+
+/// A follower of a single writer erases with ops that its peers accept.
+#[test]
+fn a_follower_of_a_single_writer_can_forget() {
+    let (writer, follower) = (store(), store());
+    for db in [&writer, &follower] {
+        db.set_authoritative_origin(writer.actor_id()).unwrap();
+    }
+    let sources = [
+        rec(&writer, "code QUOTIUM"),
+        rec(&writer, "the desk is upstairs"),
+    ];
+    let summary = summary_of(&writer, &sources, "code QUOTIUM upstairs");
+    sync_bidirectional(&writer, &follower).unwrap();
+    follower.forget(&sources[0]).unwrap();
+    sync_bidirectional(&writer, &follower).unwrap();
+    for db in [&writer, &follower] {
+        assert_gone(db, &["QUOTIUM"]);
+        assert_eq!(state(db, &summary), ("tombstoned".into(), true));
+    }
+}
+
+/// Only an erased source takes the summary along.
+#[test]
+fn a_source_whose_text_was_kept_leaves_the_summary_alone() {
+    let (a, b) = (store(), store());
+    let sources = [rec(&a, "the code is KEEPIUM"), rec(&a, "ask at the desk")];
+    let summary = summary_of(&a, &sources, "KEEPIUM at the desk");
+    a.forget_keep_text(&sources[0], None).unwrap();
+    sync_bidirectional(&a, &b).unwrap();
+    for db in [&a, &b] {
+        assert_eq!(db.erase_what_came_from_erased().unwrap(), 0);
+        assert_eq!(state(db, &summary), ("active".into(), false));
     }
 }
 
@@ -861,7 +1213,7 @@ fn a_store_that_still_has_the_text_cannot_bring_it_back() {
     }
     let forgets: Vec<OplogEntry> = all_ops(&a)
         .into_iter()
-        .filter(|o| o.op_type == "forget")
+        .filter(|o| matches!(&*o.op_type, "forget" | "consolidation_restore"))
         .collect();
     // The forgets first, then every op as it was, in both directions.
     for reversed in [false, true] {
