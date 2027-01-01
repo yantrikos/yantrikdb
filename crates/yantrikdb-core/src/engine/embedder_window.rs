@@ -157,6 +157,15 @@ impl YantrikDB {
         }
     }
 
+    /// Whether the last window probe persisted its result (#317).
+    ///
+    /// `false` after a probe means the detected window lives in this process
+    /// only — the attached embedder declares no `fingerprint`/`digest`
+    /// attribute — and will be lost on the next open.
+    pub fn embedder_window_persisted(&self) -> bool {
+        self.embedder_window_persisted.load(Ordering::Relaxed)
+    }
+
     /// Writes since boot whose text exceeded the detected window — i.e.
     /// records stored with a vector that describes only their head.
     pub fn embedder_truncated_write_count(&self) -> u64 {

@@ -137,6 +137,26 @@ use crate::schema::{
 };
 use crate::types::*;
 
+/// Which identity keys the persisted chunk window (#317/#406).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum EmbedderIdentityOverride {
+    /// Nothing overrides `SearchState.runtime_embedder_digest`.
+    #[default]
+    Engine,
+    /// A caller-attached embedder declared its `fingerprint`/`digest` (and an
+    /// optional `name`). It wins over the engine's own digest: the engine's
+    /// embedder did not embed the caller's vectors.
+    Declared {
+        #[allow(dead_code)] // optional declared name; the window key is the digest
+        name: Option<String>,
+        digest: String,
+    },
+    /// A caller-attached embedder is attached and declares nothing: no key,
+    /// the probe result stays in-process only (never falls back to the
+    /// engine's digest).
+    Undeclared,
+}
+
 /// The YantrikDB cognitive memory engine.
 ///
 /// Thread-safe: all internal state is protected by `Mutex` or `RwLock`.
@@ -181,6 +201,13 @@ pub struct YantrikDB {
     pub(crate) db_path: String,
     pub(crate) hlc: Mutex<HLC>,
     pub(crate) actor_id: String,
+    /// Identity override for the persisted chunk window when a caller-attached
+    /// embedder (Python) is in play (#317/#406). A Python embedder never
+    /// reaches `YantrikDB::set_embedder`, so `SearchState.runtime_embedder_digest`
+    /// still names whatever engine embedder is attached (or is `None`).
+    pub(crate) runtime_embedder_identity: Mutex<EmbedderIdentityOverride>,
+    /// Whether the last `detect_embedder_window()` persisted its result.
+    pub(crate) embedder_window_persisted: std::sync::atomic::AtomicBool,
     pub(crate) scoring_cache: RwLock<HashMap<String, ScoringRow>>,
     // Issue #41 brainstorm-4 §1: standalone `vec_index` field retired.
     // The vector index now lives ONLY inside `search_state` as
@@ -741,6 +768,34 @@ impl YantrikDB {
         }
         self.set_embedder(Box::new(downloaded))?;
         Ok(())
+    }
+
+    /// Record the identity a caller-attached embedder declared, then adopt a
+    /// window already persisted under it (#317/#406).
+    ///
+    /// Called from the PyO3 constructor and from `set_embedder` after the
+    /// object was accepted. While a caller-attached embedder is attached its
+    /// declared identity wins over the engine's `runtime_embedder_digest`: a
+    /// `with_default()` store followed by a Python embedder must not file the
+    /// Python embedder's window under the bundled model's digest.
+    ///
+    /// `digest: None` means "attached, declares nothing": the window stays
+    /// in-process only and is never persisted under the engine's own
+    /// digest. This never writes `meta.embedder_digest` and never touches
+    /// `SearchState.index_embedding` — the window key is chunk geometry, not
+    /// vector provenance (a declared id cannot satisfy pack mounting).
+    pub fn set_runtime_embedder_identity(&self, name: Option<&str>, digest: Option<&str>) {
+        {
+            let mut slot = self.runtime_embedder_identity.lock();
+            *slot = match digest {
+                Some(d) => EmbedderIdentityOverride::Declared {
+                    name: name.map(|s| s.to_string()),
+                    digest: d.to_string(),
+                },
+                None => EmbedderIdentityOverride::Undeclared,
+            };
+        }
+        self.adopt_persisted_window();
     }
 
     /// Create a new YantrikDB instance with an explicit actor_id (for sync tests).
@@ -1886,6 +1941,8 @@ impl YantrikDB {
             db_path: db_path.to_string(),
             hlc: Mutex::new(HLC::new(node_id)),
             actor_id,
+            runtime_embedder_identity: Mutex::new(EmbedderIdentityOverride::Engine),
+            embedder_window_persisted: std::sync::atomic::AtomicBool::new(false),
             scoring_cache: RwLock::new(scoring_cache),
             vec_seq: std::sync::atomic::AtomicU64::new(0),
             pending_op_count: std::sync::atomic::AtomicI64::new(initial_pending),
@@ -3071,6 +3128,9 @@ impl YantrikDB {
         // Legacy slot retired post-#41: all reads now route through
         // search_state. Clear it to catch any latent reader.
         self.embedder = None;
+        // A native embedder replaces any caller-attached override: the window
+        // key is this embedder's own digest again (#317/#406).
+        *self.runtime_embedder_identity.lock() = EmbedderIdentityOverride::Engine;
         // Chunked embeddings: a window probed under THIS embedder in a
         // previous process survives in `meta` — adopt it so chunking
         // does not silently deactivate across restarts. Digest-guarded

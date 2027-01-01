@@ -266,6 +266,28 @@ impl PyYantrikDB {
     }
 }
 
+/// The identity a Python embedder object declares for the persisted chunk
+/// window (#317/#406): the same `fingerprint`/`digest` string attribute
+/// `check_embedder_identity` reads, plus an optional `name`.
+///
+/// No new keyword: the object is the one place a caller names its model.
+fn declared_embedder_identity(
+    py: Python<'_>,
+    embedder: &PyObject,
+) -> (Option<String>, Option<String>) {
+    let digest = ["fingerprint", "digest"].iter().find_map(|attr| {
+        embedder
+            .getattr(py, *attr)
+            .ok()
+            .and_then(|v| v.extract::<String>(py).ok())
+    });
+    let name = embedder
+        .getattr(py, "name")
+        .ok()
+        .and_then(|v| v.extract::<String>(py).ok());
+    (name, digest)
+}
+
 /// A thin proxy exposing execute() and commit() on the underlying connection.
 /// This is needed because Python tests access db._conn.execute(...) directly.
 /// Stores an Arc<YantrikDB> and acquires the connection lock on each call.
@@ -558,6 +580,13 @@ impl PyYantrikDB {
         let mut this = Self::from_engine(inner, None);
         if let Some(emb) = embedder {
             this.check_embedder_identity(py, &emb, allow_unverified_embedder)?;
+            // #317/#406: the constructor is an attach path like set_embedder.
+            // A declared `fingerprint`/`digest` keys the persisted window
+            // (and outranks the engine's own digest while attached).
+            let (name, digest) = declared_embedder_identity(py, &emb);
+            if let Some(inner) = this.inner.as_ref() {
+                inner.set_runtime_embedder_identity(name.as_deref(), digest.as_deref());
+            }
             this.embedder = Some(emb);
         }
         Ok(this)
@@ -803,6 +832,10 @@ impl PyYantrikDB {
         slf.try_borrow()?
             .check_embedder_identity(py, &embedder, allow_unverified_embedder)?;
 
+        // #317/#406: the identity the object declares is what keys the
+        // persisted chunk window. Read it here, outside the mutable borrow.
+        let (declared_name, declared_digest) = declared_embedder_identity(py, &embedder);
+
         // Phase 3, mutable borrow for the store alone — one field
         // assignment, no Python call inside it. The embedder it replaces is
         // dropped after the borrow ends: dropping it can run its __del__,
@@ -821,6 +854,17 @@ impl PyYantrikDB {
                 return Err(PyRuntimeError::new_err("YantrikDB is closed"));
             }
             borrowed.embedder_epoch += 1;
+            // #317/#406: a Python callable has no engine-side digest, so the
+            // declared identity is what keys the persisted window — and while
+            // it is attached it wins over the engine's own digest. A call
+            // without a declaration clears the override and stops persisting
+            // (and resets the window); repeat the attribute on every attach.
+            if let Some(inner) = borrowed.inner.as_ref() {
+                inner.set_runtime_embedder_identity(
+                    declared_name.as_deref(),
+                    declared_digest.as_deref(),
+                );
+            }
             borrowed.embedder.replace(embedder)
         };
         drop(previous);
