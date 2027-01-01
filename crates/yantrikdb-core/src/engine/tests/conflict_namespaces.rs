@@ -57,8 +57,8 @@ fn status(db: &YantrikDB, rid: &str) -> String {
 fn insert_old_conflict(db: &YantrikDB, a: &str, b: &str) {
     db.conn()
         .execute(
-            "INSERT INTO conflicts (conflict_id, conflict_type, priority, status, memory_a,              memory_b, detected_at, detected_by, detection_reason, hlc, origin_actor)              VALUES ('old', 'minor', 'low', 'open', ?1, ?2, 1.0, 'peer', 'x', zeroblob(16), 'peer')",
-            [a, b],
+            "INSERT INTO conflicts (conflict_id, conflict_type, priority, status, memory_a,              memory_b, detected_at, detected_by, detection_reason, hlc, origin_actor)              VALUES ('old', 'minor', 'low', 'open', ?1, ?2, 1.0, 'peer', 'x', zeroblob(16), ?3)",
+            [a, b, db.actor_id()],
         )
         .unwrap();
 }
@@ -336,6 +336,68 @@ fn a_winner_of_another_namespace_is_refused() {
     assert!(matches!(refused, Err(YantrikDbError::InvalidInput(_))));
     assert_eq!(status(&db, &milk), "active");
     assert_eq!(status(&db, &water), "active");
+
+    // ns-a states the text on one side as well, so only the other side tells.
+    db.relate("Alice", "tea", "prefers", 1.0).unwrap();
+    let own = fact(&db, "default", "prefers", "juice");
+    let text = "claim:Alice:prefers:tea";
+    for (a, b, strategy) in [(text, &*own, "keep_b"), (&*own, text, "keep_a")] {
+        forget_old_conflict(&db);
+        insert_old_conflict(&db, a, b);
+        let refused = db.resolve_conflict("old", strategy, Some(&foreign), None, None);
+        assert!(
+            matches!(refused, Err(YantrikDbError::InvalidInput(_))),
+            "{strategy}"
+        );
+    }
+    assert_eq!(status(&db, &own), "active");
+}
+
+/// Subjects and objects can contain ':' like the text that joins them.
+#[test]
+fn a_claim_text_with_colons_is_read_correctly() {
+    for (subject, object) in [
+        ("ct:128", "Initech"),
+        ("a:b:c", "x:y"),
+        ("Ö", "http://h:1/p"),
+    ] {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.relate(subject, object, "runs", 1.0).unwrap();
+        let text = format!("claim:{subject}:runs:{object}");
+        for (namespace, want) in [("default", "open"), ("ns-b", "dismissed")] {
+            insert_old_conflict(&db, &text, &fact(&db, namespace, "runs", "Globex"));
+            crate::scan_conflicts(&db).unwrap();
+            let got = db.get_conflict("old").unwrap().unwrap().status;
+            assert_eq!(got, want, "{text} {namespace}");
+            forget_old_conflict(&db);
+        }
+    }
+}
+
+/// Claims do not sync. A peer that knows the text only from a namespace of its
+/// own must not dismiss the conflict, which would also reach the other store.
+#[test]
+fn a_peer_does_not_judge_a_claim_it_cannot_see() {
+    let a = YantrikDB::new_with_actor(":memory:", 8, "A").unwrap();
+    let b = YantrikDB::new_with_actor(":memory:", 8, "B").unwrap();
+    a.ingest_claim(
+        "Alice", "runs", "Initech", "ns-b", 1, "asserted", None, None, "importer", None, "medium",
+        None, None, None, 1.0,
+    )
+    .unwrap();
+    fact(&a, "ns-b", "runs", "Globex");
+    let found = crate::scan_claim_conflicts(&a, 50).unwrap();
+    assert_eq!(found.len(), 1);
+    fact(&b, "ns-c", "runs", "Initech");
+
+    for _ in 0..2 {
+        crate::distributed::sync::sync_bidirectional(&a, &b).unwrap();
+        crate::scan_conflicts(&b).unwrap();
+    }
+    for db in [&a, &b] {
+        let conflict = db.get_conflict(&found[0].conflict_id).unwrap().unwrap();
+        assert_eq!(conflict.status, "open");
+    }
 }
 
 /// Two peers settle down: one dismissal, one op, and nothing more after it.

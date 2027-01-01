@@ -173,15 +173,16 @@ fn claim_is_only_elsewhere(
     let Some(claim) = side.strip_prefix("claim:") else {
         return Ok(false);
     };
-    let mut stmt = conn.prepare(
-        "SELECT namespace FROM claims WHERE src = ?1 AND src || ':' || rel_type || ':' || dst = ?2",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT namespace FROM claims WHERE src = ?1 AND rel_type = ?2 AND dst = ?3")?;
     let mut elsewhere = false;
-    // A subject can contain ':' itself, so every prefix may be the subject. It
-    // is passed on its own because `src` has an index.
-    for (end, _) in claim.match_indices(':') {
-        let found = stmt.query_map(params![&claim[..end], claim], |row| row.get::<_, String>(0))?;
-        for found in found {
+    // Names can contain ':' themselves, relations do not. So the relation is
+    // between two neighbouring colons, and every such pair is tried.
+    let colons: Vec<usize> = claim.match_indices(':').map(|(at, _)| at).collect();
+    for pair in colons.windows(2) {
+        let (src, dst) = (&claim[..pair[0]], &claim[pair[1] + 1..]);
+        let relation = &claim[pair[0] + 1..pair[1]];
+        for found in stmt.query_map([src, relation, dst], |row| row.get::<_, String>(0))? {
             if found? == namespace {
                 return Ok(false);
             }
@@ -216,15 +217,19 @@ pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usiz
     let ids: Vec<String> = {
         let conn = db.conn();
         // Most conflicts are between two memories of one namespace. Only the
-        // others need the closer look.
+        // others need the closer look. Claims do not sync, so a claim's text
+        // says nothing here about a conflict that another store recorded: that
+        // store has to judge it.
         let mut stmt = conn.prepare(
             "SELECT c.conflict_id, c.memory_a, c.memory_b FROM conflicts c \
              LEFT JOIN memories a ON a.rid = c.memory_a \
              LEFT JOIN memories b ON b.rid = c.memory_b \
              WHERE c.status = 'open' AND c.conflict_type <> 'supersede_merge' \
-               AND (a.namespace = b.namespace) IS NOT 1",
+               AND (a.namespace = b.namespace) IS NOT 1 \
+               AND (c.origin_actor = ?1 \
+                    OR (c.memory_a NOT LIKE 'claim:%' AND c.memory_b NOT LIKE 'claim:%'))",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([db.actor_id()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

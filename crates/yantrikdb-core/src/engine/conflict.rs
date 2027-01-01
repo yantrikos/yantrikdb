@@ -775,7 +775,9 @@ impl YantrikDB {
                 )));
             }
             if let Some(winner) = winner_rid {
-                if crate::conflict::in_different_namespaces(&conn, winner, a)? {
+                if crate::conflict::in_different_namespaces(&conn, winner, a)?
+                    || crate::conflict::in_different_namespaces(&conn, winner, b)?
+                {
                     return Err(YantrikDbError::InvalidInput(format!(
                         "winner {winner} is in another namespace than conflict {conflict_id}"
                     )));

@@ -20,7 +20,9 @@ this file up to date; contributors are welcome to add an entry under
     two sides from different ones;
   - open conflicts between two namespaces are dismissed at the next scan or
     maintenance cycle, and until then they can only be dismissed or resolved
-    with `keep_both`;
+    with `keep_both`. If one side is a claim without a memory, only the store
+    that recorded the conflict dismisses it, and only when no claim of the same
+    content is in the namespace of the other side;
   - `resolve_conflict` refuses a `winner_rid` from another namespace.
 
   A `relate()` edge has no namespace of its own and counts as `default`. So a
