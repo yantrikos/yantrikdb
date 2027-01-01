@@ -155,9 +155,18 @@ impl YantrikDB {
             super::EmbedderIdentityOverride::Engine => {
                 self.search_state.load().runtime_embedder_digest.clone()
             }
-            super::EmbedderIdentityOverride::Declared { digest, .. } => Some(digest.clone()),
+            super::EmbedderIdentityOverride::Declared { digest } => Some(digest.clone()),
             super::EmbedderIdentityOverride::Undeclared => None,
         }
+    }
+
+    /// Whether the attached embedder has an identity that can key a persisted
+    /// window. `false` means the window cannot be persisted at all (no
+    /// declared `fingerprint`/`digest` and no engine digest); the Python
+    /// warning uses this to tell "declares nothing" from "has an identity,
+    /// but the metadata write failed".
+    pub fn has_window_identity(&self) -> bool {
+        self.window_identity().is_some()
     }
 
     /// Persist the probed window so a restart does not silently
@@ -202,6 +211,12 @@ impl YantrikDB {
     pub(crate) fn adopt_persisted_window(&self) {
         // Reset first: from here the window is unknown until proven.
         self.embedder_window_chars.store(0, Ordering::Relaxed);
+        // The flag describes the CURRENT window: it is cleared with the
+        // window, and set again only when adoption or a probe proves the
+        // window is backed by `meta` (review on #410 — after a reopen the
+        // flag stayed false although the window came from the file).
+        self.embedder_window_persisted
+            .store(false, Ordering::Relaxed);
         let Some(current) = self.window_identity() else {
             return;
         };
@@ -225,6 +240,8 @@ impl YantrikDB {
             }
         };
         self.embedder_window_chars.store(value, Ordering::Relaxed);
+        self.embedder_window_persisted
+            .store(true, Ordering::Relaxed);
     }
 
     /// The chunk plan for `text`: byte ranges for windows 1.. when the

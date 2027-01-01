@@ -1024,10 +1024,12 @@ pub struct Stats {
     /// truncation. Text beyond it is stored but never embedded.
     #[serde(default)]
     pub embedder_window_chars: Option<usize>,
-    /// Whether the last window probe persisted its result (#317). `false`
-    /// with `embedder_window_chars: Some(..)` means the window is in-process
-    /// only: the attached embedder declares no `fingerprint`/`digest`, so the
-    /// next open has to re-probe.
+    /// Whether the current window is persisted in the store's `meta` rows
+    /// (#317): true after a probe that saved it and after a reopen that
+    /// adopted it under the same identity. `false` with
+    /// `embedder_window_chars: Some(..)` means the window is in-process only
+    /// — the attached embedder declares no `fingerprint`/`digest`, or the
+    /// metadata write failed — so the next open has to re-probe.
     #[serde(default)]
     pub embedder_window_persisted: bool,
     /// Writes since boot whose text exceeded that window — records

@@ -143,14 +143,10 @@ pub(crate) enum EmbedderIdentityOverride {
     /// Nothing overrides `SearchState.runtime_embedder_digest`.
     #[default]
     Engine,
-    /// A caller-attached embedder declared its `fingerprint`/`digest` (and an
-    /// optional `name`). It wins over the engine's own digest: the engine's
-    /// embedder did not embed the caller's vectors.
-    Declared {
-        #[allow(dead_code)] // optional declared name; the window key is the digest
-        name: Option<String>,
-        digest: String,
-    },
+    /// A caller-attached embedder declared its `fingerprint`/`digest`. It wins
+    /// over the engine's own digest: the engine's embedder did not embed the
+    /// caller's vectors.
+    Declared { digest: String },
     /// A caller-attached embedder is attached and declares nothing: no key,
     /// the probe result stays in-process only (never falls back to the
     /// engine's digest).
@@ -779,17 +775,20 @@ impl YantrikDB {
     /// `with_default()` store followed by a Python embedder must not file the
     /// Python embedder's window under the bundled model's digest.
     ///
-    /// `digest: None` means "attached, declares nothing": the window stays
-    /// in-process only and is never persisted under the engine's own
-    /// digest. This never writes `meta.embedder_digest` and never touches
+    /// `None` — and any empty or whitespace-only string — means "attached,
+    /// declares nothing": the window stays in-process only and is never
+    /// persisted under the engine's own digest. Two different models that both
+    /// carry `fingerprint = ""` must not share one window key.
+    ///
+    /// This never writes `meta.embedder_digest` and never touches
     /// `SearchState.index_embedding` — the window key is chunk geometry, not
     /// vector provenance (a declared id cannot satisfy pack mounting).
-    pub fn set_runtime_embedder_identity(&self, name: Option<&str>, digest: Option<&str>) {
+    pub fn set_runtime_embedder_identity(&self, digest: Option<&str>) {
+        let digest = digest.map(str::trim).filter(|d| !d.is_empty());
         {
             let mut slot = self.runtime_embedder_identity.lock();
             *slot = match digest {
                 Some(d) => EmbedderIdentityOverride::Declared {
-                    name: name.map(|s| s.to_string()),
                     digest: d.to_string(),
                 },
                 None => EmbedderIdentityOverride::Undeclared,

@@ -236,12 +236,7 @@ impl PyYantrikDB {
             return Ok(());
         }
 
-        let declared = ["fingerprint", "digest"].iter().find_map(|attr| {
-            embedder
-                .getattr(py, *attr)
-                .ok()
-                .and_then(|v| v.extract::<String>(py).ok())
-        });
+        let declared = declared_embedder_identity(py, embedder);
 
         match declared {
             Some(fp) if fp == recorded_digest => Ok(()),
@@ -268,24 +263,24 @@ impl PyYantrikDB {
 
 /// The identity a Python embedder object declares for the persisted chunk
 /// window (#317/#406): the same `fingerprint`/`digest` string attribute
-/// `check_embedder_identity` reads, plus an optional `name`.
+/// `check_embedder_identity` reads.
 ///
-/// No new keyword: the object is the one place a caller names its model.
-fn declared_embedder_identity(
-    py: Python<'_>,
-    embedder: &PyObject,
-) -> (Option<String>, Option<String>) {
-    let digest = ["fingerprint", "digest"].iter().find_map(|attr| {
+/// Empty or whitespace-only values count as not declared (review on #410):
+/// two different models that both carry `fingerprint = ""` must not share one
+/// window key, and the second must not inherit the first one's window. A
+/// blank `fingerprint` falls through to `digest`; both blank means the
+/// embedder declares nothing — the probe stays in-process only and the caller
+/// warns. Values are returned trimmed, so `" model-a "` and `"model-a"` are
+/// one identity.
+fn declared_embedder_identity(py: Python<'_>, embedder: &PyObject) -> Option<String> {
+    ["fingerprint", "digest"].iter().find_map(|attr| {
         embedder
             .getattr(py, *attr)
             .ok()
             .and_then(|v| v.extract::<String>(py).ok())
-    });
-    let name = embedder
-        .getattr(py, "name")
-        .ok()
-        .and_then(|v| v.extract::<String>(py).ok());
-    (name, digest)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
 }
 
 /// A thin proxy exposing execute() and commit() on the underlying connection.
@@ -583,9 +578,9 @@ impl PyYantrikDB {
             // #317/#406: the constructor is an attach path like set_embedder.
             // A declared `fingerprint`/`digest` keys the persisted window
             // (and outranks the engine's own digest while attached).
-            let (name, digest) = declared_embedder_identity(py, &emb);
+            let digest = declared_embedder_identity(py, &emb);
             if let Some(inner) = this.inner.as_ref() {
-                inner.set_runtime_embedder_identity(name.as_deref(), digest.as_deref());
+                inner.set_runtime_embedder_identity(digest.as_deref());
             }
             this.embedder = Some(emb);
         }
@@ -834,7 +829,7 @@ impl PyYantrikDB {
 
         // #317/#406: the identity the object declares is what keys the
         // persisted chunk window. Read it here, outside the mutable borrow.
-        let (declared_name, declared_digest) = declared_embedder_identity(py, &embedder);
+        let declared_digest = declared_embedder_identity(py, &embedder);
 
         // Phase 3, mutable borrow for the store alone — one field
         // assignment, no Python call inside it. The embedder it replaces is
@@ -860,10 +855,7 @@ impl PyYantrikDB {
             // without a declaration clears the override and stops persisting
             // (and resets the window); repeat the attribute on every attach.
             if let Some(inner) = borrowed.inner.as_ref() {
-                inner.set_runtime_embedder_identity(
-                    declared_name.as_deref(),
-                    declared_digest.as_deref(),
-                );
+                inner.set_runtime_embedder_identity(declared_digest.as_deref());
             }
             borrowed.embedder.replace(embedder)
         };

@@ -468,26 +468,41 @@ impl PyYantrikDB {
         // raised "No embedder configured" while `has_embedder()` was true, or
         // silently reported the *native* embedder's window.
         let embedder = embedder.as_ref();
-        let (window, persisted) = run_detached(py, db, move |db| {
+        let (window, persisted, has_identity) = run_detached(py, db, move |db| {
             let window = match embedder {
                 Some(emb) => db.detect_embedder_window_with(py_embed(emb))?,
                 None => db.detect_embedder_window()?,
             };
             // #317: a window that was not persisted lives in this process
             // only. Say so — silence here is how chunking "deactivates".
-            Ok((window, db.embedder_window_persisted()))
+            Ok((
+                window,
+                db.embedder_window_persisted(),
+                db.has_window_identity(),
+            ))
         })?;
         if !persisted {
+            // Two different causes, two different directions for the reader
+            // (review on #410): an embedder that declares no identity needs
+            // to set `fingerprint`/`digest`; an embedder whose identity IS
+            // declared but whose metadata write failed must not be told to
+            // set an attribute it already has.
+            let message = if has_identity {
+                "the detected embedder window was NOT persisted: the attached embedder \
+                 has an identity, but the store could not write the window metadata \
+                 (`meta`), so the window is in-process only and the next open has to \
+                 re-probe. Check that the store is writable and not read-only."
+            } else {
+                "the detected embedder window was NOT persisted: the attached embedder \
+                 declares no `fingerprint` or `digest` attribute, so the window is in-process \
+                 only and the next open has to re-probe. Set a stable `fingerprint` (or \
+                 `digest`) string attribute on the embedder object to persist it."
+            };
             PyErr::warn(
                 py,
                 &py.get_type::<pyo3::exceptions::PyUserWarning>(),
-                &std::ffi::CString::new(
-                    "the detected embedder window was NOT persisted: the attached embedder \
-                     declares no `fingerprint` or `digest` attribute, so the window is in-process \
-                     only and the next open has to re-probe. Set a stable `fingerprint` (or \
-                     `digest`) string attribute on the embedder object to persist it.",
-                )
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                &std::ffi::CString::new(message)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
                 0,
             )?;
         }

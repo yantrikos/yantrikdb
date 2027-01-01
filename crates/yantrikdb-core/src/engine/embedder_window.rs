@@ -157,11 +157,15 @@ impl YantrikDB {
         }
     }
 
-    /// Whether the last window probe persisted its result (#317).
+    /// Whether the current window is persisted in the store's `meta` rows
+    /// (#317).
     ///
-    /// `false` after a probe means the detected window lives in this process
-    /// only — the attached embedder declares no `fingerprint`/`digest`
-    /// attribute — and will be lost on the next open.
+    /// Set when a probe persists its result and when a reopen adopts a window
+    /// persisted under the same identity; cleared whenever the window itself
+    /// is reset. `false` with a known window means that window lives in this
+    /// process only and the next open has to re-probe — either the attached
+    /// embedder declares no `fingerprint`/`digest` attribute, or the metadata
+    /// write failed.
     pub fn embedder_window_persisted(&self) -> bool {
         self.embedder_window_persisted.load(Ordering::Relaxed)
     }
