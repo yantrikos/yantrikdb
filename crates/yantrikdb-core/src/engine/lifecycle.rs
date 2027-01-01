@@ -30,6 +30,46 @@ impl Drop for CorrectionEpochGuard<'_> {
     }
 }
 
+/// A memory about to be tombstoned.
+struct Waiting {
+    rid: String,
+    reason: Option<String>,
+    /// To whoever forgets a summary, it is the memories behind it.
+    with_sources: bool,
+    /// A summary or synthesis that goes because one of its sources did. Its
+    /// other sources come back.
+    derived: bool,
+}
+
+impl Waiting {
+    fn new(rid: String, reason: Option<String>) -> Self {
+        Self {
+            rid,
+            reason,
+            with_sources: false,
+            derived: false,
+        }
+    }
+
+    fn derived(rid: String) -> Self {
+        Self {
+            derived: true,
+            ..Self::new(rid, Some("source_forgotten".to_string()))
+        }
+    }
+}
+
+/// What one run of [`YantrikDB::tombstone_all_in_tx`] did.
+#[derive(Default)]
+struct AllTombstoned {
+    gone: Vec<Tombstoned>,
+    erased: Option<super::erase::Erased>,
+    /// Sources that are in recall again.
+    restored: Vec<String>,
+    /// Summaries that went although someone had corrected them.
+    corrected: Vec<String>,
+}
+
 /// What tombstoning one memory changed, for the indexes in memory.
 struct Tombstoned {
     rid: String,
@@ -707,7 +747,12 @@ impl YantrikDB {
         };
 
         self.tombstone_all(
-            vec![(rid.to_string(), reason.map(str::to_string), true)],
+            vec![Waiting {
+                rid: rid.to_string(),
+                reason: reason.map(str::to_string),
+                with_sources: true,
+                derived: false,
+            }],
             namespace,
             ts_micros,
             seq,
@@ -726,7 +771,7 @@ impl YantrikDB {
         };
         let reason = Some(super::settle::CONFLICT_LOST.to_string());
         self.tombstone_all(
-            vec![(rid.to_string(), reason, false)],
+            vec![Waiting::new(rid.to_string(), reason)],
             None,
             (now() * 1_000_000.0) as i64,
             None,
@@ -746,7 +791,9 @@ impl YantrikDB {
         };
 
         self.tombstone_all(
-            rids.iter().map(|rid| (rid.clone(), None, false)).collect(),
+            rids.iter()
+                .map(|rid| Waiting::new(rid.clone(), None))
+                .collect(),
             None,
             (now() * 1_000_000.0) as i64,
             None,
@@ -756,68 +803,56 @@ impl YantrikDB {
         Ok(())
     }
 
-    /// Tombstone these memories and whatever goes with them, each given with
-    /// its reason and whether a summary takes its sources along. `namespace`
-    /// is that of the first. True when the first was live until now. `lost` is
-    /// the conflict that caused it, if one did. The caller holds the
-    /// sync-writer guard.
+    /// Erase summaries and syntheses whose source is erased already, and bring
+    /// their other sources back.
+    pub(crate) fn erase_derived(&self, rids: &[String]) -> Result<()> {
+        let Some(_sync_guard) = self.write_router.try_enter_sync_writer() else {
+            return Err(crate::error::YantrikDbError::ForgetDeferredDuringReembed {
+                rid: rids[0].clone(),
+            });
+        };
+        self.tombstone_all(
+            rids.iter().cloned().map(Waiting::derived).collect(),
+            None,
+            (now() * 1_000_000.0) as i64,
+            None,
+            true,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Tombstone these memories and whatever goes with them. `namespace` is
+    /// that of the first. True when the first was live until now. `lost` is the
+    /// conflict that caused it, if one did. The caller holds the sync-writer
+    /// guard.
     #[allow(clippy::too_many_arguments)]
     fn tombstone_all(
         &self,
-        mut waiting: Vec<(String, Option<String>, bool)>,
+        waiting: Vec<Waiting>,
         namespace: Option<&str>,
         ts_micros: i64,
         seq: Option<u64>,
         erase: bool,
         lost: Option<&super::settle::Lost>,
     ) -> Result<bool> {
-        // Taken from the end.
-        waiting.reverse();
-        // Every durable projection of a forget belongs to one transaction, the
-        // memories forgotten along with this one included. A crash may leave
-        // the in-memory indexes stale until reopen, but SQL can no longer
-        // expose a tombstoned memory with live entity/chunk/link projections,
-        // half an erase, or a forget without its replication intent.
-        let mut gone: Vec<Tombstoned> = Vec::new();
-        let mut erased: Option<super::erase::Erased> = None;
-        let mut restored: Vec<String> = Vec::new();
-        {
+        let AllTombstoned {
+            gone,
+            erased,
+            restored,
+            corrected,
+        } = {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
-            let mut seen = std::collections::HashSet::new();
-            while let Some((rid, reason, with_sources)) = waiting.pop() {
-                if !seen.insert(rid.clone()) {
-                    continue;
-                }
-                // The caller's namespace is for the memory it named.
-                let namespace = namespace.filter(|_| gone.is_empty());
-                let (one, content) = self.tombstone_in_tx(
-                    &tx,
-                    &rid,
-                    namespace,
-                    reason.as_deref(),
-                    ts_micros,
-                    erase,
-                )?;
-                if let Some(content) = content {
-                    // Before the summaries: a forgotten summary takes its
-                    // sources along, so they must not be brought back.
-                    waiting.extend(Self::forgotten_with(&tx, &rid, with_sources)?);
-                    let (summaries, back) = self.dissolve_summaries_of(&tx, &rid, &content)?;
-                    let reason = Some("source_forgotten".to_string());
-                    waiting.extend(summaries.into_iter().map(|s| (s, reason.clone(), false)));
-                    restored.extend(back);
-                    erased.get_or_insert_with(Default::default).merge(content);
-                }
-                if let Some(lost) = lost.filter(|l| l.is_due(one.newly, gone.is_empty())) {
-                    let (with_it, back) = self.settle_around(&tx, &rid, lost)?;
-                    let reason = Some(super::settle::CONFLICT_LOST.to_string());
-                    waiting.extend(with_it.into_iter().map(|r| (r, reason.clone(), false)));
-                    restored.extend(back);
-                }
-                gone.push(one);
-            }
+            let done = self.tombstone_all_in_tx(&tx, waiting, namespace, ts_micros, erase, lost)?;
             tx.commit()?;
+            done
+        };
+        if !corrected.is_empty() {
+            tracing::warn!(
+                summaries = ?corrected,
+                "a forgotten memory took summaries along that someone had corrected"
+            );
         }
 
         // Always emit a delta tombstone so search() filters it out even
@@ -860,25 +895,99 @@ impl YantrikDB {
         Ok(gone[0].newly)
     }
 
-    /// The memories that go with `rid` when it is erased, each with its reason
-    /// and whether its own hidden sources go too.
+    /// The transaction of [`Self::tombstone_all`].
+    ///
+    /// Every durable projection of a forget belongs to one transaction, the
+    /// memories forgotten along with this one included. A crash may leave the
+    /// in-memory indexes stale until reopen, but SQL can no longer expose a
+    /// tombstoned memory with live entity/chunk/link projections, half an
+    /// erase, or a forget without its replication intent.
+    fn tombstone_all_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        mut waiting: Vec<Waiting>,
+        namespace: Option<&str>,
+        ts_micros: i64,
+        erase: bool,
+        lost: Option<&super::settle::Lost>,
+    ) -> Result<AllTombstoned> {
+        // Taken from the end.
+        waiting.reverse();
+        let mut done = AllTombstoned::default();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(next) = waiting.pop() {
+            let rid = next.rid;
+            if !seen.insert(rid.clone()) {
+                continue;
+            }
+            if next.derived {
+                let corrected = tx
+                    .prepare_cached("SELECT 1 FROM record_revisions WHERE rid = ?1")?
+                    .exists([&rid])?;
+                if corrected {
+                    done.corrected.push(rid.clone());
+                }
+                let back = self.bring_back_sources(tx, &rid, &std::collections::HashSet::new())?;
+                done.restored.extend(back);
+            }
+            // The caller's namespace is for the memory it named.
+            let namespace = namespace.filter(|_| done.gone.is_empty());
+            let (one, content) = self.tombstone_in_tx(
+                tx,
+                &rid,
+                namespace,
+                next.reason.as_deref(),
+                ts_micros,
+                erase,
+            )?;
+            if let Some(content) = content {
+                // Before the summaries: a forgotten summary takes its sources
+                // along, so they must not be brought back.
+                waiting.extend(Self::forgotten_with(tx, &rid, next.with_sources)?);
+                let summaries = Self::summaries_of(tx, &rid)?;
+                waiting.extend(summaries.into_iter().map(Waiting::derived));
+                done.erased
+                    .get_or_insert_with(Default::default)
+                    .merge(content);
+            }
+            if let Some(lost) = lost.filter(|l| l.is_due(one.newly, done.gone.is_empty())) {
+                let (with_it, back) = self.settle_around(tx, &rid, lost)?;
+                let reason = Some(super::settle::CONFLICT_LOST.to_string());
+                waiting.extend(with_it.into_iter().map(|r| Waiting::new(r, reason.clone())));
+                done.restored.extend(back);
+            }
+            done.gone.push(one);
+        }
+        Ok(done)
+    }
+
+    /// The memories that go with `rid` when it is erased.
     ///
     /// - Syntheses made from it: they are invalid without it and never served
     ///   again, but still quote it.
     /// - The sources a consolidation hid behind it: to whoever forgets the
     ///   summary, it *is* those memories. Not for a synthesis reached from one
     ///   of its sources, whose other sources nobody asked to forget.
-    #[allow(clippy::type_complexity)]
     fn forgotten_with(
         tx: &rusqlite::Transaction<'_>,
         rid: &str,
         with_sources: bool,
-    ) -> Result<Vec<(String, Option<String>, bool)>> {
+    ) -> Result<Vec<Waiting>> {
         let mut out = Vec::new();
-        let mut add = |sql: &str, reason: &str, with_sources: bool| -> Result<()> {
+        let mut add = |sql: &str, derived: bool| -> Result<()> {
             let mut stmt = tx.prepare_cached(sql)?;
             for row in stmt.query_map(params![rid], |r| r.get(0))? {
-                out.push((row?, Some(reason.to_string()), with_sources));
+                let rid: String = row?;
+                out.push(if derived {
+                    Waiting::derived(rid)
+                } else {
+                    Waiting {
+                        rid,
+                        reason: Some("summary_forgotten".to_string()),
+                        with_sources: true,
+                        derived: false,
+                    }
+                });
             }
             Ok(())
         };
@@ -886,15 +995,13 @@ impl YantrikDB {
             "SELECT DISTINCT d.synthesis_rid FROM synthesis_dependencies d \
              JOIN memories m ON m.rid = d.synthesis_rid \
              WHERE d.source_rid = ?1 AND m.erased_at IS NULL",
-            "source_forgotten",
-            false,
+            true,
         )?;
         if with_sources {
             add(
                 "SELECT rid FROM memories \
                  WHERE consolidated_into = ?1 AND consolidation_status = 'consolidated'",
-                "summary_forgotten",
-                true,
+                false,
             )?;
             // Also sources left behind a summary that lost a conflict because
             // this one has them too, and such a loser itself.
@@ -908,8 +1015,7 @@ impl YantrikDB {
                          AND t.tombstone_reason = 'conflict_lost') \
                      OR (m.consolidation_status = 'tombstoned' \
                          AND m.tombstone_reason = 'conflict_lost'))",
-                "summary_forgotten",
-                true,
+                false,
             )?;
         }
         Ok(out)
@@ -1023,7 +1129,9 @@ impl YantrikDB {
     /// it. It cannot be brought back. The rid stays as an empty tombstone.
     /// Forgetting a consolidated summary also forgets the memories behind it.
     /// Forgetting one of the memories behind a summary erases the summary too,
-    /// which may repeat it, and brings the others back to recall.
+    /// which may repeat it, and brings the others back to recall. That is so
+    /// even if someone had corrected the summary, so a correction worth keeping
+    /// belongs in a memory of its own.
     /// Use [`Self::forget_keep_text`] to only take a memory out of recall.
     ///
     /// Stamped with engine-supplied `now()` — for byte-deterministic
