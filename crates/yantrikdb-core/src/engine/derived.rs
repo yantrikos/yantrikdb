@@ -5,8 +5,19 @@
 //! support_surviving)`. It is strictly read-only — no status transition, no
 //! delete cascade, no min_support policy. A surviving support is a memory row
 //! that still exists and is not tombstoned (`active` or `consolidated`);
-//! missing/mounted-pack targets count as lost. Rows whose derived object is
-//! itself tombstoned or invalidated are dropped.
+//! missing/mounted-pack targets count as lost.
+//!
+//! Rows dropped (maintainer decisions D5/D6, 2026-12-15): a derived object
+//! that is itself tombstoned; an invalidated or `superseded` synthesis; and a
+//! consolidation summary that also has `synthesis_dependencies` rows — it is
+//! reported once, as `synthesis` only (D5). Claims closed by `correct()` are
+//! kept (D6): the claim row still records support history. Patterns have no
+//! dead state — the engine writes only `active` or `stale`, and `stale` is
+//! age-only — so a pattern is reported regardless of status.
+//!
+//! `derived_support` reads the host store only: pack-internal links are not
+//! traversed, and a host link whose target is a pack rid counts as lost
+//! support (the memory row is not in this store).
 //!
 //! Covered classes: `consolidation` (`consolidation_members`), `claim`
 //! (`claims.source_memory_rid`), `pattern` (bounded `pattern_evidence` sample,
@@ -87,8 +98,12 @@ impl YantrikDB {
                      SELECT consolidation_rid FROM consolidation_members
                      WHERE source_rid = ?1
                  )
-                   AND COALESCE(d.consolidation_status, '') NOT IN ('tombstoned', 'invalidated')
-                   AND COALESCE(d.synthesis_state, '') != 'invalidated'
+                   AND COALESCE(d.consolidation_status, '') != 'tombstoned'
+                   AND COALESCE(d.synthesis_state, '') NOT IN ('invalidated', 'superseded')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synthesis_dependencies sd
+                       WHERE sd.synthesis_rid = cm.consolidation_rid
+                   )
                  GROUP BY cm.consolidation_rid",
             )?;
             let mapped = stmt.query_map(params![rid], |r| {
@@ -145,7 +160,6 @@ impl YantrikDB {
                  WHERE pe.pattern_id IN (
                      SELECT pattern_id FROM pattern_evidence WHERE rid = ?1
                  )
-                   AND COALESCE(p.status, '') NOT IN ('tombstoned', 'invalidated')
                  GROUP BY pe.pattern_id",
             )?;
             let mapped = stmt.query_map(params![rid], |r| {
@@ -178,8 +192,8 @@ impl YantrikDB {
                      WHERE namespace = (SELECT namespace FROM memories WHERE rid = ?1)
                        AND source_rid = ?1
                  )
-                   AND COALESCE(d.consolidation_status, '') NOT IN ('tombstoned', 'invalidated')
-                   AND COALESCE(d.synthesis_state, '') != 'invalidated'
+                   AND COALESCE(d.consolidation_status, '') != 'tombstoned'
+                   AND COALESCE(d.synthesis_state, '') NOT IN ('invalidated', 'superseded')
                  GROUP BY sd.synthesis_rid",
             )?;
             let mapped = stmt.query_map(params![rid], |r| {
@@ -212,8 +226,8 @@ impl YantrikDB {
                        SELECT source_rid FROM record_links
                        WHERE target_rid = ?1 AND link_type = 'derived_from'
                    )
-                   AND COALESCE(d.consolidation_status, '') NOT IN ('tombstoned', 'invalidated')
-                   AND COALESCE(d.synthesis_state, '') != 'invalidated'
+                   AND COALESCE(d.consolidation_status, '') != 'tombstoned'
+                   AND COALESCE(d.synthesis_state, '') NOT IN ('invalidated', 'superseded')
                  GROUP BY rl.source_rid",
             )?;
             let mapped = stmt.query_map(params![rid], |r| {
@@ -278,6 +292,7 @@ mod tests {
             Some(&vec![0.2f32; 8]),
         )
         .unwrap();
+        assert!(!out.is_null());
         let summary: String = db
             .conn()
             .query_row(
@@ -295,8 +310,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "active", "summary must stay active");
-        let _ = out;
-        assert!(db.forget(&src_a).unwrap());
+
+        // On current main (since 0.31, #467/#471) forget() of a member
+        // dissolves an uncorrected summary itself — that path cannot leave
+        // a forgotten member inside an active summary any more. The state
+        // this read model still has to report is a member tombstoned while
+        // the summary stays active (other lifecycle paths, legacy stores).
+        db.conn()
+            .execute(
+                "UPDATE memories SET consolidation_status = 'tombstoned' WHERE rid = ?1",
+                params![src_a],
+            )
+            .unwrap();
+
         let oplog_before: i64 = db
             .conn()
             .query_row("SELECT COUNT(*) FROM oplog", [], |r| r.get(0))
@@ -319,8 +345,56 @@ mod tests {
         assert_eq!(cons[0].support_total, 2);
         assert_eq!(
             cons[0].support_surviving, 1,
-            "forgotten member must not count as surviving"
+            "tombstoned member must not count as surviving"
         );
+        // Drop filter (D6): a tombstoned summary leaves the report.
+        assert!(db.forget(&summary).unwrap());
+        let after_summary_forget = db.derived_support(&src_a).unwrap();
+        assert!(
+            after_summary_forget.iter().all(|r| r.derived_id != summary),
+            "tombstoned summary must be dropped"
+        );
+    }
+
+    #[test]
+    fn forget_of_a_member_dissolves_the_summary_on_current_main() {
+        // #467/#471 changed forget(): an uncorrected consolidation summary
+        // that repeats a forgotten member is erased with it, so the member's
+        // traversal reports nothing afterwards. Pinned so a regression to
+        // the old "summary stays active" behaviour is visible.
+        let db = db();
+        let s1 = record(&db, "Source delta fact.");
+        let s2 = record(&db, "Source epsilon fact.");
+        crate::consolidate::consolidate_cluster(
+            &db,
+            &[s1.clone(), s2.clone()],
+            "Summary of delta and epsilon.",
+            Some(&vec![0.2f32; 8]),
+        )
+        .unwrap();
+        let summary: String = db
+            .conn()
+            .query_row(
+                "SELECT consolidated_into FROM memories WHERE rid = ?1",
+                params![s1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(db.forget(&s1).unwrap());
+        let status: String = db
+            .conn()
+            .query_row(
+                "SELECT consolidation_status FROM memories WHERE rid = ?1",
+                params![summary],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            status, "tombstoned",
+            "forget() of a member dissolves the summary (#467/#471)"
+        );
+        let rows = db.derived_support(&s1).unwrap();
+        assert!(rows.iter().all(|r| r.derived_id != summary));
     }
 
     #[test]
@@ -333,15 +407,14 @@ mod tests {
         let db = db();
         let support = record(&db, "Original support record.");
         let derived = record(&db, "Derived record from support.");
-        let _ = db
-            .link(
-                &derived,
-                &crate::types::RecordLink {
-                    target_rid: support.clone(),
-                    link_type: crate::types::LinkType::DerivedFrom,
-                },
-            )
-            .unwrap();
+        db.link(
+            &derived,
+            &crate::types::RecordLink {
+                target_rid: support.clone(),
+                link_type: crate::types::LinkType::DerivedFrom,
+            },
+        )
+        .unwrap();
         let rows = db.derived_support(&support).unwrap();
         let links: Vec<_> = rows
             .iter()
@@ -363,6 +436,14 @@ mod tests {
             "traversal must still report a link to a forgotten support"
         );
         assert_eq!(links[0].support_surviving, 0);
+        // Drop filter: a tombstoned derived record leaves the report.
+        assert!(db.forget(&derived).unwrap());
+        let gone = db.derived_support(&support).unwrap();
+        assert!(
+            gone.iter()
+                .all(|r| r.class != DerivedSupportClass::DerivedLink),
+            "tombstoned derived record must be dropped"
+        );
     }
     #[test]
     fn claim_class_counts_surviving_support_and_drops_tombstoned_claims() {
@@ -409,18 +490,20 @@ mod tests {
     }
 
     #[test]
-    fn pattern_class_counts_evidence_sample_and_drops_non_active_patterns() {
+    fn pattern_class_counts_evidence_sample_and_reports_stale_patterns_too() {
         let db = db();
         let s1 = record(&db, "Pattern support one.");
         let s2 = record(&db, "Pattern support two.");
         let s3 = record(&db, "Pattern support three.");
         let ctrl_s = record(&db, "Pattern control support.");
+        // The engine writes only 'active' or 'stale' to patterns.status, and
+        // 'stale' is age-only — not a dead state. Both stay reported.
         db.conn()
             .execute(
                 "INSERT INTO patterns (pattern_id, pattern_type, status, confidence, description, \
              first_seen, last_confirmed, hlc, origin_actor) \
              VALUES ('p-one', 't', 'active', 0.8, 'd', 1.0, 1.0, X'00', 'test'), \
-                    ('p-tomb', 't', 'tombstoned', 0.8, 'd', 1.0, 1.0, X'00', 'test'), \
+                    ('p-stale', 't', 'stale', 0.8, 'd', 1.0, 1.0, X'00', 'test'), \
                     ('p-ctrl', 't', 'active', 0.8, 'd', 1.0, 1.0, X'00', 'test')",
                 [],
             )
@@ -428,7 +511,7 @@ mod tests {
         db.conn()
             .execute(
                 "INSERT INTO pattern_evidence (pattern_id, rid) VALUES \
-             ('p-one', ?1), ('p-one', ?2), ('p-one', ?3), ('p-tomb', ?1), ('p-ctrl', ?4)",
+             ('p-one', ?1), ('p-one', ?2), ('p-one', ?3), ('p-stale', ?1), ('p-ctrl', ?4)",
                 params![s1, s2, s3, ctrl_s],
             )
             .unwrap();
@@ -437,22 +520,17 @@ mod tests {
             .iter()
             .filter(|r| r.class == DerivedSupportClass::Pattern)
             .collect();
-        assert_eq!(pats.len(), 1, "tombstoned pattern is dropped");
-        assert_eq!(
-            (
-                pats[0].derived_id.as_str(),
-                pats[0].support_total,
-                pats[0].support_surviving
-            ),
-            ("p-one", 3, 3)
-        );
+        assert_eq!(pats.len(), 2, "active and stale patterns are both reported");
+        let one = pats.iter().find(|r| r.derived_id == "p-one").unwrap();
+        assert_eq!((one.support_total, one.support_surviving), (3, 3));
+        let stale = pats.iter().find(|r| r.derived_id == "p-stale").unwrap();
+        assert_eq!((stale.support_total, stale.support_surviving), (1, 1));
         assert!(db.forget(&s1).unwrap());
         let rows = db.derived_support(&s1).unwrap();
-        let pats: Vec<_> = rows
-            .iter()
-            .filter(|r| r.class == DerivedSupportClass::Pattern)
-            .collect();
-        assert_eq!((pats[0].support_total, pats[0].support_surviving), (3, 2));
+        let one = rows.iter().find(|r| r.derived_id == "p-one").unwrap();
+        assert_eq!((one.support_total, one.support_surviving), (3, 2));
+        let stale = rows.iter().find(|r| r.derived_id == "p-stale").unwrap();
+        assert_eq!((stale.support_total, stale.support_surviving), (1, 0));
         let ctrl = db.derived_support(&ctrl_s).unwrap();
         let ctrl: Vec<_> = ctrl
             .iter()
@@ -469,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_class_counts_direct_and_flattened_and_drops_invalidated() {
+    fn synthesis_class_counts_direct_and_flattened_and_drops_invalidated_or_superseded() {
         let db = db();
         let s1 = record(&db, "Synthesis support one.");
         let s2 = record(&db, "Synthesis support two.");
@@ -500,13 +578,26 @@ mod tests {
             ),
             (syn.as_str(), 3, 3)
         );
-        assert!(db.forget(&s1).unwrap());
+        // A support row tombstoned while the synthesis is still active
+        // counts as lost (surviving, not total).
+        db.conn()
+            .execute(
+                "UPDATE memories SET consolidation_status = 'tombstoned' WHERE rid = ?1",
+                params![s1],
+            )
+            .unwrap();
         let rows = db.derived_support(&s1).unwrap();
         let syns: Vec<_> = rows
             .iter()
             .filter(|r| r.class == DerivedSupportClass::Synthesis)
             .collect();
         assert_eq!((syns[0].support_total, syns[0].support_surviving), (3, 2));
+        db.conn()
+            .execute(
+                "UPDATE memories SET consolidation_status = 'active' WHERE rid = ?1",
+                params![s1],
+            )
+            .unwrap();
         // Invalidate the derived synthesis: its row is dropped.
         db.conn()
             .execute(
@@ -516,6 +607,27 @@ mod tests {
             .unwrap();
         let rows = db.derived_support(&s2).unwrap();
         assert!(rows.iter().all(|r| r.derived_id != syn));
+        // Superseded synthesis: dropped as well (D6).
+        let syn_sup = record(&db, "Superseded synthesis memory.");
+        db.conn()
+            .execute(
+                "INSERT INTO synthesis_dependencies \
+             (synthesis_rid, source_rid, source_revision_num, namespace, is_direct) \
+             VALUES (?1, ?2, 0, 'default', 1)",
+                params![syn_sup, s2],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE memories SET synthesis_state = 'superseded' WHERE rid = ?1",
+                params![syn_sup],
+            )
+            .unwrap();
+        let rows = db.derived_support(&s2).unwrap();
+        assert!(
+            rows.iter().all(|r| r.derived_id != syn_sup),
+            "superseded synthesis must be dropped"
+        );
         let ctrl = db.derived_support(&ctrl_s).unwrap();
         let ctrl: Vec<_> = ctrl
             .iter()
@@ -529,5 +641,39 @@ mod tests {
             ),
             (syn_ctrl.as_str(), 1, 1)
         );
+        // Current main (#467/#471): forget() of a source also tombstones the
+        // synthesis made from it, so the report drops it.
+        assert!(db.forget(&s1).unwrap());
+        let rows = db.derived_support(&s1).unwrap();
+        assert!(
+            rows.iter().all(|r| r.derived_id != syn),
+            "a synthesis tombstoned with its source is dropped"
+        );
+    }
+
+    #[test]
+    fn synthesis_written_through_record_synthesis_is_reported_once_as_synthesis() {
+        let db = db();
+        let s1 = record(&db, "Record synthesis support one.");
+        let s2 = record(&db, "Record synthesis support two.");
+        let out = crate::consolidate::record_synthesis(
+            &db,
+            &[s1.clone(), s2.clone()],
+            "A synthesis resting on the two supports.",
+            Some(&vec![0.3f32; 8]),
+            "topic",
+            "rollup",
+            &serde_json::json!({"generator": "test-v1"}),
+            "synth:derived-support-once",
+        )
+        .unwrap();
+        let syn = out["consolidated_rid"].as_str().unwrap().to_string();
+        // record_synthesis writes both consolidation_members and
+        // synthesis_dependencies; D5 says report it once, as synthesis only.
+        let rows = db.derived_support(&s1).unwrap();
+        let mine: Vec<_> = rows.iter().filter(|r| r.derived_id == syn).collect();
+        assert_eq!(mine.len(), 1, "the synthesis summary must be reported once");
+        assert_eq!(mine[0].class, DerivedSupportClass::Synthesis);
+        assert_eq!((mine[0].support_total, mine[0].support_surviving), (2, 2));
     }
 }

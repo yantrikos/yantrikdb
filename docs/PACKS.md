@@ -413,10 +413,9 @@ The read-only `derived_support(rid)` traversal now exists (#88): it reports
 `consolidation`, `claim`, `pattern`, `synthesis` and `derived_link` rows with
 `(derived_id, support_total, support_surviving)`. It is a report only — nothing
 in the delete path calls it, and unmount still leaves host conclusions in place.
-Inside a signed pack, `derived_from` and `dependencies` edges survive; a pack
-carrying `derived_from` with a local `source_rid` is the only cross-memory link
-that should be relied on. Surface the report at unmount: *"3 of your conclusions
-cite this pack."*
+It reads the host store only: pack-internal links are not traversed, and a host
+link whose target is a pack rid counts as lost support. Surface the report at
+unmount: *"3 of your conclusions cite this pack."*
 
 ### G6 — Graph expansion stays host-only in v0.1.
 
