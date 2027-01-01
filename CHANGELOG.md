@@ -33,6 +33,18 @@ this file up to date; contributors are welcome to add an entry under
 - The scan that ends an older fact when a newer one replaces it (`valid_to`)
   also ended the same fact in other namespaces.
 - Dismissing a conflict that is not open writes nothing to the replication log.
+- **`forget()` left the text in some summaries (#485, #487).** A summary or
+  synthesis made from a forgotten memory now always goes, and its other sources
+  come back:
+  - also when it was made on another store that had not heard of the forget yet.
+    Before, every store kept it, with the text;
+  - also when someone had corrected it. Before, a corrected summary stayed if it
+    no longer repeated the memory, but its history, its operations and the file
+    still held the first text. **What the correction said goes with it**, so
+    record a correction that is worth keeping as a memory of its own before you
+    forget one of the sources.
+
+  The first open erases what earlier versions left behind.
 
 ## 0.32.0 — 2027-01-01
 

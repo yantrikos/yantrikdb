@@ -276,6 +276,13 @@ impl YantrikDB {
             }
         }
 
+        // #485: put off by a reembed, or cut short.
+        if !config.dry_run {
+            if let Err(e) = self.erase_what_came_from_erased() {
+                report.errors.push(format!("erase: {e}"));
+            }
+        }
+
         // #467: an erase that a reader kept from emptying the WAL file.
         if self
             .erase_wal_pending

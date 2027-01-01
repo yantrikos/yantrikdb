@@ -818,6 +818,19 @@ impl YantrikDB {
                  it is tried again at the next open, and stats() shows what is left"
             );
         }
+        // #485, #487: also what a sync that was cut short left.
+        match db.erase_what_came_from_erased() {
+            Ok(0) => {}
+            Ok(summaries) => tracing::warn!(
+                summaries,
+                "erased summaries that could still repeat a forgotten memory (#485, #487)"
+            ),
+            Err(e) => tracing::error!(
+                error = %e,
+                "could not erase summaries of forgotten memories (#485, #487); \
+                 it is tried again at the next sync, maintenance cycle and open"
+            ),
+        }
         // A crash between an erase and its checkpoint leaves the old pages in
         // the WAL file.
         db.truncate_wal();
