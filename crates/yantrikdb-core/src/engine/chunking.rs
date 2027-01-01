@@ -39,6 +39,16 @@ pub(crate) const META_WINDOW_DIGEST: &str = "embedder_window_digest";
 /// is geometry 1.
 pub(crate) const META_CHUNK_GEOMETRY: &str = "chunk_geometry_version";
 
+/// The window the stored chunk rows were minted at, when a caller chose it.
+///
+/// `snippet.rs` recomputes window ranges from the text and indexes them by the
+/// stored ordinal, so the ranges must be built with the SAME window the chunks
+/// were embedded with. The embedder's truncation window is the default, but a
+/// caller-chosen geometry is smaller — without this key a chunk minted at 200
+/// would be located with a 7,473-character window and its snippet would point at
+/// the wrong region, silently.
+pub(crate) const META_CHUNK_WINDOW: &str = "chunk_window_chars";
+
 /// The geometry `chunk::chunk_ranges` mints today.
 ///
 /// - 1: a record that needs more than `MAX_CHUNKS` windows keeps the
@@ -178,6 +188,22 @@ impl YantrikDB {
     pub(crate) fn adopt_persisted_window(&self) {
         // Reset first: from here the window is unknown until proven.
         self.embedder_window_chars.store(0, Ordering::Relaxed);
+        // The chunk geometry is independent of the embedder: it is a caller's
+        // choice, read by the write path and by the snippet locator. Restored
+        // BEFORE the fingerprint check, because a Python embedder without a
+        // declared identity has no digest and used to return here -- leaving the
+        // geometry unloaded while the rows stayed (silent misalignment).
+        {
+            let conn = self.conn.lock();
+            if let Some(w) = Self::get_meta(&conn, META_CHUNK_WINDOW)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|w| *w > 0)
+            {
+                self.chunk_window_chars.store(w, Ordering::Relaxed);
+            }
+        }
         let state = self.search_state.load();
         let Some(current) = state.runtime_embedder_digest.clone() else {
             return;
@@ -210,7 +236,10 @@ impl YantrikDB {
     /// when chunking does not apply (no window known, text fits, or
     /// geometry yields nothing).
     pub(crate) fn chunk_plan(&self, text: &str) -> Option<Vec<(usize, usize)>> {
-        plan_ranges(text, self.known_window()?)
+        // The geometry the stored rows were minted at, not the embedder's window:
+        // a record written after a geometry switch must land in the same windows
+        // the snippet path will later recompute.
+        plan_ranges(text, self.chunk_geometry_window()?)
     }
 
     /// The window used for snippet-span geometry (engine/snippet.rs):
@@ -218,6 +247,21 @@ impl YantrikDB {
     /// default. Snippets only need "a screenful of the right region",
     /// so an unprobed install still gets useful spans.
     pub(crate) fn snippet_window(&self) -> usize {
+        // A stored chunk geometry wins: `snippet.rs` indexes into the ranges
+        // built with this window, so it must match what the chunks were minted
+        // with, not what the embedder could have taken.
+        if let Some(w) = self.chunk_geometry_window() {
+            return w;
+        }
+        // Atom still 0: this process never attached an embedder, so
+        // `adopt_persisted_window` never ran -- but the rows may exist from a
+        // previous process that DID chunk at a chosen geometry. The read path
+        // holds no connection lock here (verified at both call sites), so the
+        // stored key is safe to read; without this fallback the ordinals would
+        // be located with DEFAULT_SNIPPET_WINDOW and point at other text.
+        if let Some(w) = self.chunk_geometry_window_from_meta() {
+            return w;
+        }
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => super::snippet::DEFAULT_SNIPPET_WINDOW,
             n => n,
@@ -298,8 +342,62 @@ impl YantrikDB {
     /// Idempotent: records that already have chunk rows are skipped, so
     /// an interrupted run continues where it stopped. Returns
     /// `(records_chunked, chunk_vectors_written)`.
-    pub fn rechunk_long_records(&self) -> Result<(usize, usize)> {
+    /// Backfill chunks at a caller-chosen geometry instead of the detected window.
+    ///
+    /// The native path only chunks text longer than the embedder's truncation
+    /// window (`plan_ranges` returns `None` below it), which on a corpus of short
+    /// records means almost nothing is chunked — 413 of 112,983 rows in a
+    /// measured store. A smaller geometry lets those records carry window
+    /// vectors too, using the *same* chunk infrastructure (chunk_key, the
+    /// reservation table) rather than a second index.
+    ///
+    /// `chunk_window` is clamped to the detected window: a chunk longer than
+    /// what the embedder can see would be truncated, and its tail would be
+    /// exactly as unreachable as before — the bug this geometry is meant to
+    /// address, reintroduced through the back door.
+    pub fn rechunk_long_records_at(&self, chunk_window: usize) -> Result<(usize, usize)> {
+        if chunk_window == 0 {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk_long_records_at: chunk_window must be >= 1".to_string(),
+            ));
+        }
+        // No window means no probe ran and no identity was declared: a caller
+        // asking for a geometry would get "success, nothing done", with no key and
+        // no rows. Refuse instead of reporting an outcome that did not happen.
         let Some(window) = self.known_window() else {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk at a chosen geometry needs the embedder's window first: \
+                 run detect_embedder_window() (or declare an embedder identity)"
+                    .to_string(),
+            ));
+        };
+        let effective = chunk_window.min(window);
+        let state = self.search_state.load_full();
+        let embedder = state
+            .embedder
+            .as_ref()
+            .ok_or(crate::error::YantrikDbError::NoEmbedder)?
+            .clone();
+        let generation = state.generation;
+        let dim = state.dim();
+        drop(state);
+        self.rechunk_with(effective, dim, generation, |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| {
+                    embedder
+                        .embed(text)
+                        .map_err(|e| crate::error::YantrikDbError::Inference(e.to_string()))
+                })
+                .collect()
+        })
+    }
+
+    pub fn rechunk_long_records(&self) -> Result<(usize, usize)> {
+        // The stored geometry, not the embedder's window: after a caller chose a
+        // smaller one, the default path must keep it rather than mint a second
+        // geometry into the same table.
+        let Some(window) = self.chunk_geometry_window() else {
             return Ok((0, 0));
         };
         let state = self.search_state.load_full();
@@ -345,7 +443,7 @@ impl YantrikDB {
     where
         F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
     {
-        let Some(window) = self.known_window() else {
+        let Some(window) = self.chunk_geometry_window() else {
             return Ok((0, 0));
         };
         let state = self.search_state.load_full();
@@ -355,12 +453,173 @@ impl YantrikDB {
         self.rechunk_with(window, dim, generation, embed)
     }
 
+    /// Record the geometry chunks are minted at, purging rows minted under a
+    /// different one.
+    ///
+    /// Ordinals stay in range across a window change while pointing at other
+    /// text, so a mixed-geometry store cannot be detected per row — the whole
+    /// set goes. Returns `true` if the geometry changed and rows were dropped.
+    fn commit_chunk_window(&self, window: usize) -> Result<bool> {
+        let stored = {
+            let conn = self.conn.lock();
+            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
+        };
+        // A store chunked before this key existed has rows minted at the
+        // embedder's truncation window — that is the geometry `stored = None`
+        // stands for. Treating it as "no geometry yet" would stamp the new
+        // window onto legacy rows and locate their ordinals with the wrong one.
+        let previous = stored
+            .as_deref()
+            .and_then(|v| v.parse::<usize>().ok())
+            .or_else(|| self.known_window());
+        let changed = match previous {
+            Some(prev) if prev == window => {
+                {
+                    let conn = self.conn.lock();
+                    // Not best-effort, unlike the window probe: a geometry that
+                    // is used but not recorded is exactly the silent misalignment
+                    // this function exists to prevent.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                }
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                false
+            }
+            Some(_) => {
+                // Tombstone every chunk key BEFORE the rows go. `rebuild_vec_index`
+                // can fail (IndexRebuildDeferredDuringReembed); by then the delete
+                // and the new key are durable, so without tombstones the live index
+                // would serve orphan `{rid}#c{idx}` keys until the next restart.
+                // Ordering mirrors `purge_chunks`.
+                {
+                    let seq = self
+                        .vec_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    let keys: Vec<(String, i64)> = {
+                        let conn = self.conn.lock();
+                        let mut stmt = conn.prepare("SELECT rid, chunk_idx FROM memory_chunks")?;
+                        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        rows.collect::<std::result::Result<_, _>>()?
+                    };
+                    let index = self.search_state.load();
+                    for (rid, idx) in &keys {
+                        index
+                            .vec_index
+                            .tombstone(&crate::vector::chunk::chunk_key(rid, *idx as usize), seq);
+                    }
+                }
+                // One transaction: either the rows are gone and the new geometry
+                // is stamped, or neither happened. A half-applied switch would
+                // leave rows whose ordinals get located with the wrong window.
+                //
+                // The guard is scoped: `rebuild_vec_index` takes the same
+                // connection lock, and holding it across the call deadlocks the
+                // engine against itself (measured 13.12.: the chunking test hung
+                // at 0 % CPU for over a minute).
+                {
+                    let conn = self.conn.lock();
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute("DELETE FROM memory_chunks", [])?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                    tx.commit()?;
+                }
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                // The live vector index still holds the deleted `{rid}#c{idx}`
+                // keys; a rebuild is the one operation that makes index and table
+                // agree again. Without it a search returns orphans until the next
+                // process restart.
+                self.rebuild_vec_index()?;
+                true
+            }
+            None => {
+                // No window known at all: no chunk rows can exist, so this only
+                // records the choice.
+                {
+                    let conn = self.conn.lock();
+                    // Not best-effort, unlike the window probe: a geometry that
+                    // is used but not recorded is exactly the silent misalignment
+                    // this function exists to prevent.
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![META_CHUNK_WINDOW, window.to_string()],
+                    )?;
+                }
+                self.chunk_window_chars.store(window, Ordering::Relaxed);
+                false
+            }
+        };
+        Ok(changed)
+    }
+
+    /// The recorded geometry, read from `meta`. Takes the connection lock, so it
+    /// is for read-path callers only (never the write path, which already holds it).
+    fn chunk_geometry_window_from_meta(&self) -> Option<usize> {
+        let stored = {
+            let conn = self.conn.lock();
+            Self::get_meta(&conn, META_CHUNK_WINDOW).ok().flatten()
+        };
+        stored
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|w| *w > 0)
+    }
+
+    /// The window the stored chunks were minted at: the caller-chosen geometry
+    /// when one is recorded, else the embedder's truncation window.
+    pub(crate) fn chunk_geometry_window(&self) -> Option<usize> {
+        // Never the connection lock: the write path calls this while holding it.
+        match self.chunk_window_chars.load(Ordering::Relaxed) {
+            0 => self.known_window(),
+            n => Some(n),
+        }
+    }
+
     /// The probed window, when chunking applies at all.
     pub(crate) fn known_window(&self) -> Option<usize> {
         match self.embedder_window_chars.load(Ordering::Relaxed) {
             0 | NO_TRUNCATION => None,
             n => Some(n),
         }
+    }
+
+    /// [`Self::rechunk_long_records_with_batch`] at a caller-chosen geometry,
+    /// clamped to the detected window (see [`Self::rechunk_long_records_at`]).
+    /// The Python binding needs this form because a Python-side embedder embeds
+    /// the windows itself (#273).
+    pub fn rechunk_long_records_with_batch_at<F>(
+        &self,
+        chunk_window: usize,
+        embed: F,
+    ) -> Result<(usize, usize)>
+    where
+        F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
+    {
+        if chunk_window == 0 {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk_long_records_with_batch_at: chunk_window must be >= 1".to_string(),
+            ));
+        }
+        // No window means no probe ran and no identity was declared: a caller
+        // asking for a geometry would get "success, nothing done", with no key and
+        // no rows. Refuse instead of reporting an outcome that did not happen.
+        let Some(window) = self.known_window() else {
+            return Err(crate::error::YantrikDbError::InvalidInput(
+                "rechunk at a chosen geometry needs the embedder's window first: \
+                 run detect_embedder_window() (or declare an embedder identity)"
+                    .to_string(),
+            ));
+        };
+        let effective = chunk_window.min(window);
+        let state = self.search_state.load_full();
+        let generation = state.generation;
+        let dim = state.dim();
+        drop(state);
+        self.rechunk_with(effective, dim, generation, embed)
     }
 
     fn rechunk_with<F>(
@@ -376,6 +635,11 @@ impl YantrikDB {
         // One backfill at a time (see `rechunk_lock`): a second caller waits,
         // then finds the records the first one chunked already done.
         let _serial = self.rechunk_lock.lock();
+        // The geometry is committed UNDER the same lock that serialises minting.
+        // Two callers switching geometry concurrently would otherwise interleave
+        // (A stamps 200, B stamps 300 and purges, A mints at 200) and leave rows
+        // whose ordinals belong to a window the store no longer records.
+        self.commit_chunk_window(window)?;
         // Candidates: active + hot + vectored, no chunk rows yet. Text
         // length cannot be filtered in SQL (it may be encrypted), so
         // every candidate is read and measured client-side.
