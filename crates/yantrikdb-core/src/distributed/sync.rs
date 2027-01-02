@@ -821,4 +821,485 @@ mod tests {
         assert!(!b_patterns.is_empty());
         assert!(b_patterns[0].description.contains("Alice"));
     }
+
+    #[test]
+    fn test_concurrent_supersedes_records_and_resolves_supersede_merge() {
+        use crate::types::{LinkType, RecordLink, RecordStatus};
+
+        let a = YantrikDB::new_with_actor(":memory:", 8, "peer-A").unwrap();
+        let b = YantrikDB::new_with_actor(":memory:", 8, "peer-B").unwrap();
+
+        // Shared predecessor created on A and replicated to B.
+        let old = a
+            .record(
+                "deploy target is staging",
+                "semantic",
+                0.7,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(1.0, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        sync_bidirectional(&a, &b).unwrap();
+
+        // Both peers concurrently supersede the same predecessor with different successors.
+        let succ_a = a
+            .record(
+                "deploy target is prod-east",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(2.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        a.link(
+            &succ_a,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        let succ_b = b
+            .record(
+                "deploy target is prod-west",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(3.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        b.link(
+            &succ_b,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        // Bidirectional sync surfaces the deterministic structural conflict on both peers.
+        sync_bidirectional(&a, &b).unwrap();
+
+        let a_conflicts = a
+            .get_conflicts(Some("open"), Some("supersede_merge"), None, None, None, 50)
+            .unwrap();
+        let b_conflicts = b
+            .get_conflicts(Some("open"), Some("supersede_merge"), None, None, None, 50)
+            .unwrap();
+        assert_eq!(
+            a_conflicts.len(),
+            1,
+            "peer A must record the open supersede_merge conflict"
+        );
+        assert_eq!(
+            b_conflicts.len(),
+            1,
+            "peer B must record the open supersede_merge conflict"
+        );
+        assert_eq!(a_conflicts[0].conflict_id, b_conflicts[0].conflict_id);
+        assert_eq!(a_conflicts[0].memory_a, b_conflicts[0].memory_a);
+        assert_eq!(a_conflicts[0].memory_b, b_conflicts[0].memory_b);
+        assert_eq!(a_conflicts[0].priority, "high");
+        assert_eq!(a_conflicts[0].detected_by, "structural");
+
+        // Verify NOT NULL replication metadata columns (hlc, origin_actor) are populated on both peers.
+        for (label, peer) in [("A", &a), ("B", &b)] {
+            let (hlc, origin_actor): (Vec<u8>, String) = peer
+                .conn()
+                .query_row(
+                    "SELECT hlc, origin_actor FROM conflicts WHERE conflict_id = ?1",
+                    rusqlite::params![&a_conflicts[0].conflict_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(!hlc.is_empty(), "peer {label}: hlc must be populated");
+            assert!(
+                !origin_actor.is_empty(),
+                "peer {label}: origin_actor must be populated"
+            );
+            assert!(
+                peer.verify_chains().unwrap().is_clean(),
+                "peer {label}: supersedes graph must remain clean"
+            );
+        }
+
+        // Resolve on peer A by choosing the fold loser (memory_b) to verify re-selection
+        // flips selection_state without tombstoning either successor memory.
+        let conflict = &a_conflicts[0];
+        let chosen_winner = conflict.memory_b.clone();
+        let other_successor = conflict.memory_a.clone();
+        let outcome = a
+            .resolve_conflict(
+                &conflict.conflict_id,
+                "keep_b",
+                None,
+                None,
+                Some("prefer prod-west over fold winner"),
+            )
+            .unwrap();
+        assert_eq!(outcome.conflict_id, conflict.conflict_id);
+        assert_eq!(outcome.strategy, "keep_b");
+        assert_eq!(outcome.winner_rid.as_deref(), Some(chosen_winner.as_str()));
+        assert!(!outcome.loser_tombstoned);
+        assert!(outcome.new_memory_rid.is_none());
+
+        // Propagate the resolution to peer B and check full convergence.
+        sync_bidirectional(&a, &b).unwrap();
+
+        let edge_state = |db: &YantrikDB, src: &str| -> String {
+            db.conn()
+                .query_row(
+                    "SELECT selection_state FROM record_links \
+                     WHERE source_rid = ?1 AND target_rid = ?2 AND link_type = 'supersedes'",
+                    rusqlite::params![src, &old],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        for (label, peer) in [("A", &a), ("B", &b)] {
+            let resolved = peer
+                .get_conflict(&conflict.conflict_id)
+                .unwrap()
+                .expect("resolved conflict row present");
+            assert_eq!(
+                resolved.status, "resolved",
+                "peer {label}: conflict resolved"
+            );
+            assert_eq!(
+                resolved.winner_rid.as_deref(),
+                Some(chosen_winner.as_str()),
+                "peer {label}: winner_rid matches"
+            );
+            assert_eq!(
+                peer.get(&chosen_winner)
+                    .unwrap()
+                    .unwrap()
+                    .consolidation_status,
+                "active",
+                "peer {label}: chosen successor stays active"
+            );
+            assert_eq!(
+                peer.get(&other_successor)
+                    .unwrap()
+                    .unwrap()
+                    .consolidation_status,
+                "active",
+                "peer {label}: non-selected successor must NOT be tombstoned"
+            );
+            assert_eq!(
+                edge_state(peer, &chosen_winner),
+                "selected",
+                "peer {label}: chosen edge is selected"
+            );
+            assert_eq!(
+                edge_state(peer, &other_successor),
+                "rejected_conflict",
+                "peer {label}: other edge is rejected_conflict"
+            );
+            assert_eq!(
+                peer.resolve_current(&old).unwrap(),
+                (chosen_winner.clone(), RecordStatus::Active),
+                "peer {label}: resolve_current walks to chosen winner"
+            );
+            assert!(
+                peer.verify_chains().unwrap().is_clean(),
+                "peer {label}: supersedes graph remains clean after resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn test_supersede_merge_resolve_helper_guards_and_out_of_order_convergence() {
+        use crate::replication::{apply_ops, extract_ops_since};
+        use crate::types::{LinkType, RecordLink, RecordStatus};
+
+        let a = YantrikDB::new_with_actor(":memory:", 8, "peer-A").unwrap();
+        let b = YantrikDB::new_with_actor(":memory:", 8, "peer-B").unwrap();
+
+        let old = a
+            .record(
+                "fact v1",
+                "semantic",
+                0.7,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(1.0, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        sync_bidirectional(&a, &b).unwrap();
+
+        let succ_a = a
+            .record(
+                "fact v2a",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(2.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        a.link(
+            &succ_a,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        let succ_b = b
+            .record(
+                "fact v2b",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(3.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        b.link(
+            &succ_b,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        let unrelated = a
+            .record(
+                "unrelated memory",
+                "semantic",
+                0.5,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(4.0, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+
+        sync_bidirectional(&a, &b).unwrap();
+
+        let conflict = a
+            .get_conflicts(Some("open"), Some("supersede_merge"), None, None, None, 50)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("open supersede_merge conflict");
+
+        // Unsafe / invalid strategies and non-candidate winners must be refused.
+        assert!(matches!(
+            a.resolve_conflict(
+                &conflict.conflict_id,
+                "merge",
+                None,
+                Some("merged text"),
+                None
+            ),
+            Err(YantrikDbError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            a.reclassify_conflict(&conflict.conflict_id, "minor"),
+            Err(YantrikDbError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            a.resolve_supersede_merge(&conflict.conflict_id, &unrelated, None),
+            Err(YantrikDbError::InvalidInput(_))
+        ));
+
+        // Resolve via dedicated structural helper choosing the fold loser (memory_b).
+        let chosen = conflict.memory_b.clone();
+        let outcome = a
+            .resolve_supersede_merge(&conflict.conflict_id, &chosen, Some("selected via helper"))
+            .unwrap();
+        assert_eq!(outcome.winner_rid.as_deref(), Some(chosen.as_str()));
+        assert!(!outcome.loser_tombstoned);
+
+        // Apply all ops from A onto a fresh replica C in reverse order so
+        // `conflict_resolve` arrives before the `link` ops that surface the conflict.
+        let mut reversed_ops = extract_ops_since(&a.conn(), None, None, None, 1000).unwrap();
+        reversed_ops.reverse();
+        let c = YantrikDB::new_with_actor(":memory:", 8, "peer-C").unwrap();
+        apply_ops(&c, &reversed_ops).unwrap();
+
+        let resolved = c
+            .get_conflict(&conflict.conflict_id)
+            .unwrap()
+            .expect("conflict materialized on out-of-order replica");
+        assert_eq!(resolved.status, "resolved");
+        assert_eq!(resolved.winner_rid.as_deref(), Some(chosen.as_str()));
+        assert_eq!(
+            c.resolve_current(&old).unwrap(),
+            (chosen.clone(), RecordStatus::Active)
+        );
+        assert!(c.verify_chains().unwrap().is_clean());
+        assert_eq!(
+            c.get(&succ_a).unwrap().unwrap().consolidation_status,
+            "active"
+        );
+        assert_eq!(
+            c.get(&succ_b).unwrap().unwrap().consolidation_status,
+            "active"
+        );
+    }
+
+    #[test]
+    fn test_supersede_merge_keep_both_preserves_chain_and_memories() {
+        use crate::types::{LinkType, RecordLink};
+
+        let a = YantrikDB::new_with_actor(":memory:", 8, "peer-A").unwrap();
+        let b = YantrikDB::new_with_actor(":memory:", 8, "peer-B").unwrap();
+
+        let old = a
+            .record(
+                "config v1",
+                "semantic",
+                0.7,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(1.0, 8),
+                "default",
+                0.8,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        sync_bidirectional(&a, &b).unwrap();
+
+        let succ_a = a
+            .record(
+                "config v2a",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(2.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        a.link(
+            &succ_a,
+            &RecordLink {
+                target_rid: old.clone(),
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        let succ_b = b
+            .record(
+                "config v2b",
+                "semantic",
+                0.8,
+                0.0,
+                604800.0,
+                &empty_meta(),
+                &vec_seed(3.0, 8),
+                "default",
+                0.9,
+                "general",
+                "user",
+                None,
+            )
+            .unwrap();
+        b.link(
+            &succ_b,
+            &RecordLink {
+                target_rid: old,
+                link_type: LinkType::Supersedes,
+            },
+        )
+        .unwrap();
+
+        sync_bidirectional(&a, &b).unwrap();
+
+        let conflict = a
+            .get_conflicts(Some("open"), Some("supersede_merge"), None, None, None, 50)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("open supersede_merge conflict");
+
+        let outcome = a
+            .resolve_conflict(
+                &conflict.conflict_id,
+                "keep_both",
+                None,
+                None,
+                Some("keep both successors active"),
+            )
+            .unwrap();
+        assert_eq!(outcome.strategy, "keep_both");
+        assert!(outcome.winner_rid.is_none());
+        assert!(!outcome.loser_tombstoned);
+
+        sync_bidirectional(&a, &b).unwrap();
+
+        for peer in [&a, &b] {
+            let resolved = peer.get_conflict(&conflict.conflict_id).unwrap().unwrap();
+            assert_eq!(resolved.status, "resolved");
+            assert_eq!(
+                peer.get(&succ_a).unwrap().unwrap().consolidation_status,
+                "active"
+            );
+            assert_eq!(
+                peer.get(&succ_b).unwrap().unwrap().consolidation_status,
+                "active"
+            );
+            assert!(peer.verify_chains().unwrap().is_clean());
+        }
+    }
 }

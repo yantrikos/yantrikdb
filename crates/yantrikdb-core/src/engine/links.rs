@@ -892,6 +892,123 @@ impl YantrikDB {
         Ok(SupersedesFold { winner, losers })
     }
 
+    /// Structural `supersede_merge` resolution helper: atomically demotes all
+    /// active non-retracted `supersedes` candidates targeting `target_rid` to
+    /// `rejected_conflict`, verifies that selecting `winner_source_rid` keeps
+    /// the selected supersedes graph acyclic, and promotes the edge
+    /// `(winner_source_rid -> target_rid)` to `selected`.
+    ///
+    /// Caller holds `conn` inside a savepoint/transaction so a cycle or missing
+    /// candidate rolls back cleanly.
+    pub(crate) fn select_supersedes_candidate(
+        conn: &rusqlite::Connection,
+        target_rid: &str,
+        winner_source_rid: &str,
+    ) -> Result<()> {
+        let candidate_exists: bool = conn.query_row(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM record_links \
+                 WHERE source_rid = ?1 AND target_rid = ?2 \
+                   AND link_type = 'supersedes' \
+                   AND status = 'active' \
+                   AND selection_state IN ('selected', 'rejected_conflict') \
+             )",
+            params![winner_source_rid, target_rid],
+            |r| r.get(0),
+        )?;
+        if !candidate_exists {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "no active supersedes candidate edge from {winner_source_rid} to {target_rid}"
+            )));
+        }
+
+        // Demote all candidates for this target first so the cycle check runs
+        // against the rest of the selected graph without self-interference.
+        conn.execute(
+            "UPDATE record_links SET selection_state = 'rejected_conflict' \
+             WHERE target_rid = ?1 AND link_type = 'supersedes' \
+               AND status = 'active' AND selection_state IN ('selected', 'rejected_conflict')",
+            params![target_rid],
+        )?;
+
+        match Self::supersedes_walk_reaches(conn, target_rid, winner_source_rid)? {
+            WalkOutcome::NotReached => {}
+            WalkOutcome::Reached => {
+                return Err(YantrikDbError::SupersedeCycle {
+                    source_rid: winner_source_rid.to_string(),
+                    target_rid: target_rid.to_string(),
+                });
+            }
+            WalkOutcome::CapHit => {
+                return Err(YantrikDbError::ChainTraversalLimit {
+                    start_rid: target_rid.to_string(),
+                    limit: CHAIN_WALK_CAP,
+                });
+            }
+        }
+
+        conn.execute(
+            "UPDATE record_links SET selection_state = 'selected' \
+             WHERE source_rid = ?1 AND target_rid = ?2 \
+               AND link_type = 'supersedes' \
+               AND status = 'active' AND selection_state = 'rejected_conflict'",
+            params![winner_source_rid, target_rid],
+        )?;
+
+        Ok(())
+    }
+
+    /// Replication sibling of [`Self::select_supersedes_candidate`]: if the
+    /// resolved candidate edge `(winner_source_rid -> target_rid)` is already
+    /// present and active, select it (demoting other candidates on `target_rid`
+    /// to `rejected_conflict`). If the edge has not arrived yet, no-op cleanly;
+    /// `materialize_op` replays held `conflict_resolve` ops once the `link` op
+    /// lands.
+    pub(crate) fn apply_supersede_merge_selection_if_present(
+        conn: &rusqlite::Connection,
+        target_rid: &str,
+        winner_source_rid: &str,
+    ) -> Result<()> {
+        let candidate_exists: bool = conn.query_row(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM record_links \
+                 WHERE source_rid = ?1 AND target_rid = ?2 \
+                   AND link_type = 'supersedes' \
+                   AND status = 'active' \
+                   AND selection_state IN ('selected', 'rejected_conflict') \
+             )",
+            params![winner_source_rid, target_rid],
+            |r| r.get(0),
+        )?;
+        if !candidate_exists {
+            return Ok(());
+        }
+
+        conn.execute(
+            "UPDATE record_links SET selection_state = 'rejected_conflict' \
+             WHERE target_rid = ?1 AND link_type = 'supersedes' \
+               AND status = 'active' AND selection_state IN ('selected', 'rejected_conflict')",
+            params![target_rid],
+        )?;
+
+        if matches!(
+            Self::supersedes_walk_reaches(conn, target_rid, winner_source_rid)?,
+            WalkOutcome::NotReached
+        ) {
+            conn.execute(
+                "UPDATE record_links SET selection_state = 'selected' \
+                 WHERE source_rid = ?1 AND target_rid = ?2 \
+                   AND link_type = 'supersedes' \
+                   AND status = 'active' AND selection_state = 'rejected_conflict'",
+                params![winner_source_rid, target_rid],
+            )?;
+        } else {
+            Self::refold_supersedes_target(conn, target_rid)?;
+        }
+
+        Ok(())
+    }
+
     /// Remove a single link. Returns `true` if a row was affected.
     ///
     /// Unlike `forget()` (which marks links broken for audit), explicit

@@ -507,6 +507,25 @@ fn materialize_op(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                     }
                 }
             }
+            if op.payload["link_type"].as_str() == Some("supersedes") {
+                if let Some(target_rid) = op.payload["target_rid"].as_str() {
+                    let open_ids: Vec<String> = {
+                        let conn = db.conn();
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT conflict_id FROM conflicts \
+                             WHERE conflict_type = 'supersede_merge' AND status = 'open' \
+                               AND json_extract(detection_reason, '$.predecessor') = ?1",
+                        )?;
+                        let rows = stmt.query_map(params![target_rid], |r| r.get(0))?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    for cid in open_ids {
+                        for later in held_ops(db, &cid, &["conflict_resolve"])? {
+                            materialize_one(db, &later)?;
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -847,9 +866,12 @@ fn materialize_one(db: &YantrikDB, op: &OplogEntry) -> Result<()> {
                 &op.payload,
                 &op.origin_actor,
             )?;
-            // If keep_a or keep_b, remove the loser from cache + vec index
+            // If keep_a or keep_b (and not a structural supersede_merge resolution),
+            // remove the loser from cache + vec index
             let strategy = op.payload["strategy"].as_str().unwrap_or("");
-            if strategy == "keep_a" || strategy == "keep_b" {
+            let is_supersede_merge =
+                op.payload["conflict_type"].as_str() == Some("supersede_merge");
+            if !is_supersede_merge && (strategy == "keep_a" || strategy == "keep_b") {
                 if let Some(loser) = op.payload["loser_rid"].as_str() {
                     // Conflict-loser suppression is a delete too — same
                     // cutover hazard as the replicated forget above, and a
@@ -1857,6 +1879,18 @@ fn materialize_conflict_resolve(
         "resolved"
     };
 
+    let is_supersede_merge = payload["conflict_type"].as_str() == Some("supersede_merge")
+        || conn
+            .query_row(
+                "SELECT conflict_type = 'supersede_merge' FROM conflicts WHERE conflict_id = ?1",
+                params![conflict_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+    let sp = crate::engine::savepoint::SavepointGuard::new(conn, "materialize_conflict_resolve")?;
+
     conn.execute(
         "UPDATE conflicts SET
          status = ?1,
@@ -1876,6 +1910,38 @@ fn materialize_conflict_resolve(
             conflict_id,
         ],
     )?;
+
+    if is_supersede_merge {
+        if status == "resolved" {
+            if let Some(winner_rid) = payload["winner_rid"].as_str() {
+                let predecessor_from_row: Option<String> =
+                    if payload["predecessor_rid"].as_str().is_none() {
+                        conn.query_row(
+                            "SELECT json_extract(detection_reason, '$.predecessor') \
+                             FROM conflicts WHERE conflict_id = ?1",
+                            params![conflict_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten()
+                    } else {
+                        None
+                    };
+                let predecessor = payload["predecessor_rid"]
+                    .as_str()
+                    .or(predecessor_from_row.as_deref());
+                if let Some(predecessor_rid) = predecessor {
+                    crate::engine::YantrikDB::apply_supersede_merge_selection_if_present(
+                        conn,
+                        predecessor_rid,
+                        winner_rid,
+                    )?;
+                }
+            }
+        }
+        sp.release()?;
+        return Ok(());
+    }
 
     // If strategy is keep_a or keep_b, tombstone the loser
     let strategy = payload["strategy"].as_str().unwrap_or("");
@@ -1910,6 +1976,7 @@ fn materialize_conflict_resolve(
         }
     }
 
+    sp.release()?;
     Ok(())
 }
 
@@ -2020,13 +2087,21 @@ fn materialize_link(
                 "selected_edge": winner_edge,
             })
             .to_string();
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO conflicts \
                  (conflict_id, conflict_type, priority, status, memory_a, memory_b, \
-                  detected_at, detected_by, detection_reason) \
-                 VALUES (?1, 'supersede_merge', 'high', 'open', ?2, ?3, ?4, 'structural', ?5)",
-                params![conflict_id, winner_src, loser_src, created_at, reason],
-            );
+                  detected_at, detected_by, detection_reason, hlc, origin_actor) \
+                 VALUES (?1, 'supersede_merge', 'high', 'open', ?2, ?3, ?4, 'structural', ?5, ?6, ?7)",
+                params![
+                    conflict_id,
+                    winner_src,
+                    loser_src,
+                    created_at,
+                    reason,
+                    hlc,
+                    source_actor,
+                ],
+            )?;
         }
     }
 

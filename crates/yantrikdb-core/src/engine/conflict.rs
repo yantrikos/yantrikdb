@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::error::{Result, YantrikDbError};
 use crate::types::*;
@@ -726,6 +726,13 @@ impl YantrikDB {
     ///   - keep_both: mark resolved, keep both memories
     ///   - merge: create new memory (new_text required), tombstone both
     ///
+    /// For structural `supersede_merge` conflicts (concurrent `supersedes`
+    /// successors of one predecessor), `keep_a`, `keep_b`, `keep_both`, and
+    /// `supersede_select` route through the structural resolver: neither
+    /// memory is tombstoned, the chosen candidate edge becomes `selected` (with
+    /// cycle checking) while other candidates stay `rejected_conflict`, and a
+    /// single replayable `conflict_resolve` op is emitted.
+    ///
     /// A conflict between two namespaces takes only keep_both.
     pub fn resolve_conflict(
         &self,
@@ -746,21 +753,18 @@ impl YantrikDB {
             )));
         }
 
-        // v0.10 Phase 0: structural supersede_merge conflicts (concurrent
-        // successors of one record, surfaced by the replication fold) must
-        // NOT go through the generic keep_a/keep_b/merge resolver — it can
-        // tombstone a memory, and both candidate edges are durable
-        // structural state that a re-selection must be able to recompute.
-        // The dedicated structural resolver (atomically re-select one
-        // candidate, reject the other, emit one replayable resolution op)
-        // ships with v0.10 Item 1.
+        // Structural supersede_merge conflicts (concurrent successors of one
+        // record, surfaced by the replication fold) must NOT go through the
+        // generic keep_a/keep_b/merge path that tombstones a memory. Dispatch
+        // them to the dedicated structural resolver (atomically re-select one
+        // candidate edge, reject the others, emit one replayable resolution op).
         if conflict.conflict_type == "supersede_merge" {
-            return Err(YantrikDbError::InvalidInput(format!(
-                "conflict {conflict_id} is structural (supersede_merge: concurrent \
-                 successors of one record) and cannot be resolved with generic \
-                 keep_a/keep_b/merge strategies; use the structural supersedes \
-                 resolver (v0.10)"
-            )));
+            return self.resolve_supersede_merge_conflict(
+                &conflict,
+                strategy,
+                winner_rid,
+                resolution_note,
+            );
         }
 
         // #483: one namespace must not delete a memory of another.
@@ -959,6 +963,221 @@ impl YantrikDB {
         })
     }
 
+    /// Resolve a structural `supersede_merge` conflict by selecting which
+    /// concurrent successor keeps the active `selected` `supersedes` edge to
+    /// the shared predecessor.
+    ///
+    /// Neither candidate memory is tombstoned: both remain active, the chosen
+    /// candidate's edge becomes `selected`, the other candidate edge(s) remain
+    /// durably retained as `rejected_conflict`, and one replayable
+    /// `conflict_resolve` op is emitted.
+    pub fn resolve_supersede_merge(
+        &self,
+        conflict_id: &str,
+        winner_rid: &str,
+        resolution_note: Option<&str>,
+    ) -> Result<ConflictResolutionResult> {
+        let conflict = self
+            .get_conflict(conflict_id)?
+            .ok_or_else(|| YantrikDbError::NotFound(format!("conflict: {}", conflict_id)))?;
+
+        if conflict.conflict_type != "supersede_merge" {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "conflict {conflict_id} has type '{}', expected 'supersede_merge'",
+                conflict.conflict_type
+            )));
+        }
+
+        let strategy = if winner_rid == conflict.memory_a {
+            "keep_a"
+        } else if winner_rid == conflict.memory_b {
+            "keep_b"
+        } else {
+            "supersede_select"
+        };
+
+        self.resolve_conflict(
+            conflict_id,
+            strategy,
+            Some(winner_rid),
+            None,
+            resolution_note,
+        )
+    }
+
+    fn resolve_supersede_merge_conflict(
+        &self,
+        conflict: &Conflict,
+        strategy: &str,
+        winner_rid: Option<&str>,
+        resolution_note: Option<&str>,
+    ) -> Result<ConflictResolutionResult> {
+        let conflict_id = &conflict.conflict_id;
+
+        let predecessor_from_reason: Option<String> =
+            serde_json::from_str::<serde_json::Value>(&conflict.detection_reason)
+                .ok()
+                .and_then(|v| {
+                    v.get("predecessor")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                });
+
+        let chosen_winner: Option<String> = match strategy {
+            "keep_a" => Some(winner_rid.unwrap_or(&conflict.memory_a).to_string()),
+            "keep_b" => Some(winner_rid.unwrap_or(&conflict.memory_b).to_string()),
+            "supersede_select" => {
+                let w = winner_rid.ok_or_else(|| {
+                    YantrikDbError::InvalidInput(format!(
+                        "conflict {conflict_id}: strategy 'supersede_select' requires winner_rid"
+                    ))
+                })?;
+                Some(w.to_string())
+            }
+            "keep_both" => None,
+            "merge" => {
+                return Err(YantrikDbError::InvalidInput(format!(
+                    "conflict {conflict_id} is structural (supersede_merge: concurrent \
+                     successors of one record) and cannot use 'merge'; use 'keep_a', \
+                     'keep_b', 'keep_both', or 'supersede_select'"
+                )));
+            }
+            _ => {
+                return Err(YantrikDbError::InvalidInput(format!(
+                    "unknown resolution strategy for supersede_merge conflict {conflict_id}: {strategy}"
+                )));
+            }
+        };
+
+        let ts = now();
+        let actor_id = self.actor_id.clone();
+        let applied_generation: i64 = self.search_state.load().generation as i64;
+
+        let conn = self.conn();
+        let predecessor_rid = match predecessor_from_reason {
+            Some(p) => p,
+            None => conn
+                .query_row(
+                    "SELECT a.target_rid \
+                     FROM record_links a \
+                     JOIN record_links b ON a.target_rid = b.target_rid \
+                     WHERE a.source_rid = ?1 AND b.source_rid = ?2 \
+                       AND a.link_type = 'supersedes' AND b.link_type = 'supersedes' \
+                       AND a.status = 'active' AND b.status = 'active' \
+                     LIMIT 1",
+                    params![conflict.memory_a, conflict.memory_b],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|_| {
+                    YantrikDbError::InvalidInput(format!(
+                        "conflict {conflict_id} is missing predecessor metadata and active candidate edges"
+                    ))
+                })?,
+        };
+
+        if let Some(ref w) = chosen_winner {
+            let mut allowed_sources = vec![conflict.memory_a.clone(), conflict.memory_b.clone()];
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&conflict.detection_reason) {
+                if let Some(edges) = val.get("edges").and_then(|e| e.as_array()) {
+                    for eid in edges.iter().filter_map(|e| e.as_str()) {
+                        if let Some(src) = conn
+                            .query_row(
+                                "SELECT source_rid FROM record_links WHERE link_id = ?1",
+                                params![eid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                        {
+                            if !allowed_sources.contains(&src) {
+                                allowed_sources.push(src);
+                            }
+                        }
+                    }
+                }
+            }
+            if !allowed_sources.iter().any(|s| s == w) {
+                return Err(YantrikDbError::InvalidInput(format!(
+                    "winner {w} is not a candidate successor in supersede_merge conflict {conflict_id}"
+                )));
+            }
+        }
+
+        let sp = crate::engine::savepoint::SavepointGuard::new(&conn, "resolve_supersede_merge")?;
+
+        if let Some(ref w) = chosen_winner {
+            Self::select_supersedes_candidate(&conn, &predecessor_rid, w)?;
+        } else {
+            let has_selected: bool = conn.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM record_links \
+                     WHERE target_rid = ?1 AND link_type = 'supersedes' \
+                       AND status = 'active' AND selection_state = 'selected' \
+                 )",
+                params![predecessor_rid],
+                |r| r.get(0),
+            )?;
+            if !has_selected {
+                Self::refold_supersedes_target(&conn, &predecessor_rid)?;
+            }
+        }
+
+        let updated = conn.execute(
+            "UPDATE conflicts SET \
+             status = 'resolved', \
+             resolved_at = ?1, \
+             resolved_by = ?2, \
+             strategy = ?3, \
+             winner_rid = ?4, \
+             resolution_note = ?5 \
+             WHERE conflict_id = ?6 AND status = 'open'",
+            params![
+                ts,
+                actor_id,
+                strategy,
+                chosen_winner,
+                resolution_note,
+                conflict_id,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(YantrikDbError::SyncError(format!(
+                "conflict {conflict_id} is no longer open"
+            )));
+        }
+
+        self.log_op_in_tx(
+            &conn,
+            "conflict_resolve",
+            Some(conflict_id),
+            &serde_json::json!({
+                "conflict_id": conflict_id,
+                "conflict_type": "supersede_merge",
+                "predecessor_rid": predecessor_rid,
+                "strategy": strategy,
+                "winner_rid": chosen_winner,
+                "loser_rid": serde_json::Value::Null,
+                "new_text": serde_json::Value::Null,
+                "resolution_note": resolution_note,
+                "resolved_at": ts,
+                "resolved_by": actor_id,
+            }),
+            None,
+            None,
+            applied_generation,
+            None,
+        )?;
+
+        sp.release()?;
+
+        Ok(ConflictResolutionResult {
+            conflict_id: conflict_id.clone(),
+            strategy: strategy.to_string(),
+            winner_rid: chosen_winner,
+            loser_tombstoned: false,
+            new_memory_rid: None,
+        })
+    }
+
     // ── Substitution category APIs (V14) ──
 
     /// Reclassify a conflict and learn from the diff tokens.
@@ -975,6 +1194,12 @@ impl YantrikDB {
         let conflict = self
             .get_conflict(conflict_id)?
             .ok_or_else(|| YantrikDbError::NotFound(format!("conflict: {}", conflict_id)))?;
+
+        if conflict.conflict_type == "supersede_merge" {
+            return Err(YantrikDbError::InvalidInput(format!(
+                "conflict {conflict_id} is structural (supersede_merge) and cannot be reclassified"
+            )));
+        }
 
         let old_type = conflict.conflict_type.clone();
 
