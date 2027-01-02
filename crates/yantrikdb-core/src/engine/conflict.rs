@@ -602,7 +602,7 @@ impl YantrikDB {
             ..Default::default()
         };
         if !dry_run {
-            crate::conflict::dismiss_conflicts_across_namespaces(self)?;
+            crate::conflict::dismiss_conflicts_across_namespaces(self, None)?;
         }
         let open = self.get_conflicts(Some("open"), None, None, None, None, 10_000)?;
         report.open_before = open.len();

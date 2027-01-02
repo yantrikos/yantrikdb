@@ -10,6 +10,48 @@ use super::{now, YantrikDB};
 /// call on large stores; recent memories are processed first.
 const ATTR_CLAIM_SCAN_LIMIT: usize = 500;
 
+/// One step in the life of a trigger.
+struct TriggerStep {
+    status: &'static str,
+    time_column: &'static str,
+    /// The states it can be taken from, as an SQL list.
+    from: &'static str,
+    op: &'static str,
+    /// What the op calls the time.
+    time_key: &'static str,
+}
+
+impl TriggerStep {
+    const DELIVER: Self = Self {
+        status: "delivered",
+        time_column: "delivered_at",
+        from: "'pending'",
+        op: "trigger_deliver",
+        time_key: "delivered_at",
+    };
+    const ACKNOWLEDGE: Self = Self {
+        status: "acknowledged",
+        time_column: "acknowledged_at",
+        from: "'delivered'",
+        op: "trigger_ack",
+        time_key: "acknowledged_at",
+    };
+    const ACT: Self = Self {
+        status: "acted",
+        time_column: "acted_at",
+        from: "'delivered', 'acknowledged'",
+        op: "trigger_act",
+        time_key: "acted_at",
+    };
+    const DISMISS: Self = Self {
+        status: "dismissed",
+        time_column: "acted_at",
+        from: "'pending', 'delivered', 'acknowledged'",
+        op: "trigger_dismiss",
+        time_key: "dismissed_at",
+    };
+}
+
 impl YantrikDB {
     // ── Cognition loop (V3) ──
 
@@ -24,17 +66,23 @@ impl YantrikDB {
     /// re-running across `think()` calls does not multiply claims. Returns the
     /// number of `(subject, value)` claims ingested this pass. Best-effort per
     /// memory: a single malformed claim is skipped, not propagated.
-    pub(crate) fn ingest_attribute_claims(&self, max_memories: usize) -> Result<usize> {
+    pub(crate) fn ingest_attribute_claims(
+        &self,
+        namespace: Option<&str>,
+        max_memories: usize,
+    ) -> Result<usize> {
         // Snapshot (rid, text, namespace) under the conn lock, then release it
         // BEFORE calling ingest_claim (which acquires the conn lock itself).
         let rows: Vec<(String, String, String)> = {
             let conn = self.conn();
-            let mut stmt = conn.prepare(
+            let scope = crate::conflict::and_namespace(namespace, "namespace = ?2");
+            let mut stmt = conn.prepare(&format!(
                 "SELECT rid, text, namespace FROM memories \
-                 WHERE consolidation_status = 'active' \
-                 ORDER BY created_at DESC LIMIT ?1",
-            )?;
-            let mapped = stmt.query_map(params![max_memories as i64], |r| {
+                 WHERE consolidation_status = 'active'{scope} \
+                 ORDER BY created_at DESC LIMIT ?1"
+            ))?;
+            let args = crate::conflict::with_namespace(&[&max_memories], &namespace);
+            let mapped = stmt.query_map(&*args, |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -79,15 +127,20 @@ impl YantrikDB {
     /// consolidation, and pattern mining. Returns a prioritized list of triggers
     /// and summary of actions taken.
     ///
-    /// Note: `config.consolidation_namespace` scopes the consolidation phase
-    /// **only** (together with its `min_active_memories` gate and scan cursor);
-    /// every other phase stays store-wide.
+    /// Two options limit it to one namespace: `config.consolidation_namespace`
+    /// the consolidation (with its `min_active_memories` gate and scan cursor),
+    /// `config.scan_namespace` the conflict scans and the trigger checks, and
+    /// then no patterns are mined. The other phases are store-wide.
     #[tracing::instrument(skip(self, config))]
     pub fn think(&self, config: &ThinkConfig) -> Result<ThinkResult> {
         let start = crate::time::Instant::now();
         let ts = now();
         let consolidation_ns = config
             .consolidation_namespace
+            .as_deref()
+            .map(super::record::normalize_namespace);
+        let scan_ns = config
+            .scan_namespace
             .as_deref()
             .map(super::record::normalize_namespace);
 
@@ -175,8 +228,9 @@ impl YantrikDB {
         }
         run_check!(
             "decay",
-            crate::triggers::check_decay_triggers(
+            crate::triggers::check_decay_triggers_in(
                 self,
+                scan_ns,
                 config.importance_threshold,
                 config.decay_threshold,
                 config.max_triggers,
@@ -193,27 +247,32 @@ impl YantrikDB {
                 crate::triggers::check_consolidation_triggers(self, config.min_active_memories)?
             );
         }
-        run_check!(
-            "conflict_escalation",
-            crate::triggers::check_conflict_escalation(self)?
-        );
+        if scan_ns.is_none() {
+            run_check!(
+                "conflict_escalation",
+                crate::triggers::check_conflict_escalation(self)?
+            );
+        }
         run_check!(
             "temporal_drift",
-            crate::triggers::check_temporal_drift(self)?
+            crate::triggers::check_temporal_drift_in(self, scan_ns)?
         );
         run_check!(
             "redundancy",
-            crate::triggers::check_redundancy(self, config.redundancy_sim_threshold)?
+            crate::triggers::check_redundancy_in(self, scan_ns, config.redundancy_sim_threshold)?
         );
-        run_check!(
-            "relationship_insight",
-            crate::triggers::check_relationship_insight(self)?
-        );
-        run_check!("valence_trend", crate::triggers::check_valence_trend(self)?);
-        run_check!(
-            "entity_anomaly",
-            crate::triggers::check_entity_anomaly(self)?
-        );
+        // These speak of the whole store.
+        if scan_ns.is_none() {
+            run_check!(
+                "relationship_insight",
+                crate::triggers::check_relationship_insight(self)?
+            );
+            run_check!("valence_trend", crate::triggers::check_valence_trend(self)?);
+            run_check!(
+                "entity_anomaly",
+                crate::triggers::check_entity_anomaly(self)?
+            );
+        }
 
         // Phase 1.9 (v0.7.23 prototype): bridge free-text attribute-value
         // facts into the claim layer so the conflict scan below can see
@@ -221,7 +280,7 @@ impl YantrikDB {
         // skipped under encryption (stored text is ciphertext). Best-effort:
         // a failure here must not abort the cognition loop.
         if config.extract_attribute_claims && config.run_conflict_scan && !self.is_encrypted() {
-            if let Err(e) = self.ingest_attribute_claims(ATTR_CLAIM_SCAN_LIMIT) {
+            if let Err(e) = self.ingest_attribute_claims(scan_ns, ATTR_CLAIM_SCAN_LIMIT) {
                 tracing::warn!(error = %e, "attribute-claim extraction pass failed");
             }
         }
@@ -230,9 +289,9 @@ impl YantrikDB {
         // (so contradictions are flagged before similar memories get merged)
         // Uses consolidation_limit to cap work per call (incremental processing).
         let conflicts_found = if config.run_conflict_scan {
-            crate::conflict::scan_conflicts_limited(self, config.consolidation_limit)?;
+            crate::conflict::scan_conflicts_in(self, scan_ns, config.consolidation_limit)?;
             // RFC 006 Phase 1: also scan claim-based conflicts (scoped, with severity + reason codes)
-            crate::conflict::scan_claim_conflicts(self, config.consolidation_limit)?;
+            crate::conflict::scan_claim_conflicts_in(self, scan_ns, config.consolidation_limit)?;
             // Delta over the whole cycle rather than the sum of these two scans'
             // return values — see the note at `conflicts_before`. Saturating
             // because consolidation can tombstone rows, and a negative "found"
@@ -272,7 +331,10 @@ impl YantrikDB {
         };
 
         // Phase 4: Mine patterns
-        let pattern_result = if config.run_pattern_mining {
+        //
+        // Not in a scoped call: patterns are counted over the whole store, and
+        // each is reported only once, by the call that finds it.
+        let pattern_result = if config.run_pattern_mining && scan_ns.is_none() {
             crate::patterns::mine_patterns(self, &PatternConfig::default())?
         } else {
             PatternMiningResult {
@@ -467,6 +529,9 @@ impl YantrikDB {
         }
 
         // Phase 6: Deduplicate, cooldown-filter, persist triggers
+        if let Some(ns) = scan_ns {
+            all_triggers = crate::triggers::only_in_namespace(self, all_triggers, ns)?;
+        }
         let filtered = crate::triggers::filter_and_persist_triggers(self, all_triggers, ts)?;
 
         // Phase 7: Sort by urgency, truncate
@@ -488,10 +553,11 @@ impl YantrikDB {
         // think called with the scan disabled still stamps last_think_at
         // (pre-existing behavior, unchanged) but leaves the write debt
         // standing — nothing examined those writes, so the ledger must keep
-        // saying so.
+        // saying so. The ledger counts the writes of all namespaces, so a scan
+        // of one of them settles nothing either (#483).
         {
             let conn = self.conn();
-            if config.run_conflict_scan {
+            if config.run_conflict_scan && scan_ns.is_none() {
                 Self::clear_maintenance_debt_on(&conn, ts)?;
             } else {
                 conn.execute(
@@ -616,74 +682,96 @@ impl YantrikDB {
 
     /// Mark a trigger as delivered (surfaced to host app).
     pub fn deliver_trigger(&self, trigger_id: &str) -> Result<bool> {
-        let ts = now();
-        let changes = self.conn().execute(
-            "UPDATE trigger_log SET status = 'delivered', delivered_at = ?1 \
-             WHERE trigger_id = ?2 AND status = 'pending'",
-            params![ts, trigger_id],
-        )?;
-        if changes > 0 {
-            self.log_op(
-                "trigger_deliver",
-                Some(trigger_id),
-                &serde_json::json!({"trigger_id": trigger_id, "delivered_at": ts}),
-                None,
-            )?;
-        }
-        Ok(changes > 0)
+        self.step_trigger(trigger_id, None, &TriggerStep::DELIVER)
     }
 
     /// Mark a trigger as acknowledged (user saw it).
     pub fn acknowledge_trigger(&self, trigger_id: &str) -> Result<bool> {
-        let ts = now();
-        let changes = self.conn().execute(
-            "UPDATE trigger_log SET status = 'acknowledged', acknowledged_at = ?1 \
-             WHERE trigger_id = ?2 AND status = 'delivered'",
-            params![ts, trigger_id],
-        )?;
-        if changes > 0 {
-            self.log_op(
-                "trigger_ack",
-                Some(trigger_id),
-                &serde_json::json!({"trigger_id": trigger_id, "acknowledged_at": ts}),
-                None,
-            )?;
-        }
-        Ok(changes > 0)
+        self.step_trigger(trigger_id, None, &TriggerStep::ACKNOWLEDGE)
     }
 
     /// Mark a trigger as acted upon.
     pub fn act_on_trigger(&self, trigger_id: &str) -> Result<bool> {
-        let ts = now();
-        let changes = self.conn().execute(
-            "UPDATE trigger_log SET status = 'acted', acted_at = ?1 \
-             WHERE trigger_id = ?2 AND status IN ('delivered', 'acknowledged')",
-            params![ts, trigger_id],
-        )?;
-        if changes > 0 {
-            self.log_op(
-                "trigger_act",
-                Some(trigger_id),
-                &serde_json::json!({"trigger_id": trigger_id, "acted_at": ts}),
-                None,
-            )?;
-        }
-        Ok(changes > 0)
+        self.step_trigger(trigger_id, None, &TriggerStep::ACT)
     }
 
     /// Dismiss a trigger (user doesn't want to act on it).
     pub fn dismiss_trigger(&self, trigger_id: &str) -> Result<bool> {
+        self.step_trigger(trigger_id, None, &TriggerStep::DISMISS)
+    }
+
+    /// [`Self::deliver_trigger`] for a caller that works in one namespace.
+    ///
+    /// The four `_in` variants fail with `InvalidInput` and change nothing when
+    /// the trigger is not one that [`Self::get_pending_triggers_in`] would list
+    /// for `namespace` (#483). An unknown id returns `false`, as without a
+    /// namespace. `None` is the unscoped call. This is a check against mixing
+    /// up namespaces, not access control: the caller names the namespace.
+    pub fn deliver_trigger_in(&self, trigger_id: &str, namespace: Option<&str>) -> Result<bool> {
+        self.step_trigger(trigger_id, namespace, &TriggerStep::DELIVER)
+    }
+
+    /// [`Self::acknowledge_trigger`] in one namespace; see
+    /// [`Self::deliver_trigger_in`].
+    pub fn acknowledge_trigger_in(
+        &self,
+        trigger_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<bool> {
+        self.step_trigger(trigger_id, namespace, &TriggerStep::ACKNOWLEDGE)
+    }
+
+    /// [`Self::act_on_trigger`] in one namespace; see
+    /// [`Self::deliver_trigger_in`].
+    pub fn act_on_trigger_in(&self, trigger_id: &str, namespace: Option<&str>) -> Result<bool> {
+        self.step_trigger(trigger_id, namespace, &TriggerStep::ACT)
+    }
+
+    /// [`Self::dismiss_trigger`] in one namespace; see
+    /// [`Self::deliver_trigger_in`].
+    pub fn dismiss_trigger_in(&self, trigger_id: &str, namespace: Option<&str>) -> Result<bool> {
+        self.step_trigger(trigger_id, namespace, &TriggerStep::DISMISS)
+    }
+
+    fn step_trigger(
+        &self,
+        trigger_id: &str,
+        namespace: Option<&str>,
+        step: &TriggerStep,
+    ) -> Result<bool> {
         let ts = now();
-        let changes = self.conn().execute(
-            "UPDATE trigger_log SET status = 'dismissed', acted_at = ?1 \
-             WHERE trigger_id = ?2 AND status IN ('pending', 'delivered', 'acknowledged')",
-            params![ts, trigger_id],
-        )?;
+        let changes = {
+            let conn = self.conn();
+            if let Some(ns) = namespace.map(super::record::normalize_namespace) {
+                let outside: bool = conn.query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM trigger_log t \
+                         WHERE t.trigger_id = ?2 AND NOT {})",
+                        crate::triggers::TRIGGER_NAMESPACE_SCOPE
+                    ),
+                    params![ns, trigger_id],
+                    |row| row.get(0),
+                )?;
+                if outside {
+                    return Err(crate::error::YantrikDbError::InvalidInput(format!(
+                        "trigger {trigger_id} is not in namespace '{ns}'"
+                    )));
+                }
+            }
+            conn.execute(
+                &format!(
+                    "UPDATE trigger_log SET status = '{}', {} = ?1 \
+                     WHERE trigger_id = ?2 AND status IN ({})",
+                    step.status, step.time_column, step.from
+                ),
+                params![ts, trigger_id],
+            )?
+        };
         if changes > 0 {
             self.log_op(
-                "trigger_dismiss",
+                step.op,
                 Some(trigger_id),
-                &serde_json::json!({"trigger_id": trigger_id, "dismissed_at": ts}),
+                &serde_json::json!({"trigger_id": trigger_id, step.time_key: ts}),
                 None,
             )?;
         }

@@ -163,6 +163,25 @@ fn conflict_side_namespace(conn: &rusqlite::Connection, rid: &str) -> Result<Opt
     )?)
 }
 
+/// An SQL condition for an optional namespace, to append to a `WHERE`. Empty
+/// without one: a store-wide query stays exactly what it was, and so do the
+/// plan SQLite picks and the rows behind a `LIMIT`.
+pub(crate) fn and_namespace(namespace: Option<&str>, condition: &str) -> String {
+    namespace.map_or(String::new(), |_| format!(" AND {condition}"))
+}
+
+/// The arguments of a query: `first`, then the namespace if there is one.
+pub(crate) fn with_namespace<'a>(
+    first: &[&'a dyn rusqlite::ToSql],
+    namespace: &'a Option<&str>,
+) -> Vec<&'a dyn rusqlite::ToSql> {
+    let mut args = first.to_vec();
+    if let Some(ns) = namespace {
+        args.push(ns);
+    }
+    args
+}
+
 /// Whether `side` is a `claim:src:relation:dst` text that only other namespaces
 /// than `namespace` state.
 fn claim_is_only_elsewhere(
@@ -170,12 +189,18 @@ fn claim_is_only_elsewhere(
     side: &str,
     namespace: &str,
 ) -> Result<bool> {
+    let stated = claim_text_namespaces(conn, side)?;
+    Ok(!stated.is_empty() && !stated.iter().any(|ns| ns == namespace))
+}
+
+/// The namespaces that state the claim with this `claim:src:relation:dst` text.
+fn claim_text_namespaces(conn: &rusqlite::Connection, side: &str) -> Result<Vec<String>> {
+    let mut stated = Vec::new();
     let Some(claim) = side.strip_prefix("claim:") else {
-        return Ok(false);
+        return Ok(stated);
     };
     let mut stmt =
         conn.prepare("SELECT namespace FROM claims WHERE src = ?1 AND rel_type = ?2 AND dst = ?3")?;
-    let mut elsewhere = false;
     // Names can contain ':' themselves, relations do not. So the relation is
     // between two neighbouring colons, and every such pair is tried.
     let colons: Vec<usize> = claim.match_indices(':').map(|(at, _)| at).collect();
@@ -183,13 +208,10 @@ fn claim_is_only_elsewhere(
         let (src, dst) = (&claim[..pair[0]], &claim[pair[1] + 1..]);
         let relation = &claim[pair[0] + 1..pair[1]];
         for found in stmt.query_map([src, relation, dst], |row| row.get::<_, String>(0))? {
-            if found? == namespace {
-                return Ok(false);
-            }
-            elsewhere = true;
+            stated.push(found?);
         }
     }
-    Ok(elsewhere)
+    Ok(stated)
 }
 
 /// Whether the two sides of a conflict are known to be in different namespaces.
@@ -208,12 +230,33 @@ pub(crate) fn in_different_namespaces(
     }
 }
 
+/// Whether a scan of `namespace` has to leave this pair alone, because a side
+/// is known to belong to another one. A claim can name a memory of a namespace
+/// that is not its own, and a conflict is about the memories.
+fn outside(db: &YantrikDB, namespace: Option<&str>, sides: [&str; 2]) -> Result<bool> {
+    let Some(ns) = namespace else {
+        return Ok(false);
+    };
+    let conn = db.conn();
+    for side in sides {
+        if conflict_side_namespace(&conn, side)?.is_some_and(|of| of != ns) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Dismiss open conflicts between two namespaces.
 ///
 /// 0.32.0 and earlier recorded them. Settling one deletes a memory because of
 /// what another namespace says, so they must not stay open. A peer that still
 /// runs such a version can send more, which is why this runs on every scan.
-pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usize> {
+///
+/// With `namespace`, only those that have a side in it.
+pub(crate) fn dismiss_conflicts_across_namespaces(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+) -> Result<usize> {
     let ids: Vec<String> = {
         let conn = db.conn();
         // Most conflicts are between two memories of one namespace. Only the
@@ -239,9 +282,23 @@ pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usiz
         let mut ids = Vec::new();
         for row in rows {
             let (id, a, b) = row?;
-            if in_different_namespaces(&conn, &a, &b)? {
-                ids.push(id);
+            if !in_different_namespaces(&conn, &a, &b)? {
+                continue;
             }
+            if let Some(ns) = namespace {
+                let is_in = |side: &str| -> Result<bool> {
+                    Ok(match conflict_side_namespace(&conn, side)? {
+                        Some(of) => of == ns,
+                        None => claim_text_namespaces(&conn, side)?
+                            .iter()
+                            .any(|of| of == ns),
+                    })
+                };
+                if !is_in(&a)? && !is_in(&b)? {
+                    continue;
+                }
+            }
+            ids.push(id);
         }
         ids
     };
@@ -624,9 +681,19 @@ pub fn scan_conflicts(db: &YantrikDB) -> Result<Vec<Conflict>> {
 /// contradiction test and could not be tuned into one. Claim-level
 /// contradictions are [`scan_claim_conflicts`]'s job.
 pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<Conflict>> {
+    scan_conflicts_in(db, None, max_conflicts)
+}
+
+/// [`scan_conflicts_limited`] for one namespace, or for all with `None`.
+pub fn scan_conflicts_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    max_conflicts: usize,
+) -> Result<Vec<Conflict>> {
+    let namespace = namespace.map(crate::engine::normalize_namespace);
     let mut conflicts = Vec::new();
 
-    dismiss_conflicts_across_namespaces(db)?;
+    dismiss_conflicts_across_namespaces(db, namespace)?;
 
     // Phase 1: Collect edge-based conflict candidates while holding conn lock.
     // Each candidate: (src, rel_type, dst_i, dst_j, mem_a, mem_b)
@@ -645,17 +712,18 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
 
         // Scan for contradicting edges: same (src, rel_type) with different dst
         // values, within one namespace (#483)
-        let mut stmt = conn.prepare(
+        let scope = and_namespace(namespace, "namespace = ?1");
+        let mut stmt = conn.prepare(&format!(
             "SELECT src, rel_type, GROUP_CONCAT(DISTINCT dst) as dsts, COUNT(DISTINCT dst) as cnt,
                     namespace
              FROM edges
-             WHERE tombstoned = 0
+             WHERE tombstoned = 0{scope}
              GROUP BY src, rel_type, namespace
-             HAVING cnt > 1",
-        )?;
+             HAVING cnt > 1"
+        ))?;
 
         let rows: Vec<(String, String, String, String)> = stmt
-            .query_map([], |row| {
+            .query_map(&*with_namespace(&[], &namespace), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -716,16 +784,20 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
         edge_candidates = candidates;
 
         // Scan for concurrent consolidation conflicts
-        let mut cm_stmt = conn.prepare(
+        let scope = and_namespace(
+            namespace,
+            "?1 = (SELECT namespace FROM memories WHERE rid = cm1.consolidation_rid)",
+        );
+        let mut cm_stmt = conn.prepare(&format!(
             "SELECT cm1.consolidation_rid, cm2.consolidation_rid, cm1.source_rid
              FROM consolidation_members cm1
              JOIN consolidation_members cm2
                ON cm1.source_rid = cm2.source_rid
-              AND cm1.consolidation_rid < cm2.consolidation_rid",
-        )?;
+              AND cm1.consolidation_rid < cm2.consolidation_rid{scope}"
+        ))?;
 
         cm_rows = cm_stmt
-            .query_map([], |row| {
+            .query_map(&*with_namespace(&[], &namespace), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -743,7 +815,7 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
             break;
         }
         if let (Some(a), Some(b)) = (mem_a, mem_b) {
-            if !conflict_pair_eligible(db, a, b)? {
+            if !conflict_pair_eligible(db, a, b)? || outside(db, namespace, [a, b])? {
                 continue;
             }
             let conflict_type = classify_conflict(rel_type);
@@ -873,7 +945,27 @@ struct ClaimPairCandidate {
 ///   resolution hint in the reason — never resolved destructively here.
 ///   Genuinely overlapping closed validity windows stay `high`.
 pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<Conflict>> {
+    scan_claim_conflicts_in(db, None, max_conflicts)
+}
+
+/// [`scan_claim_conflicts`] for one namespace, or for all with `None`.
+pub fn scan_claim_conflicts_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    max_conflicts: usize,
+) -> Result<Vec<Conflict>> {
     let mut conflicts = Vec::new();
+
+    let namespace = namespace.map(crate::engine::normalize_namespace);
+    // The memories too, and here in the query: pairs that are skipped later
+    // would use up the limit.
+    let scope = and_namespace(
+        namespace,
+        "e1.namespace = ?2 AND NOT EXISTS (
+             SELECT 1 FROM memories m
+             WHERE m.rid IN (e1.source_memory_rid, e2.source_memory_rid)
+               AND m.namespace <> ?2)",
+    );
 
     // Phase 1: Query claim groups (same src + rel_type, different dst).
     // Only positive, asserted/reported claims on FUNCTIONAL relations
@@ -911,30 +1003,33 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
                AND e1.polarity = 1 AND e2.polarity = 1
                AND e1.modality IN ('asserted', 'reported')
                AND e2.modality IN ('asserted', 'reported')
-               AND e1.rel_type IN ({functional_in})
+               AND e1.rel_type IN ({functional_in}){scope}
              ORDER BY e1.created_at DESC
              LIMIT ?1"
         );
         let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt
-            .query_map(params![max_conflicts * 5], |row| {
-                Ok(ClaimPairCandidate {
-                    src: row.get(0)?,
-                    rel_type: row.get(1)?,
-                    dst1: row.get(2)?,
-                    dst2: row.get(3)?,
-                    vf1: row.get(4)?,
-                    vt1: row.get(5)?,
-                    vf2: row.get(6)?,
-                    vt2: row.get(7)?,
-                    namespace: row.get(8)?,
-                    extractor1: row.get(9)?,
-                    extractor2: row.get(10)?,
-                    created1: row.get(11)?,
-                    created2: row.get(12)?,
-                })
-            })?
+            .query_map(
+                &*with_namespace(&[&(max_conflicts * 5)], &namespace),
+                |row| {
+                    Ok(ClaimPairCandidate {
+                        src: row.get(0)?,
+                        rel_type: row.get(1)?,
+                        dst1: row.get(2)?,
+                        dst2: row.get(3)?,
+                        vf1: row.get(4)?,
+                        vt1: row.get(5)?,
+                        vf2: row.get(6)?,
+                        vt2: row.get(7)?,
+                        namespace: row.get(8)?,
+                        extractor1: row.get(9)?,
+                        extractor2: row.get(10)?,
+                        created1: row.get(11)?,
+                        created2: row.get(12)?,
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     }; // conn released
@@ -1127,7 +1222,8 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
 
         // Never self-conflict; a supersedes link or an inactive record
         // suppresses the pair.
-        if !conflict_pair_eligible(db, &rid_a, &rid_b)? {
+        if !conflict_pair_eligible(db, &rid_a, &rid_b)? || outside(db, namespace, [&rid_a, &rid_b])?
+        {
             continue;
         }
 
@@ -1168,7 +1264,7 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
         )>;
         {
             let conn = db.conn();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT e1.src, e1.rel_type, e1.dst, e1.namespace,
                         e1.source_memory_rid, e2.source_memory_rid
                  FROM edges e1
@@ -1176,11 +1272,12 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
                    ON e1.src = e2.src AND e1.rel_type = e2.rel_type AND e1.dst = e2.dst
                    AND e1.namespace = e2.namespace
                  WHERE e1.polarity = 1 AND e2.polarity = -1
-                   AND e1.tombstoned = 0 AND e2.tombstoned = 0
-                 LIMIT ?1",
-            )?;
+                   AND e1.tombstoned = 0 AND e2.tombstoned = 0{scope}
+                 LIMIT ?1"
+            ))?;
+            let left = max_conflicts - conflicts.len();
             let rows: Vec<_> = stmt
-                .query_map(params![max_conflicts - conflicts.len()], |row| {
+                .query_map(&*with_namespace(&[&left], &namespace), |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,

@@ -42,18 +42,37 @@ pub fn check_decay_triggers(
     decay_threshold: f64,
     max_triggers: usize,
 ) -> Result<Vec<Trigger>> {
+    check_decay_triggers_in(
+        db,
+        None,
+        importance_threshold,
+        decay_threshold,
+        max_triggers,
+    )
+}
+
+/// [`check_decay_triggers`] for one namespace, or for all with `None`.
+pub(crate) fn check_decay_triggers_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    importance_threshold: f64,
+    decay_threshold: f64,
+    max_triggers: usize,
+) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
-    let mut stmt = conn.prepare(
+    let scope = crate::conflict::and_namespace(namespace, "namespace = ?2");
+    let mut stmt = conn.prepare(&format!(
         "SELECT rid, text, type, importance, half_life, last_access, valence \
          FROM memories \
          WHERE consolidation_status = 'active' \
-         AND importance >= ?1",
-    )?;
+         AND importance >= ?1{scope}"
+    ))?;
 
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(rusqlite::params![importance_threshold], |row| {
+    let args = crate::conflict::with_namespace(&[&importance_threshold], &namespace);
+    let rows = stmt.query_map(&*args, |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -219,23 +238,33 @@ pub fn check_conflict_escalation(db: &YantrikDB) -> Result<Vec<Trigger>> {
 
 /// Trigger for old semantic memories that may be stale.
 pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
+    check_temporal_drift_in(db, None)
+}
+
+/// [`check_temporal_drift`] for one namespace, or for all with `None`.
+pub(crate) fn check_temporal_drift_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
-    let mut stmt = conn.prepare(
+    let scope = crate::conflict::and_namespace(namespace, "namespace = ?3");
+    let mut stmt = conn.prepare(&format!(
         "SELECT rid, text, created_at, last_access \
          FROM memories \
          WHERE type = 'semantic' \
          AND consolidation_status = 'active' \
          AND created_at < ?1 \
-         AND last_access < ?2 \
-         LIMIT 10",
-    )?;
+         AND last_access < ?2{scope} \
+         LIMIT 10"
+    ))?;
 
     let cutoff_created = ts - 86400.0 * 90.0; // 90 days old
     let cutoff_access = ts - 86400.0 * 30.0; // not accessed in 30 days
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(params![cutoff_created, cutoff_access], |row| {
+    let args = crate::conflict::with_namespace(&[&cutoff_created, &cutoff_access], &namespace);
+    let rows = stmt.query_map(&*args, |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -276,8 +305,21 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
 /// bad suggestion. This is the same boundary `consolidate_cluster` enforces
 /// with a hard error when a cluster spans namespaces.
 pub fn check_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<Vec<Trigger>> {
+    check_redundancy_in(db, None, sim_threshold)
+}
+
+/// [`check_redundancy`] for one namespace, or for each of them with `None`.
+pub(crate) fn check_redundancy_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    sim_threshold: f64,
+) -> Result<Vec<Trigger>> {
     let mut triggers = Vec::new();
-    for namespace in redundancy_namespaces(db)? {
+    let namespaces = match namespace {
+        Some(ns) => vec![ns.to_string()],
+        None => redundancy_namespaces(db)?,
+    };
+    for namespace in namespaces {
         let found =
             check_redundancy_in_namespace(db, &namespace, sim_threshold).map_err(|source| {
                 YantrikDbError::NamespaceScanFailed {
@@ -1224,6 +1266,33 @@ pub fn filter_and_persist_triggers(
     Ok(persisted)
 }
 
+/// Keep only triggers about memories of `namespace`: it names at least one
+/// memory, and each of them is there. The last check of a scoped `think()`
+/// (#483). It goes by the memories a trigger names and does not read what it
+/// says: a check that computes its text over the whole store has to be skipped
+/// before.
+pub(crate) fn only_in_namespace(
+    db: &YantrikDB,
+    triggers: Vec<Trigger>,
+    namespace: &str,
+) -> Result<Vec<Trigger>> {
+    let conn = db.conn();
+    let mut inside =
+        conn.prepare_cached("SELECT 1 FROM memories WHERE rid = ?1 AND namespace = ?2")?;
+    let mut kept = Vec::new();
+    'next: for trigger in triggers {
+        for rid in &trigger.source_rids {
+            if !inside.exists([rid.as_str(), namespace])? {
+                continue 'next;
+            }
+        }
+        if !trigger.source_rids.is_empty() {
+            kept.push(trigger);
+        }
+    }
+    Ok(kept)
+}
+
 /// #389: expire every pending trigger that names `rid` among its source
 /// records. Called in the same transaction that tombstones `rid`, by the
 /// local forget path and by the replicated forget alike, so a trigger built
@@ -1249,7 +1318,8 @@ pub(crate) fn expire_triggers_for_forgotten(
 /// does. Source-less triggers (operational alerts such as
 /// `conflict_escalation`) belong to no namespace and appear only in the
 /// unscoped view. Shared by the session digest and
-/// [`get_pending_triggers_in`] so the two scopes cannot drift.
+/// [`get_pending_triggers_in`] so the two scopes cannot drift. Only an empty
+/// name differs: here the caller turns it into "default", the digest does not.
 pub(crate) const TRIGGER_NAMESPACE_SCOPE: &str = "EXISTS (SELECT 1 FROM trigger_source_rids tsr \
      JOIN memories m ON m.rid = tsr.rid \
      WHERE tsr.trigger_id = t.trigger_id AND m.namespace = ?1)";
@@ -1268,6 +1338,7 @@ pub fn get_pending_triggers_in(
     namespace: Option<&str>,
     limit: usize,
 ) -> Result<Vec<PersistedTrigger>> {
+    let namespace = namespace.map(crate::engine::normalize_namespace);
     let conn = db.conn();
     let columns = "SELECT t.trigger_id, t.trigger_type, t.urgency, t.status, t.reason, \
          t.suggested_action, t.source_rids, t.context, t.created_at, t.delivered_at, \

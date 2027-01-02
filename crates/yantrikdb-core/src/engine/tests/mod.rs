@@ -83,6 +83,7 @@ mod reextract_entities;
 mod replication_api;
 mod rerank;
 mod ryw_visibility;
+mod scan_namespace;
 mod selective_match;
 mod settle;
 mod source_turn_columns;

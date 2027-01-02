@@ -1666,8 +1666,8 @@ pub struct ThinkConfig {
     pub consolidation_require_entity_overlap: bool,
     /// Optional namespace scope for the consolidation phase **only** (#462).
     ///
-    /// Every other `think()` phase (triggers, conflict scans, pattern mining,
-    /// personality) remains store-wide. When `Some(ns)`:
+    /// The triggers and conflict scans have `scan_namespace`; pattern mining and
+    /// personality are store-wide. When `Some(ns)`:
     /// - `ns` is passed through `normalize_namespace` (`""` / whitespace means
     ///   `"default"`, never store-wide);
     /// - only memories in that namespace are scanned and counted against
@@ -1682,6 +1682,28 @@ pub struct ThinkConfig {
     /// `ThinkConfig` serialized before this field existed still loads.
     #[serde(default)]
     pub consolidation_namespace: Option<String>,
+    /// Optional namespace scope for the conflict scans and the trigger checks
+    /// (#483). When `Some(ns)`:
+    /// - `ns` is normalized as in `consolidation_namespace`;
+    /// - conflicts are searched, recorded and dismissed only for claims and
+    ///   memories of that namespace;
+    /// - only triggers about memories of that namespace are made. Checks that
+    ///   speak of the whole store (open conflicts, hubs, mood, learned weights,
+    ///   shared vocabulary, time since the last session) make none;
+    /// - no patterns are mined, whatever `run_pattern_mining` says: they are
+    ///   counted over the whole store;
+    /// - `writes_since_think` is left as it is, because the writes of the other
+    ///   namespaces were not looked at.
+    ///
+    /// Consolidation and personality have switches of their own. Ranking
+    /// weights are still learned from the whole store, and overdue triggers
+    /// expire in every namespace.
+    ///
+    /// It says which memories are looked at, not who may ask for them.
+    ///
+    /// `None` keeps both store-wide. Defaults on deserialize.
+    #[serde(default)]
+    pub scan_namespace: Option<String>,
     pub min_active_memories: i64,
     pub run_personality: bool,
     /// **v0.7.23 prototype.** When true, `think()` extracts simple
@@ -1714,6 +1736,7 @@ impl Default for ThinkConfig {
             consolidation_limit: 5,
             consolidation_require_entity_overlap: true,
             consolidation_namespace: None,
+            scan_namespace: None,
             min_active_memories: 10,
             run_personality: true,
             extract_attribute_claims: false,
