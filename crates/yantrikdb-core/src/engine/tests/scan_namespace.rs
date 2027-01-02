@@ -486,41 +486,67 @@ fn a_scoped_think_mines_no_patterns() {
 }
 
 /// A claim can name a memory of another namespace. The conflict would be about
-/// that memory, so it is not for a scan of the claim's namespace.
+/// that memory, so it is not for a scan of the claim's namespace. Nor may such
+/// pairs use up the limit.
 #[test]
 fn a_claim_about_a_memory_of_another_namespace_is_left_alone() {
-    for relation in ["works_at", "runs"] {
+    let claim_in_a = |db: &YantrikDB, of: &str, subject: &str, fact: (&str, &str, i32)| {
+        let (relation, object, polarity) = fact;
+        let text = format!("{subject} {relation} {object} {polarity}");
+        let rid = rec(db, of, &text, text.len() as f32);
+        db.ingest_claim(
+            subject,
+            relation,
+            object,
+            "ns-a",
+            polarity,
+            "asserted",
+            None,
+            None,
+            "agent_stated",
+            None,
+            "high",
+            Some(&rid),
+            None,
+            None,
+            1.0,
+        )
+        .unwrap();
+    };
+    for facts in [
+        [("works_at", "Initech", 1), ("works_at", "Globex", 1)],
+        [("runs", "Initech", 1), ("runs", "Globex", 1)],
+        [("runs", "Initech", 1), ("runs", "Initech", -1)],
+    ] {
         let db = YantrikDB::new(":memory:", 8).unwrap();
-        for object in ["Initech", "Globex"] {
-            let rid = rec(
-                &db,
-                "ns-b",
-                &format!("Alice {relation} {object}"),
-                object.len() as f32,
-            );
-            db.ingest_claim(
-                "Alice",
-                relation,
-                object,
-                "ns-a",
-                1,
-                "asserted",
-                None,
-                None,
-                "agent_stated",
-                None,
-                "high",
-                Some(&rid),
-                None,
-                None,
-                1.0,
-            )
-            .unwrap();
+        for fact in facts {
+            claim_in_a(&db, "ns-b", "Alice", fact);
         }
         db.think(&scoped(Some("ns-a"))).unwrap();
-        assert!(conflict_namespaces(&db).is_empty(), "{relation}");
+        assert!(conflict_namespaces(&db).is_empty(), "{facts:?}");
         db.think(&scoped(None)).unwrap();
-        assert_eq!(conflict_namespaces(&db).len(), 1, "control: {relation}");
+        assert_eq!(conflict_namespaces(&db).len(), 1, "control: {facts:?}");
+    }
+    for facts in [
+        [("runs", "Initech", 1), ("runs", "Globex", 1)],
+        [("runs", "Initech", 1), ("runs", "Initech", -1)],
+    ] {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let crowd = |from: usize| {
+            for i in from..from + 8 {
+                for fact in facts {
+                    claim_in_a(&db, "ns-b", &format!("Person{i}"), fact);
+                }
+            }
+        };
+        crowd(0);
+        for fact in facts {
+            claim_in_a(&db, "ns-a", "Alice", fact);
+        }
+        crowd(8);
+        let found = crate::scan_claim_conflicts_in(&db, Some("ns-a"), 1).unwrap();
+        assert_eq!(found.len(), 1, "{facts:?}");
+        assert_eq!(found[0].entity.as_deref(), Some("Alice"));
     }
 }
 

@@ -848,8 +848,7 @@ pub fn scan_conflicts_in(
             continue;
         }
         seen_pairs.insert(pair);
-        if !conflict_pair_eligible(db, &rid_a, &rid_b)? || outside(db, namespace, [&rid_a, &rid_b])?
-        {
+        if !conflict_pair_eligible(db, &rid_a, &rid_b)? {
             continue;
         }
 
@@ -958,7 +957,15 @@ pub fn scan_claim_conflicts_in(
     let mut conflicts = Vec::new();
 
     let namespace = namespace.map(crate::engine::normalize_namespace);
-    let scope = and_namespace(namespace, "e1.namespace = ?2");
+    // The memories too, and here in the query: pairs that are skipped later
+    // would use up the limit.
+    let scope = and_namespace(
+        namespace,
+        "e1.namespace = ?2 AND NOT EXISTS (
+             SELECT 1 FROM memories m
+             WHERE m.rid IN (e1.source_memory_rid, e2.source_memory_rid)
+               AND m.namespace <> ?2)",
+    );
 
     // Phase 1: Query claim groups (same src + rel_type, different dst).
     // Only positive, asserted/reported claims on FUNCTIONAL relations
@@ -1292,8 +1299,7 @@ pub fn scan_claim_conflicts_in(
                 // ambiguity, not a conflict pair — never self-conflict.
                 continue;
             }
-            if rid_a != "unknown" && rid_b != "unknown" && !outside(db, namespace, [rid_a, rid_b])?
-            {
+            if rid_a != "unknown" && rid_b != "unknown" {
                 let reason = format!(
                     "Polarity contradiction: '{}' has both positive and negative claims for {} → {}. Reasons: [{}]",
                     src, rel_type, dst, reason_codes::POLARITY_CONTRADICTION

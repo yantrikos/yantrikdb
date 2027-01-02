@@ -1318,7 +1318,8 @@ pub(crate) fn expire_triggers_for_forgotten(
 /// does. Source-less triggers (operational alerts such as
 /// `conflict_escalation`) belong to no namespace and appear only in the
 /// unscoped view. Shared by the session digest and
-/// [`get_pending_triggers_in`] so the two scopes cannot drift.
+/// [`get_pending_triggers_in`] so the two scopes cannot drift. Only an empty
+/// name differs: here the caller turns it into "default", the digest does not.
 pub(crate) const TRIGGER_NAMESPACE_SCOPE: &str = "EXISTS (SELECT 1 FROM trigger_source_rids tsr \
      JOIN memories m ON m.rid = tsr.rid \
      WHERE tsr.trigger_id = t.trigger_id AND m.namespace = ?1)";

@@ -1689,7 +1689,7 @@ pub struct ThinkConfig {
     ///   memories of that namespace;
     /// - only triggers about memories of that namespace are made. Checks that
     ///   speak of the whole store (open conflicts, hubs, mood, learned weights,
-    ///   shared vocabulary) make none;
+    ///   shared vocabulary, time since the last session) make none;
     /// - no patterns are mined, whatever `run_pattern_mining` says: they are
     ///   counted over the whole store;
     /// - `writes_since_think` is left as it is, because the writes of the other
