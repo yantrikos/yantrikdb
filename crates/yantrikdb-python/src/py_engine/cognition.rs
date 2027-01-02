@@ -15,8 +15,16 @@ impl PyYantrikDB {
     ///
     /// Pass `config={"consolidation_namespace": "<ns>"}` to restrict the
     /// consolidation phase only (plus its `min_active_memories` gate and scan
-    /// cursor) to a single namespace; every other phase stays store-wide.
-    /// `""` normalises to `"default"`, and `None` / omitted stays store-wide.
+    /// cursor) to a single namespace.
+    ///
+    /// Pass `config={"scan_namespace": "<ns>"}` to restrict the conflict scans
+    /// and the trigger checks: only that namespace is looked at, and only
+    /// conflicts and triggers about its memories are made. Triggers that speak
+    /// of the whole store are left out (#483). It is a scope, not access
+    /// control.
+    ///
+    /// For both, `""` normalises to `"default"`, and `None` / omitted stays
+    /// store-wide. Pattern mining and personality are always store-wide.
     #[pyo3(signature = (config=None))]
     fn think(slf: &Bound<'_, Self>, config: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
         let py = slf.py();
@@ -72,13 +80,16 @@ impl PyYantrikDB {
             if let Ok(Some(v)) = d.get_item("consolidation_namespace") {
                 c.consolidation_namespace = v.extract()?;
             }
+            if let Ok(Some(v)) = d.get_item("scan_namespace") {
+                c.scan_namespace = v.extract()?;
+            }
             // Reject unrecognized keys. This dict was the ONE binding surface
             // where a misspelled or unsupported knob was silently absorbed —
             // the dry-run incident shape: two documented ThinkConfig fields
             // (the pair added above) were unreachable from Python for months
             // and nothing ever said so. A typo must be an error, not a
             // silently-default run.
-            const KNOWN: [&str; 16] = [
+            const KNOWN: [&str; 17] = [
                 "importance_threshold",
                 "decay_threshold",
                 "max_triggers",
@@ -95,6 +106,7 @@ impl PyYantrikDB {
                 "consolidation_min_cluster",
                 "consolidation_require_entity_overlap",
                 "consolidation_namespace",
+                "scan_namespace",
             ];
             for key in d.keys() {
                 let k: String = key.extract()?;
@@ -129,20 +141,43 @@ impl PyYantrikDB {
         think_result_to_dict(py, &result)
     }
 
-    fn deliver_trigger(slf: &Bound<'_, Self>, trigger_id: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.deliver_trigger(trigger_id))
+    /// With `namespace`, a trigger that `get_pending_triggers(namespace=...)`
+    /// would not list for it raises an error and stays as it is (#483). The same
+    /// for `acknowledge_trigger`, `act_on_trigger` and `dismiss_trigger`.
+    #[pyo3(signature = (trigger_id, *, namespace=None))]
+    fn deliver_trigger(
+        slf: &Bound<'_, Self>,
+        trigger_id: &str,
+        namespace: Option<String>,
+    ) -> PyResult<bool> {
+        Self::detached(slf, |db| db.deliver_trigger_in(trigger_id, namespace.as_deref()))
     }
 
-    fn acknowledge_trigger(slf: &Bound<'_, Self>, trigger_id: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.acknowledge_trigger(trigger_id))
+    #[pyo3(signature = (trigger_id, *, namespace=None))]
+    fn acknowledge_trigger(
+        slf: &Bound<'_, Self>,
+        trigger_id: &str,
+        namespace: Option<String>,
+    ) -> PyResult<bool> {
+        Self::detached(slf, |db| db.acknowledge_trigger_in(trigger_id, namespace.as_deref()))
     }
 
-    fn act_on_trigger(slf: &Bound<'_, Self>, trigger_id: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.act_on_trigger(trigger_id))
+    #[pyo3(signature = (trigger_id, *, namespace=None))]
+    fn act_on_trigger(
+        slf: &Bound<'_, Self>,
+        trigger_id: &str,
+        namespace: Option<String>,
+    ) -> PyResult<bool> {
+        Self::detached(slf, |db| db.act_on_trigger_in(trigger_id, namespace.as_deref()))
     }
 
-    fn dismiss_trigger(slf: &Bound<'_, Self>, trigger_id: &str) -> PyResult<bool> {
-        Self::detached(slf, |db| db.dismiss_trigger(trigger_id))
+    #[pyo3(signature = (trigger_id, *, namespace=None))]
+    fn dismiss_trigger(
+        slf: &Bound<'_, Self>,
+        trigger_id: &str,
+        namespace: Option<String>,
+    ) -> PyResult<bool> {
+        Self::detached(slf, |db| db.dismiss_trigger_in(trigger_id, namespace.as_deref()))
     }
 
     /// `namespace=None` lists every pending trigger, as before. A namespace

@@ -42,18 +42,36 @@ pub fn check_decay_triggers(
     decay_threshold: f64,
     max_triggers: usize,
 ) -> Result<Vec<Trigger>> {
+    check_decay_triggers_in(
+        db,
+        None,
+        importance_threshold,
+        decay_threshold,
+        max_triggers,
+    )
+}
+
+/// [`check_decay_triggers`] for one namespace, or for all with `None`.
+pub(crate) fn check_decay_triggers_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    importance_threshold: f64,
+    decay_threshold: f64,
+    max_triggers: usize,
+) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
     let mut stmt = conn.prepare(
         "SELECT rid, text, type, importance, half_life, last_access, valence \
          FROM memories \
          WHERE consolidation_status = 'active' \
-         AND importance >= ?1",
+         AND importance >= ?1 \
+         AND (?2 IS NULL OR namespace = ?2)",
     )?;
 
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(rusqlite::params![importance_threshold], |row| {
+    let rows = stmt.query_map(rusqlite::params![importance_threshold, namespace], |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -219,6 +237,14 @@ pub fn check_conflict_escalation(db: &YantrikDB) -> Result<Vec<Trigger>> {
 
 /// Trigger for old semantic memories that may be stale.
 pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
+    check_temporal_drift_in(db, None)
+}
+
+/// [`check_temporal_drift`] for one namespace, or for all with `None`.
+pub(crate) fn check_temporal_drift_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
     let mut stmt = conn.prepare(
@@ -228,6 +254,7 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
          AND consolidation_status = 'active' \
          AND created_at < ?1 \
          AND last_access < ?2 \
+         AND (?3 IS NULL OR namespace = ?3) \
          LIMIT 10",
     )?;
 
@@ -235,7 +262,7 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
     let cutoff_access = ts - 86400.0 * 30.0; // not accessed in 30 days
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(params![cutoff_created, cutoff_access], |row| {
+    let rows = stmt.query_map(params![cutoff_created, cutoff_access, namespace], |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -276,8 +303,21 @@ pub fn check_temporal_drift(db: &YantrikDB) -> Result<Vec<Trigger>> {
 /// bad suggestion. This is the same boundary `consolidate_cluster` enforces
 /// with a hard error when a cluster spans namespaces.
 pub fn check_redundancy(db: &YantrikDB, sim_threshold: f64) -> Result<Vec<Trigger>> {
+    check_redundancy_in(db, None, sim_threshold)
+}
+
+/// [`check_redundancy`] for one namespace, or for each of them with `None`.
+pub(crate) fn check_redundancy_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    sim_threshold: f64,
+) -> Result<Vec<Trigger>> {
     let mut triggers = Vec::new();
-    for namespace in redundancy_namespaces(db)? {
+    let namespaces = match namespace {
+        Some(ns) => vec![ns.to_string()],
+        None => redundancy_namespaces(db)?,
+    };
+    for namespace in namespaces {
         let found =
             check_redundancy_in_namespace(db, &namespace, sim_threshold).map_err(|source| {
                 YantrikDbError::NamespaceScanFailed {
@@ -1222,6 +1262,31 @@ pub fn filter_and_persist_triggers(
         }
     }
     Ok(persisted)
+}
+
+/// Keep only triggers about memories of `namespace`: it names at least one
+/// memory, and each of them is there. The last check of a scoped `think()`, so
+/// that no present or future trigger check can get around the scope (#483).
+pub(crate) fn only_in_namespace(
+    db: &YantrikDB,
+    triggers: Vec<Trigger>,
+    namespace: &str,
+) -> Result<Vec<Trigger>> {
+    let conn = db.conn();
+    let mut inside =
+        conn.prepare_cached("SELECT 1 FROM memories WHERE rid = ?1 AND namespace = ?2")?;
+    let mut kept = Vec::new();
+    'next: for trigger in triggers {
+        for rid in &trigger.source_rids {
+            if !inside.exists([rid.as_str(), namespace])? {
+                continue 'next;
+            }
+        }
+        if !trigger.source_rids.is_empty() {
+            kept.push(trigger);
+        }
+    }
+    Ok(kept)
 }
 
 /// #389: expire every pending trigger that names `rid` among its source

@@ -30,8 +30,8 @@ pub use vector::hnsw;
 pub use attention::{AttentionConfig, WorkingSet};
 pub use cognition::triggers::TriggerPruneReport;
 pub use conflict::{
-    create_conflict, detect_edge_conflicts, scan_claim_conflicts, scan_conflicts,
-    scan_conflicts_limited,
+    create_conflict, detect_edge_conflicts, scan_claim_conflicts, scan_claim_conflicts_in,
+    scan_conflicts, scan_conflicts_in, scan_conflicts_limited,
 };
 pub use consolidate::{
     consolidate, consolidate_in, find_consolidation_candidates, record_synthesis,

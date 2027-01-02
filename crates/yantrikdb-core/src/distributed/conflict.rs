@@ -213,7 +213,12 @@ pub(crate) fn in_different_namespaces(
 /// 0.32.0 and earlier recorded them. Settling one deletes a memory because of
 /// what another namespace says, so they must not stay open. A peer that still
 /// runs such a version can send more, which is why this runs on every scan.
-pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usize> {
+///
+/// With `namespace`, only those that have a side in it.
+pub(crate) fn dismiss_conflicts_across_namespaces(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+) -> Result<usize> {
     let ids: Vec<String> = {
         let conn = db.conn();
         // Most conflicts are between two memories of one namespace. Only the
@@ -239,9 +244,16 @@ pub(crate) fn dismiss_conflicts_across_namespaces(db: &YantrikDB) -> Result<usiz
         let mut ids = Vec::new();
         for row in rows {
             let (id, a, b) = row?;
-            if in_different_namespaces(&conn, &a, &b)? {
-                ids.push(id);
+            if !in_different_namespaces(&conn, &a, &b)? {
+                continue;
             }
+            if let Some(ns) = namespace {
+                let of = |side: &str| conflict_side_namespace(&conn, side);
+                if of(&a)?.as_deref() != Some(ns) && of(&b)?.as_deref() != Some(ns) {
+                    continue;
+                }
+            }
+            ids.push(id);
         }
         ids
     };
@@ -624,9 +636,18 @@ pub fn scan_conflicts(db: &YantrikDB) -> Result<Vec<Conflict>> {
 /// contradiction test and could not be tuned into one. Claim-level
 /// contradictions are [`scan_claim_conflicts`]'s job.
 pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<Conflict>> {
+    scan_conflicts_in(db, None, max_conflicts)
+}
+
+/// [`scan_conflicts_limited`] for one namespace, or for all with `None`.
+pub fn scan_conflicts_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    max_conflicts: usize,
+) -> Result<Vec<Conflict>> {
     let mut conflicts = Vec::new();
 
-    dismiss_conflicts_across_namespaces(db)?;
+    dismiss_conflicts_across_namespaces(db, namespace)?;
 
     // Phase 1: Collect edge-based conflict candidates while holding conn lock.
     // Each candidate: (src, rel_type, dst_i, dst_j, mem_a, mem_b)
@@ -649,13 +670,13 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
             "SELECT src, rel_type, GROUP_CONCAT(DISTINCT dst) as dsts, COUNT(DISTINCT dst) as cnt,
                     namespace
              FROM edges
-             WHERE tombstoned = 0
+             WHERE tombstoned = 0 AND (?1 IS NULL OR namespace = ?1)
              GROUP BY src, rel_type, namespace
              HAVING cnt > 1",
         )?;
 
         let rows: Vec<(String, String, String, String)> = stmt
-            .query_map([], |row| {
+            .query_map([namespace], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -721,11 +742,13 @@ pub fn scan_conflicts_limited(db: &YantrikDB, max_conflicts: usize) -> Result<Ve
              FROM consolidation_members cm1
              JOIN consolidation_members cm2
                ON cm1.source_rid = cm2.source_rid
-              AND cm1.consolidation_rid < cm2.consolidation_rid",
+              AND cm1.consolidation_rid < cm2.consolidation_rid
+             WHERE ?1 IS NULL
+                OR ?1 = (SELECT namespace FROM memories WHERE rid = cm1.consolidation_rid)",
         )?;
 
         cm_rows = cm_stmt
-            .query_map([], |row| {
+            .query_map([namespace], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -873,6 +896,15 @@ struct ClaimPairCandidate {
 ///   resolution hint in the reason — never resolved destructively here.
 ///   Genuinely overlapping closed validity windows stay `high`.
 pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<Conflict>> {
+    scan_claim_conflicts_in(db, None, max_conflicts)
+}
+
+/// [`scan_claim_conflicts`] for one namespace, or for all with `None`.
+pub fn scan_claim_conflicts_in(
+    db: &YantrikDB,
+    namespace: Option<&str>,
+    max_conflicts: usize,
+) -> Result<Vec<Conflict>> {
     let mut conflicts = Vec::new();
 
     // Phase 1: Query claim groups (same src + rel_type, different dst).
@@ -912,13 +944,14 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
                AND e1.modality IN ('asserted', 'reported')
                AND e2.modality IN ('asserted', 'reported')
                AND e1.rel_type IN ({functional_in})
+               AND (?2 IS NULL OR e1.namespace = ?2)
              ORDER BY e1.created_at DESC
              LIMIT ?1"
         );
         let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt
-            .query_map(params![max_conflicts * 5], |row| {
+            .query_map(params![max_conflicts * 5, namespace], |row| {
                 Ok(ClaimPairCandidate {
                     src: row.get(0)?,
                     rel_type: row.get(1)?,
@@ -1177,10 +1210,11 @@ pub fn scan_claim_conflicts(db: &YantrikDB, max_conflicts: usize) -> Result<Vec<
                    AND e1.namespace = e2.namespace
                  WHERE e1.polarity = 1 AND e2.polarity = -1
                    AND e1.tombstoned = 0 AND e2.tombstoned = 0
+                   AND (?2 IS NULL OR e1.namespace = ?2)
                  LIMIT ?1",
             )?;
             let rows: Vec<_> = stmt
-                .query_map(params![max_conflicts - conflicts.len()], |row| {
+                .query_map(params![max_conflicts - conflicts.len(), namespace], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,

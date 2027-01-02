@@ -1,0 +1,450 @@
+//! `think()` and the trigger calls limited to one namespace (#483).
+use super::*;
+use crate::error::YantrikDbError;
+use crate::types::ThinkConfig;
+
+const OLD: f64 = 86_400.0 * 200.0;
+
+fn rec(db: &YantrikDB, namespace: &str, text: &str, seed: f32) -> String {
+    db.record(
+        text,
+        "semantic",
+        0.9,
+        0.0,
+        604800.0,
+        &empty_meta(),
+        &vec_seed(seed, 8),
+        namespace,
+        0.8,
+        "general",
+        "user",
+        None,
+    )
+    .unwrap()
+}
+
+/// In every namespace: a near-duplicate pair, and both old and fading.
+fn store(namespaces: &[&str]) -> YantrikDB {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for (i, ns) in namespaces.iter().enumerate() {
+        for text in ["the plan is fixed", "the plan is fixed, step one"] {
+            rec(&db, ns, &format!("{ns}: {text}"), i as f32 + 1.0);
+        }
+    }
+    db.conn()
+        .execute(
+            "UPDATE memories SET created_at = created_at - ?1, last_access = last_access - ?1",
+            [OLD],
+        )
+        .unwrap();
+    db
+}
+
+fn scoped(namespace: Option<&str>) -> ThinkConfig {
+    ThinkConfig {
+        scan_namespace: namespace.map(str::to_string),
+        run_consolidation: false,
+        ..Default::default()
+    }
+}
+
+/// (type, namespaces of its memories) of every stored trigger.
+fn triggers(db: &YantrikDB) -> Vec<(String, Vec<String>)> {
+    db.get_trigger_history(None, 500)
+        .unwrap()
+        .into_iter()
+        .map(|t| {
+            let of = |rid: &String| {
+                db.conn()
+                    .query_row(
+                        "SELECT namespace FROM memories WHERE rid = ?1",
+                        [rid],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            (t.trigger_type, t.source_rids.iter().map(of).collect())
+        })
+        .collect()
+}
+
+fn types(found: &[(String, Vec<String>)], namespace: &str) -> Vec<String> {
+    let mut types: Vec<String> = found
+        .iter()
+        .filter(|(_, of)| of.iter().any(|n| n == namespace))
+        .map(|(t, _)| t.clone())
+        .collect();
+    types.sort();
+    types.dedup();
+    types
+}
+
+#[test]
+fn a_scoped_think_makes_triggers_of_that_namespace_only() {
+    let all = ["decay_review", "redundancy", "temporal_drift"];
+    let db = store(&["ns-a", "ns-b"]);
+    let result = db.think(&scoped(Some("ns-a"))).unwrap();
+    let found = triggers(&db);
+    assert_eq!(types(&found, "ns-a"), all);
+    assert!(types(&found, "ns-b").is_empty());
+    assert!(found.iter().all(|(_, of)| !of.is_empty()));
+    assert!(!result.triggers.is_empty());
+    let (a, every) = (
+        db.get_pending_triggers_in(Some("ns-a"), 100).unwrap(),
+        db.get_pending_triggers(100).unwrap(),
+    );
+    assert_eq!(a.len(), every.len());
+
+    let control = store(&["ns-a", "ns-b"]);
+    control.think(&scoped(None)).unwrap();
+    let found = triggers(&control);
+    assert_eq!(types(&found, "ns-a"), all);
+    assert_eq!(types(&found, "ns-b"), all);
+}
+
+/// Checks that stop after a number of rows must count the rows of the
+/// namespace, not fill up with those of its neighbours.
+#[test]
+fn neighbours_do_not_use_up_the_limit() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for i in 0..12 {
+        rec(&db, "ns-a", &format!("note number {i}"), i as f32);
+    }
+    rec(&db, "ns-b", "the last one", 50.0);
+    db.conn()
+        .execute(
+            "UPDATE memories SET created_at = created_at - ?1, last_access = last_access - ?1",
+            [OLD],
+        )
+        .unwrap();
+    db.think(&ThinkConfig {
+        max_triggers: 2,
+        ..scoped(Some("ns-b"))
+    })
+    .unwrap();
+    assert_eq!(
+        types(&triggers(&db), "ns-b"),
+        ["decay_review", "temporal_drift"]
+    );
+}
+
+/// What speaks of the whole store names no memory and belongs to nobody.
+#[test]
+fn a_scoped_think_makes_no_store_wide_trigger() {
+    let prepare = || {
+        let db = store(&["ns-a"]);
+        for i in 0..6 {
+            db.relate("Hub", &format!("Spoke {i}"), "knows", 1.0)
+                .unwrap();
+            db.relate("Alice", &format!("Town {i}"), "lives_in", 1.0)
+                .unwrap();
+        }
+        db
+    };
+    let config = |namespace| ThinkConfig {
+        run_consolidation: true,
+        min_active_memories: 0,
+        ..scoped(namespace)
+    };
+    let db = prepare();
+    db.think(&config(Some("ns-a"))).unwrap();
+    let found = triggers(&db);
+    assert!(found.iter().all(|(_, of)| !of.is_empty()), "{found:?}");
+
+    let control = prepare();
+    control.think(&config(None)).unwrap();
+    let store_wide = triggers(&control).iter().filter(|t| t.1.is_empty()).count();
+    assert!(store_wide >= 2, "control: there is something to leave out");
+}
+
+/// A vocabulary trigger comes from a list that is shared by all namespaces.
+#[test]
+fn a_scoped_think_makes_no_vocabulary_trigger() {
+    let think = |namespace| {
+        let db = store(&["ns-a"]);
+        db.conn()
+            .execute(
+                "UPDATE substitution_members SET source = 'user_confirmed'                  WHERE id = (SELECT MIN(id) FROM substitution_members)",
+                [],
+            )
+            .unwrap();
+        db.think(&scoped(namespace)).unwrap();
+        triggers(&db)
+            .iter()
+            .any(|(t, _)| t == "gossip_expand_category")
+    };
+    assert!(!think(Some("ns-a")));
+    assert!(think(None), "control");
+}
+
+/// The duplicate check also records conflicts, when two memories differ in one
+/// word of a kind that excludes the other.
+#[test]
+fn a_duplicate_check_records_no_conflict_of_another_namespace() {
+    let think = |namespace| {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO substitution_categories                      (id, name, conflict_mode, status, created_at, updated_at, hlc, origin_actor)                  VALUES ('kind', 'kind', 'exclusive', 'active', 1, 1, zeroblob(16), 'x');                  INSERT INTO substitution_members                      (id, category_id, token_normalized, token_display, confidence, source,                       status, created_at, updated_at, hlc, origin_actor)                  VALUES ('1', 'kind', 'quaxone', 'quaxone', 0.9, 'x', 'active', 1, 1,                          zeroblob(16), 'x'),                         ('2', 'kind', 'quaxtwo', 'quaxtwo', 0.9, 'x', 'active', 1, 1,                          zeroblob(16), 'x');",
+            )
+            .unwrap();
+        for ns in ["ns-a", "ns-b"] {
+            for name in ["quaxone", "quaxtwo"] {
+                let text = format!("we store user profiles in {name} for the auth service");
+                rec(&db, ns, &text, 1.0);
+            }
+        }
+        db.think(&scoped(namespace)).unwrap();
+        conflict_namespaces(&db)
+    };
+    let (a, both) = (think(Some("ns-a")), think(None));
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert!(a[0].ends_with("ns-a"), "{a:?}");
+    assert_eq!(both.len(), 2, "control: {both:?}");
+}
+
+/// The last gate, for a check that does not know the namespace.
+#[test]
+fn a_trigger_about_another_namespace_is_dropped_whoever_made_it() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let (a, b) = (rec(&db, "ns-a", "one", 1.0), rec(&db, "ns-b", "two", 2.0));
+    let make = |rids: &[&String]| crate::types::Trigger {
+        trigger_type: "redundancy".into(),
+        reason: String::new(),
+        urgency: 0.5,
+        source_rids: rids.iter().map(|r| r.to_string()).collect(),
+        suggested_action: String::new(),
+        context: Default::default(),
+    };
+    let all = vec![make(&[&a]), make(&[&b]), make(&[&a, &b]), make(&[])];
+    let kept = crate::triggers::only_in_namespace(&db, all, "ns-a").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].source_rids, [a]);
+}
+
+fn claim(db: &YantrikDB, namespace: &str, relation: &str, object: &str, polarity: i32) -> String {
+    let rid = rec(
+        db,
+        namespace,
+        &format!("Alice {relation} {object} {polarity}"),
+        object.len() as f32,
+    );
+    db.ingest_claim(
+        "Alice",
+        relation,
+        object,
+        namespace,
+        polarity,
+        "asserted",
+        None,
+        None,
+        "agent_stated",
+        None,
+        "high",
+        Some(&rid),
+        None,
+        None,
+        1.0,
+    )
+    .unwrap();
+    rid
+}
+
+fn conflict_namespaces(db: &YantrikDB) -> Vec<String> {
+    let mut of: Vec<String> = db
+        .conn()
+        .prepare(
+            "SELECT c.conflict_type || ' ' || m.namespace FROM conflicts c \
+             JOIN memories m ON m.rid = c.memory_a WHERE c.status = 'open'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    of.sort();
+    of
+}
+
+/// Each of the four scans: edges, claims, denied claims, shared sources.
+#[test]
+fn a_scoped_think_records_conflicts_of_that_namespace_only() {
+    let prepare = || {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for ns in ["ns-a", "ns-b"] {
+            claim(&db, ns, "prefers", "tea", 1);
+            claim(&db, ns, "prefers", "coffee", 1);
+            claim(&db, ns, "runs", "Initech", 1);
+            claim(&db, ns, "runs", "Globex", 1);
+            claim(&db, ns, "knows", "Bob", 1);
+            claim(&db, ns, "knows", "Bob", -1);
+            let source = rec(&db, ns, "a source", 30.0);
+            for text in ["first summary", "second summary"] {
+                let summary = rec(&db, ns, text, text.len() as f32);
+                db.conn()
+                    .execute(
+                        "INSERT INTO consolidation_members \
+                         (consolidation_rid, source_rid, hlc, actor_id) \
+                         VALUES (?1, ?2, zeroblob(16), 'x')",
+                        [&summary, &source],
+                    )
+                    .unwrap();
+            }
+        }
+        db
+    };
+    let db = prepare();
+    let result = db.think(&scoped(Some("ns-a"))).unwrap();
+    let a = conflict_namespaces(&db);
+    assert!(a.iter().all(|c| c.ends_with("ns-a")), "{a:?}");
+    assert_eq!(result.conflicts_found, a.len());
+
+    let control = prepare();
+    control.think(&scoped(None)).unwrap();
+    let both = conflict_namespaces(&control);
+    let of_a: Vec<String> = both
+        .iter()
+        .filter(|c| c.ends_with("ns-a"))
+        .cloned()
+        .collect();
+    assert_eq!(a, of_a, "nothing of ns-a is missed");
+    assert_eq!(both.len(), 2 * a.len());
+    assert_eq!(a.len(), 4, "{a:?}");
+}
+
+#[test]
+fn a_scoped_think_dismisses_only_what_touches_the_namespace() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let [a, b, c] = ["ns-a", "ns-b", "ns-c"].map(|ns| rec(&db, ns, ns, 1.0));
+    for (id, x, y) in [("ab", &a, &b), ("bc", &b, &c)] {
+        db.conn()
+            .execute(
+                "INSERT INTO conflicts (conflict_id, conflict_type, memory_a, memory_b, \
+                 detected_at, detected_by, detection_reason, hlc, origin_actor) \
+                 VALUES (?1, 'minor', ?2, ?3, 1.0, 'x', 'x', zeroblob(16), ?4)",
+                [id, x, y, db.actor_id()],
+            )
+            .unwrap();
+    }
+    let status = |id: &str| db.get_conflict(id).unwrap().unwrap().status;
+    db.think(&scoped(Some("ns-a"))).unwrap();
+    assert_eq!((&*status("ab"), &*status("bc")), ("dismissed", "open"));
+    db.think(&scoped(None)).unwrap();
+    assert_eq!(status("bc"), "dismissed");
+}
+
+#[test]
+fn attribute_claims_are_taken_from_the_namespace_only() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for ns in ["ns-a", "ns-b"] {
+        rec(&db, ns, "brand color is blue", 1.0);
+        rec(&db, ns, "brand color is green", 2.0);
+    }
+    db.think(&ThinkConfig {
+        extract_attribute_claims: true,
+        ..scoped(Some("ns-a"))
+    })
+    .unwrap();
+    let of: Vec<String> = db
+        .conn()
+        .prepare("SELECT DISTINCT namespace FROM claims WHERE extractor = 'attr_value_v1'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(of, ["ns-a"]);
+}
+
+/// As for the consolidation scope: an empty name is "default", not everything.
+#[test]
+fn an_empty_scope_is_the_default_namespace() {
+    let db = store(&["default", "ns-b"]);
+    db.think(&scoped(Some("  "))).unwrap();
+    let found = triggers(&db);
+    assert!(!types(&found, "default").is_empty());
+    assert!(types(&found, "ns-b").is_empty());
+}
+
+#[test]
+fn a_trigger_step_is_refused_from_another_namespace() {
+    type Step = fn(&YantrikDB, &str, Option<&str>) -> crate::error::Result<bool>;
+    let steps: [(&str, Step, &str, &str); 4] = [
+        (
+            "deliver",
+            YantrikDB::deliver_trigger_in,
+            "pending",
+            "delivered",
+        ),
+        (
+            "ack",
+            YantrikDB::acknowledge_trigger_in,
+            "delivered",
+            "acknowledged",
+        ),
+        ("act", YantrikDB::act_on_trigger_in, "acknowledged", "acted"),
+        (
+            "dismiss",
+            YantrikDB::dismiss_trigger_in,
+            "pending",
+            "dismissed",
+        ),
+    ];
+    let db = store(&["ns-a", "ns-b"]);
+    db.think(&scoped(None)).unwrap();
+    let id = db.get_pending_triggers_in(Some("ns-b"), 1).unwrap()[0]
+        .trigger_id
+        .clone();
+    let status = || -> String {
+        db.conn()
+            .query_row(
+                "SELECT status FROM trigger_log WHERE trigger_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let ops = || -> i64 {
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM oplog", [], |r| r.get(0))
+            .unwrap()
+    };
+    for (name, step, from, to) in steps {
+        db.conn()
+            .execute(
+                "UPDATE trigger_log SET status = ?2 WHERE trigger_id = ?1",
+                [&id, from],
+            )
+            .unwrap();
+        let before = ops();
+        let refused = step(&db, &id, Some("ns-a"));
+        assert!(
+            matches!(refused, Err(YantrikDbError::InvalidInput(_))),
+            "{name}"
+        );
+        assert_eq!((&*status(), ops()), (from, before), "{name}");
+        assert!(!step(&db, "no such id", Some("ns-a")).unwrap(), "{name}");
+        assert!(step(&db, &id, Some("ns-b")).unwrap(), "{name}");
+        assert_eq!((&*status(), ops()), (to, before + 1), "{name}");
+    }
+
+    // Without a namespace nothing is checked, and a trigger that belongs to no
+    // namespace can only be reached that way.
+    db.conn()
+        .execute(
+            "UPDATE trigger_log SET status = 'pending' WHERE trigger_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert!(db.deliver_trigger(&id).unwrap());
+    assert!(db.acknowledge_trigger(&id).unwrap());
+    assert!(db.act_on_trigger(&id).unwrap());
+    db.conn()
+        .execute("DELETE FROM trigger_source_rids", [])
+        .unwrap();
+    db.conn()
+        .execute("UPDATE trigger_log SET status = 'pending'", [])
+        .unwrap();
+    assert!(db.deliver_trigger_in(&id, Some("ns-b")).is_err());
+    assert!(db.dismiss_trigger(&id).unwrap());
+}

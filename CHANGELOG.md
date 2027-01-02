@@ -10,6 +10,20 @@ this file up to date; contributors are welcome to add an entry under
 
 ### Added
 
+- **Conflict scans and triggers can be limited to one namespace (#483).**
+  - `think()` takes `scan_namespace`: the conflict scans and the trigger checks
+    then look only at that namespace, and make only conflicts and triggers
+    about its memories. Triggers that speak of the whole store (number of open
+    conflicts, hubs, mood, learned weights, patterns) are left out. Without the
+    option nothing changes.
+  - `deliver_trigger`, `acknowledge_trigger`, `act_on_trigger` and
+    `dismiss_trigger` take `namespace=`: a trigger of another namespace is
+    refused and stays as it is. In Rust these are `deliver_trigger_in` and so
+    on, and the scans are `scan_conflicts_in` and `scan_claim_conflicts_in`.
+
+  This limits what a call looks at. It does not check who may call it.
+  Rust: `ThinkConfig` gains the public field `scan_namespace`. Code that builds
+  it with a full struct literal must set it.
 - Chunking with a Python-side embedder: the detected embedder window now
   survives a restart when the embedder object declares a `fingerprint` or
   `digest` string attribute (the same attribute `check_embedder_identity`
