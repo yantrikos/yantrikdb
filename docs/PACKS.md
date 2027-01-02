@@ -407,13 +407,14 @@ the mount — it dangles harmlessly while unmounted and re-applies on remount, s
 corrections survive detach and pack upgrade
 (`host_correction_supersedes_pack_row` pins both halves).
 
-### G5 — No `derived_from` traversal (#88). Unmount leaves orphaned conclusions.
+### G5 — `derived_from` traversal exists as a read-only report (#88).
 
-The substrate exists — `LinkType::DerivedFrom`, the reverse index
-`idx_record_links_target` — but no query function walks it and nothing in the
-delete path calls it. Under mount this degrades gracefully rather than corrupting:
-host records derived from pack facts stay, but their support vanishes. Ship the
-read-only `derived_from(rid)` report first (#88's own step 1) and surface it at
+The read-only `derived_support(rid)` traversal now exists (#88): it reports
+`consolidation`, `claim`, `pattern`, `synthesis` and `derived_link` rows with
+`(derived_id, support_total, support_surviving)`. It is a report only — nothing
+in the delete path calls it, and unmount still leaves host conclusions in place.
+It reads the host store only: pack-internal links are not traversed, and a host
+link whose target is a pack rid counts as lost support. Surface the report at
 unmount: *"3 of your conclusions cite this pack."*
 
 ### G6 — Graph expansion stays host-only in v0.1.
