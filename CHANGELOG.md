@@ -25,6 +25,41 @@ this file up to date; contributors are welcome to add an entry under
   `YantrikDB::set_runtime_embedder_identity(digest)` (empty/whitespace-only
   means "not declared"). Nothing here writes `meta.embedder_digest` or changes
   pack trust (#317, #406).
+- **`derived_support(rid)` read-only traversal (#88).** Returns typed rows of
+  `(class, derived_id, support_total, support_surviving)` for derived objects
+  resting on a support memory: `consolidation` (`consolidation_members`),
+  `claim` (`claims.source_memory_rid`), `pattern` (bounded `pattern_evidence`
+  sample, <= 64), `synthesis` (direct sources + flattened leaves),
+  `derived_link` (`record_links` `derived_from`; derived = `source_rid`,
+  support = `target_rid`). Support survives when the memory exists and is not
+  tombstoned; mounted-pack targets count as lost. Rows for derived objects
+  that are themselves tombstoned or invalidated are dropped; a synthesis
+  written to both `consolidation_members` and `synthesis_dependencies` is
+  reported once, as `synthesis` (D5), and `superseded` syntheses are left out
+  (D6). Claims closed by `correct()` stay listed (the row records support
+  history); `forget()` removes a memory's claims completely (#467), so they
+  disappear from the result rather than showing as 0 surviving
+  (`forget_keep_text()` leaves them with `support_surviving = 0`).
+  `DerivedSupportClass` is `#[non_exhaustive]`. Not covered: move DAG,
+  `rules.source_evidence_rids`, `claims.source_lineage` (#323), triggers.
+  Strictly read-only: no delete cascade, no status transition, no min_support
+  policy.
+
+## 0.32.1 — 2027-01-01
+
+Fixes around deleting: text that stayed after `forget()`, and memories that one
+namespace could delete in another.
+
+### Upgrade notes
+
+- The database format does not change (schema 58).
+- **The first start erases summaries that could still hold the text of a
+  forgotten memory**, and brings their other sources back (#485, #487 below).
+  That includes summaries someone corrected. If you forgot one of the sources of
+  a corrected summary with 0.31 or 0.32 and need what the correction said, save
+  it as a memory of its own before you upgrade.
+- Upgrade all stores that sync with each other.
+- Coming from 0.30.0 or earlier, read the notes for 0.31.0 below first.
 
 ### Fixed
 
