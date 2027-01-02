@@ -14,14 +14,18 @@ this file up to date; contributors are welcome to add an entry under
   - `think()` takes `scan_namespace`: the conflict scans and the trigger checks
     then look only at that namespace, and make only conflicts and triggers
     about its memories. Triggers that speak of the whole store (number of open
-    conflicts, hubs, mood, learned weights, patterns) are left out. Without the
-    option nothing changes.
+    conflicts, hubs, mood, learned weights, shared vocabulary) are left out, and
+    no patterns are mined. `writes_since_think` stays as it is, because the
+    writes of other namespaces were not looked at. Without the option nothing
+    changes.
   - `deliver_trigger`, `acknowledge_trigger`, `act_on_trigger` and
     `dismiss_trigger` take `namespace=`: a trigger of another namespace is
     refused and stays as it is. In Rust these are `deliver_trigger_in` and so
     on, and the scans are `scan_conflicts_in` and `scan_claim_conflicts_in`.
 
   This limits what a call looks at. It does not check who may call it.
+  `get_pending_triggers(namespace="")` now means `"default"`, as everywhere else;
+  before, it listed nothing.
   Rust: `ThinkConfig` gains the public field `scan_namespace`. Code that builds
   it with a full struct literal must set it.
 - Chunking with a Python-side embedder: the detected embedder window now

@@ -41,7 +41,7 @@ def test_none_is_store_wide(db):
 def test_a_trigger_of_another_namespace_is_refused(db, step):
     _think(db)
     trigger = db.get_pending_triggers(limit=1, namespace="ns-b")[0]["trigger_id"]
-    with pytest.raises(Exception, match="not in namespace 'ns-a'"):
+    with pytest.raises(RuntimeError, match="not in namespace 'ns-a'"):
         getattr(db, step)(trigger, namespace="ns-a")
     assert getattr(db, step)(trigger, namespace="ns-b") is True
 
@@ -51,6 +51,6 @@ def test_acknowledge_and_act_take_a_namespace(db):
     trigger = db.get_pending_triggers(limit=1, namespace="ns-b")[0]["trigger_id"]
     assert db.deliver_trigger(trigger) is True
     for step in (db.acknowledge_trigger, db.act_on_trigger):
-        with pytest.raises(Exception, match="not in namespace"):
+        with pytest.raises(RuntimeError, match="not in namespace"):
             step(trigger, namespace="ns-a")
         assert step(trigger, namespace="ns-b") is True

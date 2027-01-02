@@ -61,17 +61,18 @@ pub(crate) fn check_decay_triggers_in(
 ) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
-    let mut stmt = conn.prepare(
+    let scope = crate::conflict::and_namespace(namespace, "namespace = ?2");
+    let mut stmt = conn.prepare(&format!(
         "SELECT rid, text, type, importance, half_life, last_access, valence \
          FROM memories \
          WHERE consolidation_status = 'active' \
-         AND importance >= ?1 \
-         AND (?2 IS NULL OR namespace = ?2)",
-    )?;
+         AND importance >= ?1{scope}"
+    ))?;
 
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(rusqlite::params![importance_threshold, namespace], |row| {
+    let args = crate::conflict::with_namespace(&[&importance_threshold], &namespace);
+    let rows = stmt.query_map(&*args, |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -247,22 +248,23 @@ pub(crate) fn check_temporal_drift_in(
 ) -> Result<Vec<Trigger>> {
     let ts = now();
     let conn = db.conn();
-    let mut stmt = conn.prepare(
+    let scope = crate::conflict::and_namespace(namespace, "namespace = ?3");
+    let mut stmt = conn.prepare(&format!(
         "SELECT rid, text, created_at, last_access \
          FROM memories \
          WHERE type = 'semantic' \
          AND consolidation_status = 'active' \
          AND created_at < ?1 \
-         AND last_access < ?2 \
-         AND (?3 IS NULL OR namespace = ?3) \
-         LIMIT 10",
-    )?;
+         AND last_access < ?2{scope} \
+         LIMIT 10"
+    ))?;
 
     let cutoff_created = ts - 86400.0 * 90.0; // 90 days old
     let cutoff_access = ts - 86400.0 * 30.0; // not accessed in 30 days
     let mut triggers = Vec::new();
 
-    let rows = stmt.query_map(params![cutoff_created, cutoff_access, namespace], |row| {
+    let args = crate::conflict::with_namespace(&[&cutoff_created, &cutoff_access], &namespace);
+    let rows = stmt.query_map(&*args, |row| {
         Ok((
             row.get::<_, String>("rid")?,
             row.get::<_, String>("text")?,
@@ -1265,8 +1267,10 @@ pub fn filter_and_persist_triggers(
 }
 
 /// Keep only triggers about memories of `namespace`: it names at least one
-/// memory, and each of them is there. The last check of a scoped `think()`, so
-/// that no present or future trigger check can get around the scope (#483).
+/// memory, and each of them is there. The last check of a scoped `think()`
+/// (#483). It goes by the memories a trigger names and does not read what it
+/// says: a check that computes its text over the whole store has to be skipped
+/// before.
 pub(crate) fn only_in_namespace(
     db: &YantrikDB,
     triggers: Vec<Trigger>,
@@ -1333,6 +1337,7 @@ pub fn get_pending_triggers_in(
     namespace: Option<&str>,
     limit: usize,
 ) -> Result<Vec<PersistedTrigger>> {
+    let namespace = namespace.map(crate::engine::normalize_namespace);
     let conn = db.conn();
     let columns = "SELECT t.trigger_id, t.trigger_type, t.urgency, t.status, t.reason, \
          t.suggested_action, t.source_rids, t.context, t.created_at, t.delivered_at, \

@@ -1688,12 +1688,16 @@ pub struct ThinkConfig {
     /// - conflicts are searched, recorded and dismissed only for claims and
     ///   memories of that namespace;
     /// - only triggers about memories of that namespace are made. Checks that
-    ///   speak of the whole store and name no memory (open conflicts, hubs,
-    ///   mood, learned weights, patterns, ...) make none.
+    ///   speak of the whole store (open conflicts, hubs, mood, learned weights,
+    ///   shared vocabulary) make none;
+    /// - no patterns are mined, whatever `run_pattern_mining` says: they are
+    ///   counted over the whole store;
+    /// - `writes_since_think` is left as it is, because the writes of the other
+    ///   namespaces were not looked at.
     ///
-    /// Consolidation has its own scope. Pattern mining and personality have
-    /// their own switches and stay store-wide. Overdue triggers still expire in
-    /// every namespace.
+    /// Consolidation and personality have switches of their own. Ranking
+    /// weights are still learned from the whole store, and overdue triggers
+    /// expire in every namespace.
     ///
     /// It says which memories are looked at, not who may ask for them.
     ///

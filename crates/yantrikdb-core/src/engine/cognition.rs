@@ -75,13 +75,14 @@ impl YantrikDB {
         // BEFORE calling ingest_claim (which acquires the conn lock itself).
         let rows: Vec<(String, String, String)> = {
             let conn = self.conn();
-            let mut stmt = conn.prepare(
+            let scope = crate::conflict::and_namespace(namespace, "namespace = ?2");
+            let mut stmt = conn.prepare(&format!(
                 "SELECT rid, text, namespace FROM memories \
-                 WHERE consolidation_status = 'active' \
-                   AND (?2 IS NULL OR namespace = ?2) \
-                 ORDER BY created_at DESC LIMIT ?1",
-            )?;
-            let mapped = stmt.query_map(params![max_memories as i64, namespace], |r| {
+                 WHERE consolidation_status = 'active'{scope} \
+                 ORDER BY created_at DESC LIMIT ?1"
+            ))?;
+            let args = crate::conflict::with_namespace(&[&max_memories], &namespace);
+            let mapped = stmt.query_map(&*args, |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -128,8 +129,8 @@ impl YantrikDB {
     ///
     /// Two options limit it to one namespace: `config.consolidation_namespace`
     /// the consolidation (with its `min_active_memories` gate and scan cursor),
-    /// `config.scan_namespace` the conflict scans and the trigger checks. The
-    /// other phases are store-wide.
+    /// `config.scan_namespace` the conflict scans and the trigger checks, and
+    /// then no patterns are mined. The other phases are store-wide.
     #[tracing::instrument(skip(self, config))]
     pub fn think(&self, config: &ThinkConfig) -> Result<ThinkResult> {
         let start = crate::time::Instant::now();
@@ -330,7 +331,10 @@ impl YantrikDB {
         };
 
         // Phase 4: Mine patterns
-        let pattern_result = if config.run_pattern_mining {
+        //
+        // Not in a scoped call: patterns are counted over the whole store, and
+        // each is reported only once, by the call that finds it.
+        let pattern_result = if config.run_pattern_mining && scan_ns.is_none() {
             crate::patterns::mine_patterns(self, &PatternConfig::default())?
         } else {
             PatternMiningResult {
@@ -549,10 +553,11 @@ impl YantrikDB {
         // think called with the scan disabled still stamps last_think_at
         // (pre-existing behavior, unchanged) but leaves the write debt
         // standing — nothing examined those writes, so the ledger must keep
-        // saying so.
+        // saying so. The ledger counts the writes of all namespaces, so a scan
+        // of one of them settles nothing either (#483).
         {
             let conn = self.conn();
-            if config.run_conflict_scan {
+            if config.run_conflict_scan && scan_ns.is_none() {
                 Self::clear_maintenance_debt_on(&conn, ts)?;
             } else {
                 conn.execute(

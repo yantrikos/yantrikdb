@@ -448,3 +448,229 @@ fn a_trigger_step_is_refused_from_another_namespace() {
     assert!(db.deliver_trigger_in(&id, Some("ns-b")).is_err());
     assert!(db.dismiss_trigger(&id).unwrap());
 }
+
+/// The count of writes nobody has looked at is for the whole store. A scan of
+/// one namespace must not settle it, or the others are never scanned.
+#[test]
+fn a_scoped_think_does_not_settle_the_writes_of_others() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for i in 0..5 {
+        rec(&db, "ns-b", &format!("note {i}"), i as f32);
+    }
+    let open = db.maintenance_debt().writes_since_think;
+    assert!(open > 0, "precondition");
+    db.think(&scoped(Some("ns-a"))).unwrap();
+    assert_eq!(db.maintenance_debt().writes_since_think, open);
+    assert!(db.maintenance_debt().last_think_at.is_some());
+    db.think(&scoped(None)).unwrap();
+    assert_eq!(db.maintenance_debt().writes_since_think, 0);
+}
+
+/// Patterns are counted over the whole store, and reported once.
+#[test]
+fn a_scoped_think_mines_no_patterns() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for i in 0..30 {
+        db.relate("Initech", &format!("Person {i}"), "employs", 1.0)
+            .unwrap();
+        rec(&db, "ns-b", &format!("Initech meets Person {i}"), i as f32);
+    }
+    rec(&db, "ns-a", "Initech is a company", 40.0);
+    let config = |namespace| ThinkConfig {
+        run_pattern_mining: true,
+        ..scoped(namespace)
+    };
+    let result = db.think(&config(Some("ns-a"))).unwrap();
+    assert_eq!(result.patterns_new, 0);
+    assert!(db.think(&config(None)).unwrap().patterns_new > 0, "control");
+}
+
+/// A claim can name a memory of another namespace. The conflict would be about
+/// that memory, so it is not for a scan of the claim's namespace.
+#[test]
+fn a_claim_about_a_memory_of_another_namespace_is_left_alone() {
+    for relation in ["works_at", "runs"] {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        for object in ["Initech", "Globex"] {
+            let rid = rec(
+                &db,
+                "ns-b",
+                &format!("Alice {relation} {object}"),
+                object.len() as f32,
+            );
+            db.ingest_claim(
+                "Alice",
+                relation,
+                object,
+                "ns-a",
+                1,
+                "asserted",
+                None,
+                None,
+                "agent_stated",
+                None,
+                "high",
+                Some(&rid),
+                None,
+                None,
+                1.0,
+            )
+            .unwrap();
+        }
+        db.think(&scoped(Some("ns-a"))).unwrap();
+        assert!(conflict_namespaces(&db).is_empty(), "{relation}");
+        db.think(&scoped(None)).unwrap();
+        assert_eq!(conflict_namespaces(&db).len(), 1, "control: {relation}");
+    }
+}
+
+/// One side can be the text of a claim. It is in the namespace that states it.
+#[test]
+fn a_claim_text_counts_as_a_side_in_its_namespace() {
+    for scope in ["ns-a", "ns-b", "ns-c"] {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let a = rec(&db, "ns-a", "Alice runs Globex", 1.0);
+        claim(&db, "ns-b", "runs", "Initech", 1);
+        db.conn()
+            .execute(
+                "INSERT INTO conflicts (conflict_id, conflict_type, memory_a, memory_b,                  detected_at, detected_by, detection_reason, hlc, origin_actor)                  VALUES ('old', 'minor', ?1, 'claim:Alice:runs:Initech', 1.0, 'x', 'x',                          zeroblob(16), ?2)",
+                [&a, db.actor_id()],
+            )
+            .unwrap();
+        db.think(&scoped(Some(scope))).unwrap();
+        let status = db.get_conflict("old").unwrap().unwrap().status;
+        let want = if scope == "ns-c" { "open" } else { "dismissed" };
+        assert_eq!(status, want, "{scope}");
+    }
+}
+
+/// An empty name means "default" in every call that takes a namespace here.
+#[test]
+fn an_empty_name_means_default_everywhere() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    for ns in ["default", "ns-b"] {
+        for (relation, object) in [
+            ("prefers", "tea"),
+            ("prefers", "coffee"),
+            ("runs", "Initech"),
+            ("runs", "Globex"),
+        ] {
+            claim(&db, ns, relation, object, 1);
+        }
+    }
+    assert_eq!(
+        crate::scan_conflicts_in(&db, Some(""), 50).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        crate::scan_claim_conflicts_in(&db, Some(" "), 50)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(conflict_namespaces(&db)
+        .iter()
+        .all(|c| c.ends_with("default")));
+
+    let db = store(&["default", "ns-b"]);
+    db.think(&scoped(None)).unwrap();
+    let listed = db.get_pending_triggers_in(Some(""), 100).unwrap();
+    assert!(!listed.is_empty());
+    assert_eq!(
+        listed.len(),
+        db.get_pending_triggers_in(Some("default"), 100)
+            .unwrap()
+            .len()
+    );
+    assert!(db
+        .deliver_trigger_in(&listed[0].trigger_id, Some(""))
+        .unwrap());
+}
+
+/// The two scopes are independent of each other.
+#[test]
+fn the_scan_and_the_consolidation_can_have_different_scopes() {
+    let db = store(&["ns-a", "ns-b"]);
+    let result = db
+        .think(&ThinkConfig {
+            run_consolidation: true,
+            consolidation_namespace: Some("ns-b".into()),
+            min_active_memories: 0,
+            ..scoped(Some("ns-a"))
+        })
+        .unwrap();
+    assert_eq!(result.consolidation_count, 1);
+    let merged: String = db
+        .conn()
+        .query_row(
+            "SELECT DISTINCT namespace FROM memories WHERE consolidation_status = 'consolidated'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(merged, "ns-b");
+    assert!(types(&triggers(&db), "ns-b").is_empty());
+}
+
+/// A store-wide query has to stay the same text. Even a condition that is
+/// always true changed the plan, and with it the rows behind a `LIMIT`.
+#[test]
+fn without_a_namespace_the_queries_are_unchanged() {
+    use crate::conflict::{and_namespace, with_namespace};
+    assert_eq!(and_namespace(None, "namespace = ?1"), "");
+    assert_eq!(
+        and_namespace(Some("x"), "namespace = ?1"),
+        " AND namespace = ?1"
+    );
+    assert_eq!(with_namespace(&[&1], &None).len(), 1);
+    assert_eq!(with_namespace(&[&1], &Some("x")).len(), 2);
+}
+
+/// The claim scans read a limited number of pairs. Those of a neighbour must
+/// not take the place of the one that was asked for.
+#[test]
+fn conflicts_of_neighbours_do_not_use_up_the_limit() {
+    for denied in [false, true] {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let pair = |ns: &str, subject: &str| {
+            let (objects, polarity) = if denied {
+                (["Bob", "Bob"], [1, -1])
+            } else {
+                (["Initech", "Globex"], [1, 1])
+            };
+            for (object, polarity) in objects.into_iter().zip(polarity) {
+                let text = format!("{subject} runs {object} {polarity}");
+                let rid = rec(&db, ns, &text, text.len() as f32);
+                db.ingest_claim(
+                    subject,
+                    "runs",
+                    object,
+                    ns,
+                    polarity,
+                    "asserted",
+                    None,
+                    None,
+                    "manual",
+                    None,
+                    "high",
+                    Some(&rid),
+                    None,
+                    None,
+                    1.0,
+                )
+                .unwrap();
+            }
+        };
+        let crowd = |from: usize| {
+            for i in from..from + 8 {
+                pair("ns-b", &format!("Person{i}"));
+            }
+        };
+        crowd(0);
+        pair("ns-a", "Alice");
+        crowd(8);
+        let found = crate::scan_claim_conflicts_in(&db, Some("ns-a"), 1).unwrap();
+        assert_eq!(found.len(), 1, "denied={denied}");
+        assert!(conflict_namespaces(&db)[0].ends_with("ns-a"));
+    }
+}
