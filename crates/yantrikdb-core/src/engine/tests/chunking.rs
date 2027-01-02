@@ -1191,6 +1191,24 @@ fn a_caller_attached_identity_outranks_the_engines_own_digest() {
     }
 }
 
+/// An embedder of the engine takes over from a caller's: its own digest is the
+/// key again, and the caller's window is not its window.
+#[test]
+fn an_engine_embedder_replaces_the_declared_identity() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    attach_plain_truncating(&mut db);
+    db.set_runtime_embedder_identity(Some("py/model-a"));
+    db.detect_embedder_window().unwrap().expect("truncation");
+
+    attach_fingerprinted_engine_embedder(&mut db);
+    assert_eq!(
+        db.window_identity().as_deref(),
+        Some("blake3:bundled-model")
+    );
+    assert_eq!(db.embedder_window(), None);
+    assert!(!db.embedder_window_persisted());
+}
+
 #[test]
 fn replacing_the_caller_attached_embedder_resets_the_window() {
     let mut db = YantrikDB::new(":memory:", 32).unwrap();
