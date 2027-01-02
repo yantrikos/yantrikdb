@@ -641,9 +641,19 @@ impl NamespaceProfile {
 static TUNING: OnceLock<Tuning> = OnceLock::new();
 
 /// The process-wide tuning, read from the environment on first use.
+///
+/// The engine's own unit tests get the defaults: what they assert was written
+/// for those, and someone who has a knob set for daily use would see tests
+/// fail that have nothing wrong (#438).
 #[inline]
 pub fn tuning() -> &'static Tuning {
-    TUNING.get_or_init(Tuning::from_env)
+    TUNING.get_or_init(|| {
+        if cfg!(test) {
+            Tuning::default()
+        } else {
+            Tuning::from_env()
+        }
+    })
 }
 
 #[cfg(test)]
