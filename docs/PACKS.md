@@ -236,31 +236,31 @@ written before this landed — use `adopt_embedder_identity()`, an explicit oper
 assertion. Without it they could never mount a pack except via
 `allow_unverified_embedder`.
 
-### ⚠️ G2 — `memories.origin_actor` is not a provenance column, and #112 is built on the assumption that it is.
+### G2 — `memories.origin_actor` as it now is: an engine-origin stamp on every write path.
 
-#112 states it is "the v37 column every v0.10 write path now stamps." Verified in
-the source, it is neither part:
+#112 states it is "the v37 column every v0.10 write path now stamps." That used
+not to be true — the column was stamped only on writes carrying an idempotency
+key, and `record_with_rid` did not stamp it at all. It is true now:
 
-- [record.rs:583-584](crates/yantrikdb-core/src/engine/record.rs#L583-L584) —
-  `idem.as_ref().map(|_| self.actor_id.as_str())`. **NULL unless the write carried
-  an idempotency key**, and when present it is hardcoded to the *local* actor. A
-  caller cannot supply a foreign origin.
-- [record.rs:1681-1695](crates/yantrikdb-core/src/engine/record.rs#L1681-L1695) —
-  `record_with_rid`, the primitive #112 designates for pack import, does not
-  include `origin_actor` in its INSERT column list at all.
-
-So the column is an **idempotency-scoping** field that happens to share a name with
-the oplog's provenance field. `forget_by_origin` built on it would match zero rows
-on exactly the path that matters. This is the "copied a pattern without
-re-deriving why it exists" failure in its usual costume: the name was right, the
-semantics were never checked.
+- Every write path stamps `memories.origin_actor` with the **writing engine's
+  actor id**: `record`, `record_text`, `record_batch`, `record_queued` (the
+  stamp rides the queued op's payload and the materializer writes it), and
+  `record_with_rid`. Each path has a test asserting the stamp.
+- Replication carries it: the op payload includes `origin_actor`, and a
+  follower's materialized row keeps the **leader's** value. The column
+  therefore answers "which engine originated this row", on every node.
+- It remains an **engine** stamp, not a caller-supplied provenance field: a
+  caller cannot supply a foreign origin, and the value is always an engine
+  actor id. It also still scopes idempotency claims (the claims table's PK
+  is `(origin_actor, namespace, idempotency_key)`).
 
 Under mount, G2 stops being a removal blocker (unmount removes nothing because
-nothing was written) — which is why steps 0–3 shipped without touching it. It
-remains required for pack *provenance display* — "the physics pack asserts this"
-has to be queryable — so: a real `origin` field, written on all paths,
-caller-supplied, distinct from the idempotency scope. Today a pack row is
-identifiable in results only by its `why_retrieved` carrying `pack:<name>`.
+nothing was written) — which is why steps 0–3 shipped without touching it. For
+pack *provenance display* — "the physics pack asserts this" has to be
+queryable — the column now covers engine-origin questions, but a pack's own
+asserted origin still needs a real `origin` field, written on all paths,
+caller-supplied, distinct from this stamp. Today a pack row is identifiable
+in results only by its `why_retrieved` carrying `pack:<name>`.
 
 ### G3 — Write-time calibration makes a pack sabotage its own constitution.
 

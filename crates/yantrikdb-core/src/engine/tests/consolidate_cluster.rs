@@ -149,6 +149,275 @@ fn sources_are_retired_and_membership_recorded() {
     assert_eq!(members, 2, "consolidation_members CRDT rows missing");
 }
 
+#[test]
+fn automatic_merge_preserves_member_provenance_and_links_live_sources() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let metadata = empty_meta();
+    let write = |text: &str, source: &str, axis: f32| {
+        db.record(
+            text,
+            "episodic",
+            0.8,
+            0.0,
+            604800.0,
+            &metadata,
+            &vec_seed(axis, 8),
+            "default",
+            0.9,
+            "work",
+            source,
+            None,
+        )
+        .unwrap()
+    };
+    let source_rids = vec![
+        write("source from a document", "document", 1.0),
+        write("source from inference", "inference", 1.0),
+    ];
+
+    let out = crate::consolidate::consolidate(&db, 0.99, 7.0, 2, 1, false, false).unwrap();
+    assert_eq!(out.len(), 1, "the high-similarity control should merge");
+    let merged_rid = out[0]["consolidated_rid"].as_str().unwrap();
+    let (stored_source, stored_metadata): (String, String) = db
+        .conn()
+        .query_row(
+            "SELECT source, metadata FROM memories WHERE rid = ?1",
+            params![merged_rid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_source, "inference");
+    let stored_metadata: serde_json::Value = serde_json::from_str(&stored_metadata).unwrap();
+    let provenance = stored_metadata["source_provenance"].as_array().unwrap();
+    assert_eq!(provenance.len(), 2);
+    assert_eq!(
+        provenance
+            .iter()
+            .map(|p| p["source"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["document", "inference"],
+    );
+
+    // Lineage is a DerivedFrom edge, never Supersedes: a summary is not a
+    // newer value of its sources.
+    let links: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM record_links WHERE source_rid = ?1 \
+             AND link_type = 'derived_from' AND status = 'active'",
+            params![merged_rid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(links, 2);
+    let supersedes_links: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM record_links WHERE source_rid = ?1 \
+             AND link_type = 'supersedes'",
+            params![merged_rid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        supersedes_links, 0,
+        "consolidation must not write Supersedes"
+    );
+    for rid in &source_rids {
+        let original = db
+            .get_memory(rid)
+            .unwrap()
+            .expect("source remains readable");
+        assert_eq!(original.consolidation_status, "consolidated");
+    }
+}
+
+/// Reviewer repro (PR 435 round 2, item 1): a source that already has a
+/// successor is still `active` and usually a near-duplicate of it, so it
+/// clusters. When consolidation wrote a `Supersedes` edge for it, the
+/// single-successor gate refused AFTER the summary row had committed —
+/// no membership rows, `think()` aborted, the scan offset never advanced,
+/// and every pass added another orphan summary. The lineage edge is now
+/// `DerivedFrom` through the internal link path: no gate, no conflict,
+/// and the consolidated sources still surface under `include_consolidated`
+/// (item 2: a Supersedes edge made fresh-store recall return 0 of 2).
+#[test]
+fn consolidate_succeeds_when_a_source_already_has_a_successor() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let metadata = empty_meta();
+    let write = |text: &str| {
+        db.record(
+            text,
+            "episodic",
+            0.8,
+            0.0,
+            604800.0,
+            &metadata,
+            &vec_seed(1.0, 8),
+            "default",
+            0.9,
+            "work",
+            "user",
+            None,
+        )
+        .unwrap()
+    };
+    let a = write("the original reading");
+    let b = write("the corrected reading");
+    db.link(
+        &b,
+        &crate::types::RecordLink {
+            target_rid: a.clone(),
+            link_type: crate::types::LinkType::Supersedes,
+        },
+    )
+    .unwrap();
+
+    let out = crate::consolidate::consolidate(&db, 0.99, 7.0, 2, 5, false, false)
+        .expect("consolidation must not fail on an already-superseded source");
+    assert_eq!(out.len(), 1, "the near-duplicate pair should merge once");
+    let summary_rid = out[0]["consolidated_rid"].as_str().unwrap();
+
+    // Membership landed with the summary (the old failure left it behind
+    // with no membership rows at all).
+    let members: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM consolidation_members WHERE consolidation_rid = ?1",
+            params![summary_rid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(members, 2);
+
+    // A second pass adds no orphan summary: the sources are consolidated,
+    // so nothing re-clusters and the summary count is stable.
+    let summaries = |db: &YantrikDB| -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memories \
+                 WHERE metadata LIKE '%\"consolidated_from\"%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(summaries(&db), 1);
+    crate::consolidate::consolidate(&db, 0.99, 7.0, 2, 5, false, false).unwrap();
+    assert_eq!(
+        summaries(&db),
+        1,
+        "a retry pass must not mint orphan summaries"
+    );
+
+    // With both caller-asked inclusions on, both sources surface: the
+    // consolidation itself must not hide them. (`a` stays excluded under
+    // the default include_superseded=false — it IS superseded, by `b`,
+    // the caller's own edge; that is the read policy working as designed.)
+    let results = db
+        .recall(
+            &vec_seed(1.0, 8),
+            10,
+            None,
+            None,
+            true,
+            false,
+            None,
+            true,
+            Some("default"),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    let surfaced: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
+    assert!(
+        surfaced.contains(&a.as_str()) && surfaced.contains(&b.as_str()),
+        "both consolidated sources must surface under include_consolidated, got {surfaced:?}"
+    );
+}
+
+/// PR 435 round 2, item 2, in the reviewer's exact shape: two plain
+/// sources, consolidated, then `recall(include_consolidated=true)` must
+/// return 2 of 2. When consolidation wrote a `Supersedes` edge from the
+/// summary, fresh stores excluded superseded rows by default and the
+/// same recall returned 0 of 2.
+#[test]
+fn consolidated_sources_surface_under_include_consolidated() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["nu one", "nu two"]);
+
+    let out = crate::consolidate::consolidate(&db, 0.99, 7.0, 2, 5, false, false).unwrap();
+    assert_eq!(out.len(), 1, "the pair should merge");
+
+    let results = db
+        .recall(
+            &vec_seed(1.0, 8),
+            10,
+            None,
+            None,
+            true,
+            false,
+            None,
+            true,
+            Some("default"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let surfaced: Vec<&str> = results.iter().map(|r| r.rid.as_str()).collect();
+    for rid in &rids {
+        assert!(
+            surfaced.contains(&rid.as_str()),
+            "consolidated source {rid} must surface under include_consolidated, got {surfaced:?}"
+        );
+    }
+}
+
+/// The explicit path had the same failure (PR 435 round 2, item 1):
+/// `consolidate_cluster` on a cluster containing an already-superseded
+/// source must succeed and record membership.
+#[test]
+fn consolidate_cluster_succeeds_when_a_source_already_has_a_successor() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["lambda one", "lambda two"]);
+    db.link(
+        &rids[1],
+        &crate::types::RecordLink {
+            target_rid: rids[0].clone(),
+            link_type: crate::types::LinkType::Supersedes,
+        },
+    )
+    .unwrap();
+
+    let out = crate::consolidate::consolidate_cluster(
+        &db,
+        &rids,
+        "lambda summary",
+        Some(&vec_seed(9.0, 8)),
+    )
+    .expect("explicit consolidation must not fail on an already-superseded source");
+    let summary_rid = out["consolidated_rid"].as_str().unwrap();
+    let members: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM consolidation_members WHERE consolidation_rid = ?1",
+            params![summary_rid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(members, 2);
+}
+
 /// Double-consolidating a member would orphan the first consolidation's
 /// membership rows, so it is refused rather than silently accepted.
 #[test]
@@ -1315,6 +1584,13 @@ fn a_keyed_summary_stored_as_user_still_replays() {
         "cluster_size": 2,
         "first_mention_at": first,
         "evidence_span_end_at": created_at,
+        // The engine stamps per-member source provenance into the summary
+        // metadata, in canonical (sorted) rid order; the seeds above were
+        // written with source `user`.
+        "source_provenance": sorted
+            .iter()
+            .map(|rid| serde_json::json!({"rid": rid, "source": "user"}))
+            .collect::<Vec<_>>(),
     });
     // Same keys as a summary this engine writes for the cluster: the
     // reconstruction is the engine's own metadata, not a guess.
@@ -1365,4 +1641,80 @@ fn a_keyed_summary_stored_as_user_still_replays() {
     assert_eq!(replay["idempotent_replay"], serde_json::json!(true));
     // Not migrated: the stored row keeps the source it was written with.
     assert_eq!(stored_source(&db, &legacy_rid), "user");
+}
+
+/// PR 435 round 2, item 5: a keyed summary written BEFORE the engine
+/// stamped `source_provenance` into summary metadata carries a claim
+/// digested over metadata without that key. The retry's metadata is built
+/// by the current engine, WITH the stamp; because the stamp is
+/// engine-derived it is out of the Consolidation digest (#330's rule), so
+/// the honest retry replays instead of failing with IdempotencyConflict.
+#[test]
+fn a_keyed_summary_written_before_source_provenance_still_replays() {
+    let db = YantrikDB::new(":memory:", 8).unwrap();
+    let rids = seed(&db, &["mu one", "mu two"]);
+    let text = "mu summary";
+    let emb = vec_seed(9.4, 8);
+
+    let mut sorted = rids.clone();
+    sorted.sort();
+    let clocks: Vec<f64> = sorted
+        .iter()
+        .map(|rid| {
+            db.conn()
+                .query_row(
+                    "SELECT created_at FROM memories WHERE rid = ?1",
+                    params![rid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    let first = clocks.iter().copied().fold(f64::INFINITY, f64::min);
+    let created_at = clocks.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // The pre-stamp metadata shape exactly: every engine-derived key a
+    // summary of this cluster carries, and NO `source_provenance`.
+    let meta = serde_json::json!({
+        "consolidated_from": sorted,
+        "evidence_ids": sorted,
+        "cluster_size": 2,
+        "first_mention_at": first,
+        "evidence_span_end_at": created_at,
+    });
+    let legacy_rid = db
+        .record_with_idempotency_sync_only(
+            text,
+            "semantic",
+            0.5,
+            0.0,
+            604800.0,
+            &meta,
+            &emb,
+            "default",
+            0.8,
+            "general",
+            "user",
+            None,
+            Some("summarize-v1:mu-old"),
+            Some(created_at),
+            None,
+            crate::payload_digest::PayloadVariant::Consolidation,
+        )
+        .unwrap();
+
+    let replay =
+        crate::consolidate::summarize_cluster_with_key(&db, &rids, text, Some(&emb), "mu-old")
+            .expect("an honest retry of a pre-stamp keyed summary must replay");
+    assert_eq!(
+        replay["consolidated_rid"].as_str(),
+        Some(legacy_rid.as_str())
+    );
+    assert_eq!(replay["idempotent_replay"], serde_json::json!(true));
+    // The stored row is not migrated: its metadata keeps the pre-stamp
+    // shape it was written with.
+    let stored_meta = db.get_memory(&legacy_rid).unwrap().unwrap().metadata;
+    assert!(
+        stored_meta.get("source_provenance").is_none(),
+        "replay must not rewrite the stored row's metadata"
+    );
 }
