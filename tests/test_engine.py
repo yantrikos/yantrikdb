@@ -323,7 +323,8 @@ class TestStats:
             # v0.12.1: embedder-window truncation surface + chunked
             # embeddings (window in chars once probed, overflows lost vs
             # chunked, durable window-vector count).
-            "embedder_window_chars", "embedder_truncated_writes",
+            "embedder_window_chars", "embedder_window_persisted",
+            "embedder_truncated_writes",
             "embedder_chunked_writes", "chunk_vectors",
             # 0.13.1 C5b: possessive-pollution census — apostrophe
             # entities remaining vs migration aliases written.

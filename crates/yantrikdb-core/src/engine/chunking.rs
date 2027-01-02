@@ -143,14 +143,41 @@ pub(crate) fn plan_ranges(text: &str, window: usize) -> Option<ChunkRanges> {
 }
 
 impl YantrikDB {
+    /// The identity that keys the persisted window for the embedder currently
+    /// attached (#317/#406).
+    ///
+    /// A caller-attached embedder (Python) overrides whatever the engine's own
+    /// embedder put in `SearchState.runtime_embedder_digest`, because the
+    /// window belongs to the model that ran the probe. `None` means "no key":
+    /// an embedder that declares no identity stays in-process only.
+    pub(crate) fn window_identity(&self) -> Option<String> {
+        match &*self.runtime_embedder_identity.lock() {
+            super::EmbedderIdentityOverride::Engine => {
+                self.search_state.load().runtime_embedder_digest.clone()
+            }
+            super::EmbedderIdentityOverride::Declared { digest } => Some(digest.clone()),
+            super::EmbedderIdentityOverride::Undeclared => None,
+        }
+    }
+
+    /// Whether the attached embedder has an identity that can key a persisted
+    /// window. `false` means the window cannot be persisted at all (no
+    /// declared `fingerprint`/`digest` and no engine digest); the Python
+    /// warning uses this to tell "declares nothing" from "has an identity,
+    /// but the metadata write failed".
+    pub fn has_window_identity(&self) -> bool {
+        self.window_identity().is_some()
+    }
+
     /// Persist the probed window so a restart does not silently
     /// deactivate chunking. Best-effort: the window is an optimization
     /// fact, never a reason to fail the probe that found it.
     pub(crate) fn persist_embedder_window(&self, window: usize) {
-        let state = self.search_state.load();
-        let Some(digest) = state.runtime_embedder_digest.clone() else {
+        let Some(digest) = self.window_identity() else {
             // An embedder without identity cannot key a persisted
             // window — the next attach could be a different model.
+            self.embedder_window_persisted
+                .store(false, Ordering::Relaxed);
             return;
         };
         let value = if window == NO_TRUNCATION {
@@ -159,14 +186,20 @@ impl YantrikDB {
             window.to_string()
         };
         let conn = self.conn.lock();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![META_WINDOW_CHARS, value],
-        );
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![META_WINDOW_DIGEST, digest],
-        );
+        let ok_chars = conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![META_WINDOW_CHARS, value],
+            )
+            .is_ok();
+        let ok_digest = conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![META_WINDOW_DIGEST, digest],
+            )
+            .is_ok();
+        self.embedder_window_persisted
+            .store(ok_chars && ok_digest, Ordering::Relaxed);
     }
 
     /// Sync the in-memory window with the CURRENT embedder: reset it
@@ -178,11 +211,15 @@ impl YantrikDB {
     pub(crate) fn adopt_persisted_window(&self) {
         // Reset first: from here the window is unknown until proven.
         self.embedder_window_chars.store(0, Ordering::Relaxed);
-        let state = self.search_state.load();
-        let Some(current) = state.runtime_embedder_digest.clone() else {
+        // The flag describes the CURRENT window: it is cleared with the
+        // window, and set again only when adoption or a probe proves the
+        // window is backed by `meta` (review on #410 — after a reopen the
+        // flag stayed false although the window came from the file).
+        self.embedder_window_persisted
+            .store(false, Ordering::Relaxed);
+        let Some(current) = self.window_identity() else {
             return;
         };
-        drop(state);
         let (stored_digest, stored_window) = {
             let conn = self.conn.lock();
             (
@@ -203,6 +240,8 @@ impl YantrikDB {
             }
         };
         self.embedder_window_chars.store(value, Ordering::Relaxed);
+        self.embedder_window_persisted
+            .store(true, Ordering::Relaxed);
     }
 
     /// The chunk plan for `text`: byte ranges for windows 1.. when the

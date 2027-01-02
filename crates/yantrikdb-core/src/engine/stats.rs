@@ -354,6 +354,7 @@ impl YantrikDB {
             provenance_method_counts,
             unverified_source_counts,
             embedder_window_chars: self.embedder_window(),
+            embedder_window_persisted: self.embedder_window_persisted(),
             embedder_truncated_writes: self.embedder_truncated_write_count(),
             embedder_chunked_writes: self.embedder_chunked_write_count(),
             chunk_vectors,

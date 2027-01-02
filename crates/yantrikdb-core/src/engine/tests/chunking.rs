@@ -1054,3 +1054,261 @@ fn a_store_from_a_newer_geometry_is_left_alone() {
     assert_eq!(chunk_rows(&db, &capped), rows);
     assert_eq!(geometry_meta(&db).as_deref(), Some("3"));
 }
+
+// ── #317/#406: caller-declared (Python-side) embedder identity ────────
+
+fn window_meta(db: &YantrikDB) -> (Option<String>, Option<String>) {
+    let conn = db.conn();
+    let digest = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'embedder_window_digest'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let chars = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'embedder_window_chars'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    (digest, chars)
+}
+
+fn attach_plain_truncating(db: &mut YantrikDB) {
+    db.set_embedder(Box::new(TruncatingEmbedder {
+        window: 1000,
+        dim: 32,
+    }))
+    .unwrap();
+}
+
+fn attach_fingerprinted_engine_embedder(db: &mut YantrikDB) {
+    db.set_embedder(Box::new(FingerprintedTruncatingEmbedder {
+        inner: TruncatingEmbedder {
+            window: 1000,
+            dim: 32,
+        },
+        fp: "blake3:bundled-model",
+    }))
+    .unwrap();
+}
+
+#[test]
+fn a_declared_runtime_identity_persists_the_window_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("declared.db");
+    let p = path.to_str().unwrap().to_string();
+
+    let found;
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_plain_truncating(&mut db);
+        db.set_runtime_embedder_identity(Some("test/truncating-v1"));
+        found = db.detect_embedder_window().unwrap().expect("truncation");
+        assert!(db.embedder_window_persisted(), "declared identity persists");
+        assert_eq!(db.window_identity().as_deref(), Some("test/truncating-v1"));
+        assert_eq!(window_meta(&db).0.as_deref(), Some("test/truncating-v1"));
+        let s = db.stats(None).unwrap();
+        assert!(s.embedder_window_persisted);
+        assert_eq!(s.embedder_window_chars, Some(found));
+    }
+    {
+        // Reopen with no override: the engine digest is None → nothing adopted.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_plain_truncating(&mut db);
+        assert_eq!(db.embedder_window(), None, "no identity, no adoption");
+        db.set_runtime_embedder_identity(Some("test/truncating-v1"));
+        assert_eq!(
+            db.embedder_window(),
+            Some(found),
+            "same declared identity adopts without a re-probe"
+        );
+        // Review on #410: the case the feature exists for — a reopened store
+        // whose window came from the file — must report it as persisted.
+        let s = db.stats(None).unwrap();
+        assert!(
+            s.embedder_window_persisted,
+            "an adopted window is reported as persisted in stats()"
+        );
+        assert_eq!(s.embedder_window_chars, Some(found));
+    }
+    {
+        // A different declared model must not inherit the window.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_plain_truncating(&mut db);
+        db.set_runtime_embedder_identity(Some("other/model-v2"));
+        assert_eq!(db.embedder_window(), None, "a different identity resets");
+        assert_eq!(db.window_identity().as_deref(), Some("other/model-v2"));
+        assert!(
+            !db.embedder_window_persisted(),
+            "a reset window is not reported as persisted"
+        );
+    }
+}
+
+#[test]
+fn a_caller_attached_identity_outranks_the_engines_own_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bundled.db");
+    let p = path.to_str().unwrap().to_string();
+
+    let found;
+    {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        // with_default() shape: the engine already has its own digest.
+        attach_fingerprinted_engine_embedder(&mut db);
+        assert_eq!(
+            db.window_identity().as_deref(),
+            Some("blake3:bundled-model")
+        );
+        // A Python embedder is attached and declares a different identity.
+        db.set_runtime_embedder_identity(Some("py/model-a"));
+        assert_eq!(db.window_identity().as_deref(), Some("py/model-a"));
+        found = db.detect_embedder_window().unwrap().expect("truncation");
+        assert!(db.embedder_window_persisted());
+        // Saved under the declared identity, NOT under the engine's digest.
+        assert_eq!(window_meta(&db).0.as_deref(), Some("py/model-a"));
+        assert_eq!(window_meta(&db).1, Some(found.to_string()));
+    }
+    {
+        // Reopen with the engine embedder only: the window must not be adopted.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_fingerprinted_engine_embedder(&mut db);
+        assert_eq!(
+            db.embedder_window(),
+            None,
+            "the engine digest must not adopt the Python embedder's window"
+        );
+    }
+    {
+        // Reopen and declare the same identity: adopted without re-probing.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_fingerprinted_engine_embedder(&mut db);
+        db.set_runtime_embedder_identity(Some("py/model-a"));
+        assert_eq!(db.embedder_window(), Some(found));
+    }
+}
+
+/// An embedder of the engine takes over from a caller's: its own digest is the
+/// key again, and the caller's window is not its window.
+#[test]
+fn an_engine_embedder_replaces_the_declared_identity() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    attach_plain_truncating(&mut db);
+    db.set_runtime_embedder_identity(Some("py/model-a"));
+    db.detect_embedder_window().unwrap().expect("truncation");
+
+    attach_fingerprinted_engine_embedder(&mut db);
+    assert_eq!(
+        db.window_identity().as_deref(),
+        Some("blake3:bundled-model")
+    );
+    assert_eq!(db.embedder_window(), None);
+    assert!(!db.embedder_window_persisted());
+}
+
+#[test]
+fn replacing_the_caller_attached_embedder_resets_the_window() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    attach_plain_truncating(&mut db);
+    db.set_runtime_embedder_identity(Some("py/model-a"));
+    let found = db.detect_embedder_window().unwrap().expect("truncation");
+    assert_eq!(db.embedder_window(), Some(found));
+    assert!(db.embedder_window_persisted());
+
+    // Replace with another model: reset, and nothing is adopted for B.
+    db.set_runtime_embedder_identity(Some("py/model-b"));
+    assert_eq!(
+        db.embedder_window(),
+        None,
+        "a replacement embedder resets the window"
+    );
+    assert!(
+        !db.embedder_window_persisted(),
+        "the flag clears with the window (review on #410)"
+    );
+    // Back to A: the persisted A window is adopted again.
+    db.set_runtime_embedder_identity(Some("py/model-a"));
+    assert_eq!(db.embedder_window(), Some(found));
+    assert!(db.embedder_window_persisted());
+    // An embedder that declares nothing: reset and no persistence.
+    db.set_runtime_embedder_identity(None);
+    assert_eq!(db.embedder_window(), None);
+    assert!(!db.embedder_window_persisted());
+}
+
+#[test]
+fn an_undeclared_caller_embedder_stays_in_process_only_and_stats_says_so() {
+    let mut db = YantrikDB::new(":memory:", 32).unwrap();
+    attach_fingerprinted_engine_embedder(&mut db);
+    // The caller attaches an embedder that declares no fingerprint/digest.
+    db.set_runtime_embedder_identity(None);
+    let found = db.detect_embedder_window().unwrap().expect("truncation");
+    assert!(found >= 900);
+    assert!(
+        !db.embedder_window_persisted(),
+        "no identity -> nothing persisted"
+    );
+    let s = db.stats(None).unwrap();
+    assert_eq!(
+        s.embedder_window_chars,
+        Some(found),
+        "the window is known in-process"
+    );
+    assert!(
+        !s.embedder_window_persisted,
+        "stats() says it will not survive a reopen"
+    );
+    // Nothing was filed under the engine's digest either.
+    assert_ne!(
+        window_meta(&db).0.as_deref(),
+        Some("blake3:bundled-model"),
+        "an undeclared caller embedder must never persist under the engine digest"
+    );
+}
+
+#[test]
+fn blank_or_whitespace_identity_is_not_declared_and_inherits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blank-identity.db");
+    let p = path.to_str().unwrap().to_string();
+    let found;
+    {
+        // A real model persists a window under its declared identity.
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_plain_truncating(&mut db);
+        db.set_runtime_embedder_identity(Some("py/model-a"));
+        found = db.detect_embedder_window().unwrap().expect("truncation");
+        assert!(db.embedder_window_persisted());
+    }
+    // Review on #410: two models that both carry `fingerprint = ""` (or
+    // whitespace) must not count as one identity and share/inherit a window.
+    for blank in [Some(""), Some("   \t"), Some("  py/model-a  ")] {
+        let mut db = YantrikDB::new(&p, 32).unwrap();
+        attach_plain_truncating(&mut db);
+        db.set_runtime_embedder_identity(blank);
+        if blank == Some("  py/model-a  ") {
+            // Trimming means the padded value is the same identity.
+            assert_eq!(db.window_identity().as_deref(), Some("py/model-a"));
+            assert_eq!(db.embedder_window(), Some(found));
+            assert!(db.embedder_window_persisted());
+            continue;
+        }
+        assert_eq!(db.window_identity(), None, "blank is not declared");
+        assert_eq!(
+            db.embedder_window(),
+            None,
+            "a blank identity must not inherit the stored window"
+        );
+        assert!(!db.embedder_window_persisted());
+        let probe = db.detect_embedder_window().unwrap().expect("truncation");
+        assert!(probe >= 900);
+        assert!(
+            !db.embedder_window_persisted(),
+            "a blank identity never persists"
+        );
+        assert!(!db.stats(None).unwrap().embedder_window_persisted);
+    }
+}
