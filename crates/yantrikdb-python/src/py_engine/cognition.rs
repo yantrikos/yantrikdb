@@ -150,7 +150,9 @@ impl PyYantrikDB {
         trigger_id: &str,
         namespace: Option<String>,
     ) -> PyResult<bool> {
-        Self::detached(slf, |db| db.deliver_trigger_in(trigger_id, namespace.as_deref()))
+        Self::detached(slf, |db| {
+            db.deliver_trigger_in(trigger_id, namespace.as_deref())
+        })
     }
 
     #[pyo3(signature = (trigger_id, *, namespace=None))]
@@ -159,7 +161,9 @@ impl PyYantrikDB {
         trigger_id: &str,
         namespace: Option<String>,
     ) -> PyResult<bool> {
-        Self::detached(slf, |db| db.acknowledge_trigger_in(trigger_id, namespace.as_deref()))
+        Self::detached(slf, |db| {
+            db.acknowledge_trigger_in(trigger_id, namespace.as_deref())
+        })
     }
 
     #[pyo3(signature = (trigger_id, *, namespace=None))]
@@ -168,7 +172,9 @@ impl PyYantrikDB {
         trigger_id: &str,
         namespace: Option<String>,
     ) -> PyResult<bool> {
-        Self::detached(slf, |db| db.act_on_trigger_in(trigger_id, namespace.as_deref()))
+        Self::detached(slf, |db| {
+            db.act_on_trigger_in(trigger_id, namespace.as_deref())
+        })
     }
 
     #[pyo3(signature = (trigger_id, *, namespace=None))]
@@ -177,7 +183,9 @@ impl PyYantrikDB {
         trigger_id: &str,
         namespace: Option<String>,
     ) -> PyResult<bool> {
-        Self::detached(slf, |db| db.dismiss_trigger_in(trigger_id, namespace.as_deref()))
+        Self::detached(slf, |db| {
+            db.dismiss_trigger_in(trigger_id, namespace.as_deref())
+        })
     }
 
     /// `namespace=None` lists every pending trigger, as before. A namespace
